@@ -10,6 +10,10 @@
   0.1.0-alpha.11: a sixth of the bytes written, blocks 30% to 40% faster,
   2.4 to 3.2 times golem-db's time in blocks instead of 3.9 to 4.5. One
   commit in 64 takes 450 to 650 ms.
+- The same benchmark as 10,000 fill blocks, with a durable commit every
+  64 and large caches (redb 4 GiB, objects 1 GiB): the caches do not
+  change the fill (392 s against 398 s; golem-db 168 s) and make range
+  queries 5 to 8 times faster, to 1.4 to 1.8 times golem-db's time.
 - `golem-api`: `ArkivOptions::redb_durable_every`
   (`ARKIV_REDB_DURABLE_EVERY`), default 1. A measurement switch: the
   adapter has nothing to redo commits from after a crash.

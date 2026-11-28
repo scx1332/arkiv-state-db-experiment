@@ -252,6 +252,59 @@ loses up to 63 acknowledged commits and nothing redoes them, so it stays a
 measurement switch. A host that can feed the commits again from its own
 chain could use it.
 
+## 10,000 fill blocks, durable every 64, large caches
+
+Run on 2026-11-28 with the same builds and setup as the section above. The
+scenario is the 10,000-commit one with the mixed phase replaced by more
+fill: 10,000 blocks of 17 creates, the 15 queries once at the end (170,000
+records). Our engine ran twice with `ARKIV_REDB_DURABLE_EVERY=64`: with the
+adapter's default caches (redb 256 MiB, objects 8 MiB), and with
+`ARKIV_REDB_CACHE_MIB=4096`, `ARKIV_OBJECT_CACHE_MIB=1024` and
+`ARKIV_OBJECT_CACHE_ENTRIES=2000000`.
+
+| | golem-db | Ours, durable every 64 | The same with large caches |
+| --- | ---: | ---: | ---: |
+| Time in blocks | 168 s | 398 s | 392 s |
+| Operations per second | 1,013 | 427 | 434 |
+| Commit p50 / mean / p99 | 8.3 / 10.9 / 90.9 ms | 30.3 / 33.8 / 367.7 ms | 26.9 / 32.7 / 496.9 ms |
+| Commit p50, first and last 1,000 blocks | 5.5 / 9.0 ms | 11.1 / 35.0 ms | 11.1 / 30.1 ms |
+| Block p50 | 14.4 ms | 36.4 ms | 33.8 ms |
+| Written per commit, mean | 1.7 MiB | 4.8 MiB | 4.8 MiB |
+| Commits over 200 ms | 0 | 147, mean 396 ms | 146, mean 536 ms |
+| File at end (length) | 2.4 GiB | 4.0 GiB | 4.0 GiB |
+
+| Query at 10,000 commits (p50) | golem-db | Ours, default caches | Ours, large caches |
+| --- | ---: | ---: | ---: |
+| `status` (25%) | 1.00 ms | 0.41 ms | 0.67 ms |
+| `status`, limit 10 | 0.61 ms | 0.05 ms | 0.07 ms |
+| top `project` | 0.94 ms | 0.40 ms | 0.72 ms |
+| top `project` and `status` | 1.5 ms | 67.6 ms | 36.0 ms |
+| `project` 40 and `status` | 1.0 ms | 19.6 ms | 2.4 ms |
+| random `project` and random `status` | 1.3 ms | 52.5 ms | 26.9 ms |
+| random `project` and random `entityType` | 0.96 ms | 36.4 ms | 23.9 ms |
+| top `$owner` | 0.70 ms | 0.43 ms | 0.64 ms |
+| random `$owner` | 0.57 ms | 4.6 ms | 3.1 ms |
+| random `ref` | 0.53 ms | 1.9 ms | 1.4 ms |
+| random `id` (one record) | 0.009 ms | 0.113 ms | 0.104 ms |
+| `$expiresAt` > (1%) | 2.2 ms | 2.5 ms | 3.1 ms |
+| `$expiresAt` > (10%) | 33.1 ms | 262 ms | 46.6 ms |
+| `$expiresAt` > (50%) | 77.2 ms | 1,122 ms | 139 ms |
+| random `project` and `$expiresAt` > (10%) | 33.1 ms | 349 ms | 78.3 ms |
+
+- **The caches do not help the fill**: 392 s against 398 s, which is
+  inside the run-to-run variation. Commit p50 is 3 ms lower and the
+  durable commit (one in 64) is slower, 536 ms against 396 ms on average.
+- **golem-db fills 2.3 times faster** (block p50 2.3 to 2.5 times lower).
+  Its commit time grows from 5.5 to 9.0 ms over the run, ours from 11 to
+  30–35 ms.
+- **The caches help the wide queries**: ranges 5 to 8 times faster, to 1.4
+  to 1.8 times golem-db's time; the AND queries about twice as fast, still
+  21 to 25 times golem-db's (2.4 times for `project` 40).
+- Single-term queries are faster on our engine than on golem-db with the
+  default caches (0.4 against 1.0 ms) and lose part of that with the large
+  ones, as in [the earlier run](#two-settings-of-our-engine).
+- All 15 queries return golem-db's counts in both runs.
+
 ## The longer run, as far as it went
 
 The full `arkiv.toml` (75,000 commits, the file ends at twice the memory

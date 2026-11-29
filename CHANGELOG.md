@@ -17,6 +17,11 @@
 - Which maps the tree nodes of a load-benchmark block belong to: 83% are
   index (terms 48%, postings 35%), key bindings 13%, rows 4%
   ([load benchmark](docs/golem-db-load-benchmark.md#which-maps-the-objects-belong-to)).
+- [Proposal: state layout 3](docs/proposals/2026-11-29-state-layout-3.md),
+  leaf buckets and chunked postings as one layout change. A model of the
+  layouts (`scripts/index-layout-model.py`, within 2% of the engine on
+  today's layout) gives about half the objects per load-benchmark block
+  (666 to 310) for a quarter more bytes. Nothing is implemented.
 - `golem-api`: `ArkivOptions::redb_durable_every`
   (`ARKIV_REDB_DURABLE_EVERY`), default 1. A measurement switch: the
   adapter has nothing to redo commits from after a crash.

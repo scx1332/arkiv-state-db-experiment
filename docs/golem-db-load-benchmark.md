@@ -407,7 +407,7 @@ Random pages per tree node (grows with traffic and with the file):
 | Option | Effect | Price |
 | --- | --- | --- |
 | Durable commit every N blocks (as above) | Pages dirtied by several blocks are written once; estimated 45% fewer pages at N = 10, not measured | As above |
-| Fewer, larger tree nodes | The store's cost is per object, not per byte | An engine format change; the gain is not measured |
+| Fewer, larger tree nodes | The store's cost is per object, not per byte | An engine format change; a model gives about half the objects ([state layout 3](proposals/2026-11-29-state-layout-3.md)) |
 | A log-structured store for the objects, behind the store interface | A commit becomes a sequential append of about 250 KiB, plus compaction in the background | A new store crate; the crash and recovery validation done for redb has to be repeated |
 | Key tree nodes by position instead of by hash | Nodes written together are stored together; writes approach the logical size | Engine, store, garbage collection and on-disk format all change, and it interacts with the 256-block history |
 
@@ -424,6 +424,9 @@ about 0.44 MiB per block whatever N is.
 - **No bitmap postings for now** (2026-11-27). Postings stay one entry per
   record in the versioned state tree. The known cost is the AND and
   wide-range gap above. It may make sense later.
+- **Reversed on 2026-11-29**: chunked postings and leaf buckets are to be
+  made together as [state layout 3](proposals/2026-11-29-state-layout-3.md),
+  with the mirror chain rebuilt on a new version. Proposed, not built.
 - Carried over: no metering, no Blake3
   ([comparison](golem-db-api-comparison.md)).
 

@@ -1,4 +1,6 @@
 //! Bounded preparation must reject before encoding, and abort synchronously.
+//! New nodes and new value objects both spend the visit allowance and are
+//! both checked against the object ceiling.
 
 use std::sync::{
     Arc,
@@ -36,8 +38,8 @@ impl TrieValue for Measured {
         );
         vec![0x81; self.len]
     }
-    fn encodes_empty(&self) -> bool {
-        false
+    fn encoded_len(&self) -> usize {
+        self.len
     }
     fn decode(_: &[u8]) -> Result<Self, CodecError> {
         Err(CodecError::new("test-only value"))
@@ -104,17 +106,22 @@ impl TryObjectSink for Sink {
 
 #[test]
 fn oversize_overflow_and_zero_visit_budget_never_encode() {
+    // A value of 1,024 bytes is an object of its own: 1,027 bytes framed.
     for (len, overflows) in [(1024, false), (usize::MAX, true)] {
         let value = Measured::new(len);
         let map = one(value.clone());
         let error = map
-            .preflight_with(1024, &mut StageBudget::new(1), &mut measured_size)
+            .preflight_with(1024, &mut StageBudget::new(2), &mut measured_size)
             .unwrap_err();
         if overflows {
             assert_eq!(error, StageError::SizeOverflow);
         } else {
-            assert!(
-                matches!(error, StageError::ObjectTooLarge { size, limit: 1024 } if size > 1024)
+            assert_eq!(
+                error,
+                StageError::ObjectTooLarge {
+                    size: 1027,
+                    limit: 1024
+                }
             );
         }
         assert_eq!(value.calls.load(Ordering::Relaxed), 0);
@@ -133,7 +140,7 @@ fn oversize_overflow_and_zero_visit_budget_never_encode() {
 }
 
 #[test]
-fn already_hashed_new_nodes_are_still_preflighted() {
+fn already_hashed_new_objects_are_still_preflighted() {
     let value = Measured::new(512);
     value.allowed.store(true, Ordering::Relaxed);
     let map = one(value.clone());
@@ -141,14 +148,16 @@ fn already_hashed_new_nodes_are_still_preflighted() {
     value.calls.store(0, Ordering::Relaxed);
     value.allowed.store(false, Ordering::Relaxed);
     assert!(matches!(
-        map.preflight_with(512, &mut StageBudget::new(1), &mut measured_size),
+        map.preflight_with(512, &mut StageBudget::new(2), &mut measured_size),
         Err(StageError::ObjectTooLarge { .. })
     ));
     assert_eq!(value.calls.load(Ordering::Relaxed), 0);
 }
 
-fn leaf_boundaries<const N: usize>() {
-    for len in [1, 2, 26, 27, 28, 31, 32, 54, 55, 56, 254, 255, 256, 65535] {
+fn bucket_boundaries<const N: usize>() {
+    for len in [
+        1, 2, 26, 27, 28, 31, 32, 54, 55, 56, 63, 64, 65, 66, 254, 255, 256, 65535,
+    ] {
         // A one-byte value >= 0x80 uses the full string framing bound.
         let map: MerkleMap<[u8; N], Vec<u8>> = MerkleMap::new()
             .insert(&[0x12; N], vec![0x81; len], &MemoryOnly, &mut Probe::new())
@@ -156,11 +165,19 @@ fn leaf_boundaries<const N: usize>() {
             .0;
         let mut reference = Staged::new();
         map.stage(&mut reference);
-        let size = reference.objects()[0].1.len();
-        map.preflight_with(size, &mut StageBudget::new(1), &mut byte_size)
+        // The bucket, and for a value over 64 bytes its value object.
+        assert_eq!(reference.len(), if len > 64 { 2 } else { 1 });
+        let size = reference
+            .objects()
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .max()
+            .unwrap();
+        let visits = reference.len() as u64;
+        map.preflight_with(size, &mut StageBudget::new(visits), &mut byte_size)
             .unwrap();
         assert_eq!(
-            map.preflight_with(size - 1, &mut StageBudget::new(1), &mut byte_size),
+            map.preflight_with(size - 1, &mut StageBudget::new(visits), &mut byte_size),
             Err(StageError::ObjectTooLarge {
                 size,
                 limit: size - 1
@@ -170,11 +187,11 @@ fn leaf_boundaries<const N: usize>() {
 }
 
 #[test]
-fn full_leaf_rlp_and_path_overhead_is_counted_at_boundaries() {
-    leaf_boundaries::<1>();
-    leaf_boundaries::<32>();
-    leaf_boundaries::<55>();
-    leaf_boundaries::<97>();
+fn full_bucket_rlp_and_path_overhead_is_counted_at_boundaries() {
+    bucket_boundaries::<1>();
+    bucket_boundaries::<32>();
+    bucket_boundaries::<55>();
+    bucket_boundaries::<97>();
     // Length-only bounds intentionally allow conservative rejection of 01.
     let map = one(vec![1]);
     let mut actual = Staged::new();
@@ -189,8 +206,10 @@ fn full_leaf_rlp_and_path_overhead_is_counted_at_boundaries() {
 }
 
 #[test]
-fn visit_failure_stops_preflight_before_the_next_leaf_callback() {
-    let value = Measured::new(8);
+fn visit_failure_stops_preflight_before_the_next_value_callback() {
+    // Three values of 100 bytes in one bucket: the bucket, then each value
+    // object, is a visit.
+    let value = Measured::new(100);
     let mut map: MerkleMap<[u8; 1], Measured> = MerkleMap::new();
     for key in [0x10, 0x20, 0x30] {
         map = map
@@ -198,7 +217,7 @@ fn visit_failure_stops_preflight_before_the_next_leaf_callback() {
             .unwrap()
             .0;
     }
-    let mut budget = StageBudget::new(2); // Branch, then only the first leaf.
+    let mut budget = StageBudget::new(2); // The bucket, then only the first value.
     let mut callbacks = 0;
     assert_eq!(
         map.preflight_with(1024, &mut budget, &mut |v, _| {
@@ -222,8 +241,8 @@ impl<V: TrieValue> TrieValue for Nested<V> {
         bytes.extend_from_slice(&self.0.len().to_be_bytes());
         bytes
     }
-    fn encodes_empty(&self) -> bool {
-        false
+    fn encoded_len(&self) -> usize {
+        40
     }
     fn decode(_: &[u8]) -> Result<Self, CodecError> {
         Err(CodecError::new("test-only nested value"))
@@ -237,12 +256,15 @@ impl<V: TrieValue> TrieValue for Nested<V> {
 fn nested_preflight_shares_the_budget_and_precedes_indirect_hashing() {
     let value = Measured::new(1024);
     let outer = one(Nested(one(value.clone())));
+    // Visits: the outer bucket, the nested bucket, the nested value object
+    // (1,027 bytes framed).
     for (limit, expected) in [
         (1, StageError::VisitLimit),
+        (2, StageError::VisitLimit),
         (
-            2,
+            3,
             StageError::ObjectTooLarge {
-                size: 1033,
+                size: 1027,
                 limit: 1024,
             },
         ),
@@ -260,10 +282,13 @@ fn nested_preflight_shares_the_budget_and_precedes_indirect_hashing() {
 
 #[test]
 fn sink_and_nested_errors_stop_at_the_first_failure() {
+    // One bucket holding three values of 100 bytes: the walk records the
+    // bucket, then for each entry its value object and then its nested
+    // callback.
     let mut map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new();
     for key in [0x10, 0x20, 0x30] {
         map = map
-            .insert(&[key], vec![0x81; 64], &MemoryOnly, &mut Probe::new())
+            .insert(&[key], vec![key; 100], &MemoryOnly, &mut Probe::new())
             .unwrap()
             .0;
     }
@@ -310,15 +335,12 @@ fn sink_and_nested_errors_stop_at_the_first_failure() {
 
 #[test]
 fn extension_and_branch_framing_are_checked_against_the_object_ceiling() {
+    // 256 keys `12 k` with 20-byte values weigh 6,144: an extension over
+    // `1 2`, a branch over sixteen buckets of sixteen entries.
     let mut map: MerkleMap<[u8; 2], Vec<u8>> = MerkleMap::new();
-    for key in 0_u8..16 {
+    for key in 0_u8..=255 {
         map = map
-            .insert(
-                &[0x12, key << 4],
-                vec![0x81; 64],
-                &MemoryOnly,
-                &mut Probe::new(),
-            )
+            .insert(&[0x12, key], vec![0x81; 20], &MemoryOnly, &mut Probe::new())
             .unwrap()
             .0;
     }
@@ -330,8 +352,9 @@ fn extension_and_branch_framing_are_checked_against_the_object_ceiling() {
         .map(|(_, bytes)| bytes.len())
         .max()
         .unwrap();
-    // The extension's child is a branch with sixteen hash references.
-    assert_eq!(largest, 532);
+    // The branch: sixteen hash references and the weight (82 18 00) under
+    // a three-byte list header.
+    assert_eq!(largest, 534);
     let mut budget = StageBudget::new(18);
     map.preflight_with(largest, &mut budget, &mut byte_size)
         .unwrap();
@@ -347,10 +370,18 @@ fn extension_and_branch_framing_are_checked_against_the_object_ceiling() {
 
 #[test]
 fn committed_inline_children_are_not_preflighted_or_reencoded() {
-    let mut map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new();
-    for key in [0x10, 0x20] {
+    // Two keys of 2,047 bytes parting at their last nibble weigh 2 · 2,050:
+    // an extension (the root), a branch of 28 bytes inline in it, and two
+    // one-entry buckets of 5 bytes inline in the branch.
+    let key = |last: u8| {
+        let mut key = [0x77; 2047];
+        key[2046] = last;
+        key
+    };
+    let mut map: MerkleMap<[u8; 2047], Vec<u8>> = MerkleMap::new();
+    for last in [0x70, 0x71] {
         map = map
-            .insert(&[key], vec![0x81], &MemoryOnly, &mut Probe::new())
+            .insert(&key(last), vec![0x81], &MemoryOnly, &mut Probe::new())
             .unwrap()
             .0;
     }
@@ -361,27 +392,29 @@ fn committed_inline_children_are_not_preflighted_or_reencoded() {
     store.commit(&objects);
     let updated = map
         .to_stored()
-        .insert(&[0x10], vec![0x82], &store, &mut Probe::new())
+        .insert(&key(0x70), vec![0x82], &store, &mut Probe::new())
         .unwrap()
         .0;
     let mut updated_objects = Staged::new();
     updated.stage(&mut updated_objects);
     let ceiling = updated_objects.objects()[0].1.len();
     let reads = store.reads();
-    let mut budget = StageBudget::new(2);
-    let mut leaves = 0;
+    // New: the extension, the branch and the updated bucket; the other
+    // bucket is the committed inline child and neither visited nor encoded.
+    let mut budget = StageBudget::new(3);
+    let mut values = 0;
     updated
         .preflight_with(ceiling, &mut budget, &mut |value, _| {
-            leaves += 1;
+            values += 1;
             assert_eq!(value, &[0x82]);
             Ok::<_, StageError>(value.len())
         })
         .unwrap();
-    assert_eq!(leaves, 1);
-    assert_eq!(budget.visited(), 2);
+    assert_eq!(values, 1);
+    assert_eq!(budget.visited(), 3);
     let mut actual = Sink::new(1);
     updated
-        .try_stage_with(&mut actual, &mut StageBudget::new(2), &mut |_, _, _| Ok(()))
+        .try_stage_with(&mut actual, &mut StageBudget::new(3), &mut |_, _, _| Ok(()))
         .unwrap();
     assert_eq!(actual.objects.objects(), updated_objects.objects());
     assert_eq!(store.reads(), reads);
@@ -432,7 +465,7 @@ fn staging_spends_the_preflight_visits_and_skips_committed_subtrees() {
             usize,
             StageError,
         > {
-            panic!("stored leaf callback")
+            panic!("stored value callback")
         })
         .unwrap();
     stored
@@ -475,7 +508,7 @@ fn nested_maps_stage_even_when_the_outer_object_was_already_recorded() {
 }
 
 #[test]
-fn short_roots_are_emitted_and_inline_children_are_only_visited() {
+fn short_roots_are_emitted_and_every_value_of_a_new_bucket_is_visited() {
     let mut map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new();
     for key in [0x10, 0x20] {
         map = map
@@ -483,11 +516,11 @@ fn short_roots_are_emitted_and_inline_children_are_only_visited() {
             .unwrap()
             .0;
     }
-    map.preflight_with(32, &mut StageBudget::new(3), &mut byte_size)
+    map.preflight_with(32, &mut StageBudget::new(1), &mut byte_size)
         .unwrap();
     let mut sink = Sink::new(1);
     let mut callbacks = 0;
-    map.try_stage_with(&mut sink, &mut StageBudget::new(3), &mut |_, _, _| {
+    map.try_stage_with(&mut sink, &mut StageBudget::new(1), &mut |_, _, _| {
         callbacks += 1;
         Ok(())
     })

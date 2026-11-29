@@ -1,4 +1,4 @@
-//! The persistent Merkle Patricia map.
+//! The persistent Merkle Patricia map with leaf buckets.
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
@@ -8,7 +8,7 @@ use alloy_trie::EMPTY_ROOT_HASH;
 use crate::{
     KeyRange, Link, NodeBox, NodeKind, NodeLoader, ObjectId, TrieError, TrieKey, TrieValue,
     nibbles::{self, common_prefix, join},
-    node::Node,
+    node::{BUCKET_WEIGHT, Entry, Held, Node, check_bucket_at, entry_weight},
     proof::ProofIter,
     range::Range,
     stage::{
@@ -21,23 +21,28 @@ use crate::{
 ///
 /// `nodes` follows the engine's visit semantics: every node an operation
 /// examines counts once per operation, whether it was already in memory or
-/// had to be loaded, and inline children count like any other node. A
-/// lookup counts the nodes on the key's path down to the terminal node; an
-/// insert counts the same path; a removal counts the path plus the sibling
-/// it examines when a branch collapses (at most one per removal); an
-/// iterator counts its seek path and every node it steps into. Nodes an
-/// update creates are not visits. `nodes` therefore depends only on the
-/// map's contents and the operation, never on cache warmth or on which
-/// nodes a handle holds in memory.
+/// had to be loaded, and inline children count like any other node; so
+/// does every value held by hash that the operation reads. A lookup counts
+/// the nodes on the key's path down to its bucket (and the value, when held
+/// by hash); an insert counts the same path, the branch below an extension
+/// the new key leaves (whose weight the new branch needs) and the replaced
+/// value when held by hash; a removal counts the path, the removed value
+/// when held by hash, and the siblings it examines when a branch collapses
+/// or merges; an iterator counts its seek path, every node it steps into
+/// and every value held by hash it yields. Nodes an update creates are not
+/// visits. `nodes` therefore depends only on the map's contents and the
+/// operation, never on cache warmth or on which nodes a handle holds in
+/// memory.
 ///
-/// `loads` counts the stored links an operation followed through its
-/// loader (cache hits in the loader included). It depends on what the
-/// handle already holds in memory and is physical instrumentation only.
+/// `loads` counts the stored links and value objects an operation followed
+/// through its loader (cache hits in the loader included). It depends on
+/// what the handle already holds in memory and is physical instrumentation
+/// only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
-    /// Nodes examined.
+    /// Nodes (and values held by hash) examined.
     pub nodes: u64,
-    /// Stored links followed through the loader.
+    /// Stored links and value objects followed through the loader.
     pub loads: u64,
 }
 
@@ -96,20 +101,48 @@ where
     Ok(Some(node))
 }
 
-/// Checks that a leaf whose key ends `end` nibbles below the root holds a
-/// whole-byte key of at most `max` nibbles (twice the key type's
-/// [`TrieKey::MAX_LEN`]). The bound comes from the key type, never from a
-/// requested key, so an unrelated leaf is not judged by a query's length.
-pub(crate) fn check_leaf_end(end: usize, max: usize) -> Result<(), TrieError> {
-    if !end.is_multiple_of(2) {
-        Err(TrieError::inconsistent("leaf key ends inside a byte"))
-    } else if end > max {
-        Err(TrieError::inconsistent(
-            "leaf key exceeds the key length bound",
-        ))
-    } else {
-        Ok(())
+/// Returns the value an entry holds, counting a value held by hash as a
+/// visit and loading it when it is a committed object.
+pub(crate) fn read_value<V, L>(held: &Held<V>, loader: &L, probe: &mut Probe) -> Result<V, L::Error>
+where
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    match held {
+        Held::Inline { value, .. } => Ok(value.clone()),
+        Held::Object(object) => {
+            probe.nodes += 1;
+            Ok(object.value.clone())
+        }
+        Held::Stored(id) => {
+            probe.nodes += 1;
+            probe.loads += 1;
+            loader.load_value(id)
+        }
     }
+}
+
+/// Checks a bucket whose position is `depth` nibbles below the root: every
+/// key ends on a byte boundary within `max` nibbles (twice the key type's
+/// [`TrieKey::MAX_LEN`]) and a bucket of several entries weighs at most
+/// [`BUCKET_WEIGHT`]. Returns its weight. The bound comes from the key type,
+/// never from a requested key, so an unrelated bucket is not judged by a
+/// query's length.
+pub(crate) fn check_bucket<V: TrieValue>(
+    depth: usize,
+    max: usize,
+    shared: &[u8],
+    entries: &[Entry<V>],
+) -> Result<u64, TrieError> {
+    check_bucket_at(
+        depth,
+        max,
+        shared.len(),
+        entries
+            .iter()
+            .map(|entry| (entry.rest.len(), entry.value.stored_len())),
+    )
+    .map_err(TrieError::inconsistent)
 }
 
 /// Checks that an inner node (a branch at `end`, or an extension ending at
@@ -143,18 +176,17 @@ pub(crate) fn key_nibbles<K: TrieKey>(key: &K) -> Vec<u8> {
     nibbles::unpack(&bytes)
 }
 
-/// A persistent hexary Merkle Patricia map with bounded, prefix-free,
-/// variable-length keys.
+/// A persistent hexary Merkle Patricia map with leaf buckets, over bounded,
+/// prefix-free, variable-length keys.
 ///
-/// The node encoding is the Ethereum MPT encoding of `alloy_trie::nodes`,
-/// hashed with keccak256, and the shape is canonical: branches have at least
-/// two children and no value, extensions only precede branches, and every
-/// update restores that form (a removal collapses a branch left with one
-/// child and merges extension paths, loading the remaining sibling if it is
-/// stored). The root hash therefore depends only on the key/value set, and
-/// equals the root `alloy_trie::HashBuilder` computes over the same sorted
-/// leaves. Since branches hold no values, the key set must be prefix-free
-/// (see [`TrieKey`]); keys may otherwise have any length up to
+/// The shape is canonical: the node at a position is decided by the entries
+/// below it alone (a bucket when they are one entry or weigh at most
+/// [`BUCKET_WEIGHT`], otherwise a branch with an extension above it when the
+/// keys share more nibbles), and every update restores that form: a bucket
+/// over the weight splits, and a branch at or under it merges its children
+/// into one bucket, loading them. The root hash therefore depends only on
+/// the key/value set. Since branches hold no values, the key set must be
+/// prefix-free (see [`TrieKey`]); keys may otherwise have any length up to
 /// `K::MAX_LEN`, and a key path visits at most `2·K::MAX_LEN + 1` nodes.
 ///
 /// A handle is a root [`Link`] and the entry count. Cloning is O(1); an
@@ -241,9 +273,10 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     /// The root hash: keccak256 of the root node's encoding, or
     /// `EMPTY_ROOT_HASH` for the empty map.
     ///
-    /// Only nodes built in memory since the last computation are encoded
-    /// and hashed; the result is cached in them. It never reads the store,
-    /// because a stored link's hash is its id, so it cannot fail.
+    /// Only nodes and value objects built in memory since the last
+    /// computation are encoded and hashed; the result is cached in them. It
+    /// never reads the store, because a stored link's hash is its id, so it
+    /// cannot fail.
     pub fn root_hash(&self) -> ObjectId {
         match &self.root {
             Link::Empty => EMPTY_ROOT_HASH,
@@ -300,9 +333,15 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
             };
             let rest = &key[position..];
             match &node.node {
-                Node::Leaf { path, value } => {
-                    check_leaf_end(position + path.len(), max)?;
-                    return Ok((**path == *rest).then(|| value.clone()));
+                Node::Bucket { shared, entries } => {
+                    check_bucket(position, max, shared, entries)?;
+                    let Some(tail) = rest.strip_prefix(&**shared) else {
+                        return Ok(None);
+                    };
+                    return match entries.binary_search_by(|entry| (*entry.rest).cmp(tail)) {
+                        Ok(index) => Ok(Some(read_value(&entries[index].value, loader, probe)?)),
+                        Err(_) => Ok(None),
+                    };
                 }
                 Node::Extension { path, child } => {
                     check_inner_end(position + path.len(), max)?;
@@ -313,7 +352,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                     link = child.clone();
                     role = Role::ExtensionChild;
                 }
-                Node::Branch { children } => {
+                Node::Branch { children, .. } => {
                     check_inner_end(position, max)?;
                     // A key ending at a branch is a strict prefix of stored
                     // keys; branches hold no values, so it is absent.
@@ -333,8 +372,8 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     ///
     /// A value whose encoding is empty is rejected with
     /// [`TrieError::EmptyValue`] before anything is visited or read; the
-    /// check is [`TrieValue::encodes_empty`], which by default encodes the
-    /// value once.
+    /// check is [`TrieValue::encoded_len`], which by default encodes the
+    /// value once. A replaced value held by hash is read (one more visit).
     pub fn insert<L>(
         &self,
         key: &K,
@@ -345,16 +384,18 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     where
         L: NodeLoader<V> + ?Sized,
     {
-        if value.encodes_empty() {
-            return Err(TrieError::EmptyValue.into());
-        }
+        let value = Held::new(value)?;
         let key = key_nibbles(key);
         let at = At {
             depth: 0,
             max: max_nibbles::<K>(),
         };
-        let (root, previous) = insert_at(&self.root, Role::Root, at, &key, value, loader, probe)?;
-        let len = if previous.is_some() {
+        let change = update_at(&self.root, at, &key, &Op::Insert(value), loader, probe)?
+            .ok_or(TrieError::inconsistent("an insert changed nothing"))?;
+        let root = change
+            .node
+            .ok_or(TrieError::inconsistent("an insert emptied the map"))?;
+        let len = if change.previous.is_some() {
             self.len
         } else {
             self.len
@@ -367,15 +408,17 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                 len,
                 key: PhantomData,
             },
-            previous,
+            change.previous,
         ))
     }
 
     /// Returns a new version without `key`, plus the value it held.
     ///
     /// Removing an absent key returns a handle sharing this root. A branch
-    /// left with a single child collapses into its parent's path; if that
-    /// child is stored it is loaded to learn its type.
+    /// left with a single child collapses into its parent's path, and a
+    /// branch left at or under [`BUCKET_WEIGHT`] merges its children into
+    /// one bucket; the siblings either needs are loaded when stored. A
+    /// removed value held by hash is read (one more visit).
     pub fn remove<L>(
         &self,
         key: &K,
@@ -390,29 +433,28 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
             depth: 0,
             max: max_nibbles::<K>(),
         };
-        match remove_at(&self.root, Role::Root, at, &key, loader, probe)? {
-            Removal::Absent => Ok((self.clone(), None)),
-            Removal::Removed { replacement, value } => {
-                let len = self
-                    .len
-                    .checked_sub(1)
-                    .ok_or(TrieError::inconsistent("entry count below the entries"))?;
-                let root = replacement.map_or(Link::Empty, Link::Mem);
-                if root.is_empty() != (len == 0) {
-                    return Err(
-                        TrieError::inconsistent("entry count disagrees with the trie").into(),
-                    );
-                }
-                Ok((
-                    Self {
-                        root,
-                        len,
-                        key: PhantomData,
-                    },
-                    Some(value),
-                ))
-            }
+        let Some(change) = update_at(&self.root, at, &key, &Op::Remove, loader, probe)? else {
+            return Ok((self.clone(), None));
+        };
+        let value = change
+            .previous
+            .ok_or(TrieError::inconsistent("a removal found no value"))?;
+        let len = self
+            .len
+            .checked_sub(1)
+            .ok_or(TrieError::inconsistent("entry count below the entries"))?;
+        let root = change.node.map_or(Link::Empty, Link::Mem);
+        if root.is_empty() != (len == 0) {
+            return Err(TrieError::inconsistent("entry count disagrees with the trie").into());
         }
+        Ok((
+            Self {
+                root,
+                len,
+                key: PhantomData,
+            },
+            Some(value),
+        ))
     }
 
     /// Iterates lazily, in encoded key order, over entries with keys at
@@ -445,14 +487,16 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         Range::new(self.root.clone(), None, loader)
     }
 
-    /// Emits, lazily, the proof nodes for `key`: the root node, then every
-    /// hash-referenced node on the key's path, in path order.
+    /// Emits, lazily, the proof items for `key`: the root node, then every
+    /// hash-referenced node on the key's path, in path order, and, when the
+    /// key is present and its value is held by hash, the value object.
     ///
     /// Inline nodes are part of their parent's bytes and are never emitted
-    /// on their own. The proof is the same for a present and an absent key:
-    /// it ends at the leaf, at the leaf or extension that diverges from the
-    /// key, or at the branch whose slot for the key is empty. The empty map
-    /// has an empty proof. Verify with [`walk`](crate::walk).
+    /// on their own. The path is the same for a present and an absent key:
+    /// it ends at the bucket the key belongs to (which holds it or not), at
+    /// the extension that diverges from the key, or at the branch whose slot
+    /// for the key is empty. The empty map has an empty proof. Verify with
+    /// [`walk`](crate::walk).
     pub fn proof<'l, L>(&self, key: &K, loader: &'l L) -> ProofIter<'l, V, L>
     where
         L: NodeLoader<V> + ?Sized,
@@ -466,10 +510,13 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     }
 
     /// Emits a complete interval witness, opening only the subtrees whose
-    /// key prefix can intersect `range`. Bounds are raw encoded byte strings
-    /// (inclusive, exclusive or unbounded) and need not be encodings of
-    /// keys. Verify with [`walk_interval`](crate::walk_interval), passing
-    /// `K::MAX_LEN` as the key bound.
+    /// key prefix can intersect `range`: every node that can hold a key of
+    /// the interval, buckets whole, each followed by the value objects of
+    /// its entries in the interval whose values are held by hash. Bounds are
+    /// raw encoded byte strings (inclusive, exclusive or unbounded) and need
+    /// not be encodings of keys. Verify with
+    /// [`walk_interval`](crate::walk_interval), passing `K::MAX_LEN` as the
+    /// key bound.
     pub fn interval_proof<'l, L>(
         &self,
         range: &KeyRange,
@@ -494,25 +541,25 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         nodes
     }
 
-    /// Stages this map's new nodes into `sink`, and, through
+    /// Stages this map's new objects into `sink`, and, through
     /// [`TrieValue::stage_nested`], the new nodes of maps nested in the
-    /// values of new leaves.
+    /// values of new buckets.
     ///
-    /// Emits the root (whatever its size) and every other node of 32 bytes
-    /// or more that an update built in memory; stops at stored links and at
-    /// nodes decoded from the store (`from_store`); never emits an inline
-    /// node. Every new node is walked, and every leaf value of one is
-    /// visited, even when the sink already holds the node's id (the sink
-    /// deduplicates what it keeps). Hashes whatever is not hashed yet;
-    /// reads nothing.
+    /// Emits the root (whatever its size), every other node of 32 bytes or
+    /// more that an update built in memory, and every value object an update
+    /// built; stops at stored links and at nodes decoded from the store
+    /// (`from_store`); never emits an inline node. Every new node is walked,
+    /// and every value of a new bucket is visited, even when the sink
+    /// already holds the node's id (the sink deduplicates what it keeps).
+    /// Hashes whatever is not hashed yet; reads nothing.
     pub fn stage(&self, sink: &mut dyn ObjectSink) {
         stage_link(&self.root, sink, &mut |value, sink| {
             value.stage_nested(sink)
         });
     }
 
-    /// Stages like [`stage`](Self::stage), but hands every leaf value of a
-    /// new node to `nested` instead of [`TrieValue::stage_nested`].
+    /// Stages like [`stage`](Self::stage), but hands every value of a new
+    /// bucket to `nested` instead of [`TrieValue::stage_nested`].
     ///
     /// For values whose nested maps belong to another object space: the
     /// caller stages them into that space's sink.
@@ -520,18 +567,19 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         stage_link(&self.root, sink, &mut |value, _| nested(value));
     }
 
-    /// Checks new nodes' full encoded-size bounds without encoding, hashing or
-    /// reading storage. Even a new node with an already cached hash is checked.
+    /// Checks new nodes' and new value objects' full encoded-size bounds
+    /// without encoding, hashing or reading storage. Even a new node with an
+    /// already cached hash is checked.
     ///
     /// `value_size` must return a checked upper bound on `TrieValue::encode`'s
     /// output length without calling that encoder. It must also synchronously
     /// preflight every nested map using this same `budget`. This walk adds
     /// compact-path, RLP-list/string and child-reference framing. Bounds can
     /// conservatively reject a fitting node (notably one-byte values); accepted
-    /// nodes cannot exceed the ceiling when the callback's bounds are correct.
+    /// objects cannot exceed the ceiling when the callback's bounds are correct.
     ///
     /// Preflight all maps before calling any root/hash/staging method: encoding
-    /// a parent leaf can indirectly hash its nested maps. A fresh budget with
+    /// a parent bucket can indirectly hash its nested maps. A fresh budget with
     /// the same limit is then used for [`try_stage_with`](Self::try_stage_with).
     pub fn preflight_with<E: From<StageError>>(
         &self,
@@ -542,7 +590,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         preflight_link(&self.root, max_object_bytes, budget, value_size).map(|_| ())
     }
 
-    /// Stages preflighted new nodes with immediate error propagation.
+    /// Stages preflighted new objects with immediate error propagation.
     ///
     /// Run [`preflight_with`](Self::preflight_with) for the complete reachable
     /// graph first: computing a parent reference hashes its new descendants
@@ -561,49 +609,6 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     }
 }
 
-/// The result of a removal below some link.
-enum Removal<V> {
-    Absent,
-    Removed {
-        /// The normalized replacement node; `None` if nothing is left.
-        replacement: Option<Arc<NodeBox<V>>>,
-        value: V,
-    },
-}
-
-fn leaf<V>(path: &[u8], value: V) -> Arc<NodeBox<V>> {
-    NodeBox::new(Node::Leaf {
-        path: path.into(),
-        value,
-    })
-}
-
-/// A branch holding exactly two children in distinct slots.
-fn branch_of_two<V>(first: (u8, Link<V>), second: (u8, Link<V>)) -> Arc<NodeBox<V>> {
-    let mut children: [Link<V>; 16] = std::array::from_fn(|_| Link::Empty);
-    children[usize::from(first.0)] = first.1;
-    children[usize::from(second.0)] = second.1;
-    NodeBox::new(Node::Branch {
-        children: Box::new(children),
-    })
-}
-
-/// `branch`, preceded by an extension over `prefix` when that is nonempty.
-fn above<V>(prefix: &[u8], branch: Arc<NodeBox<V>>) -> Arc<NodeBox<V>> {
-    if prefix.is_empty() {
-        branch
-    } else {
-        NodeBox::new(Node::Extension {
-            path: prefix.into(),
-            child: Link::Mem(branch),
-        })
-    }
-}
-
-/// The node replacing the one an insert descended into, and the value it
-/// replaced.
-type Inserted<V> = (Arc<NodeBox<V>>, Option<V>);
-
 /// Where an update stands: the depth of the node in nibbles and the key
 /// type's nibble bound.
 #[derive(Clone, Copy)]
@@ -621,219 +626,134 @@ impl At {
     }
 }
 
-fn insert_at<V, L>(
-    link: &Link<V>,
-    role: Role,
-    at: At,
-    rest: &[u8],
-    value: V,
-    loader: &L,
-    probe: &mut Probe,
-) -> Result<Inserted<V>, L::Error>
-where
-    V: TrieValue,
-    L: NodeLoader<V> + ?Sized,
-{
-    let Some(node) = resolve(link, role, loader, probe)? else {
-        return Ok((leaf(rest, value), None));
-    };
-    match &node.node {
-        Node::Leaf {
-            path,
-            value: existing,
-        } => {
-            check_leaf_end(at.depth + path.len(), at.max)?;
-            if **path == *rest {
-                return Ok((leaf(rest, value), Some(existing.clone())));
-            }
-            let common = common_prefix(path, rest);
-            if common == path.len() || common == rest.len() {
-                // One key is a strict prefix of the other.
-                return Err(TrieError::KeyNotPrefixFree.into());
-            }
-            let branch = branch_of_two(
-                (
-                    path[common],
-                    Link::Mem(leaf(&path[common + 1..], existing.clone())),
-                ),
-                (rest[common], Link::Mem(leaf(&rest[common + 1..], value))),
-            );
-            Ok((above(&rest[..common], branch), None))
-        }
-        Node::Extension { path, child } => {
-            check_inner_end(at.depth + path.len(), at.max)?;
-            let common = common_prefix(path, rest);
-            if common == path.len() {
-                let (child, previous) = insert_at(
-                    child,
-                    Role::ExtensionChild,
-                    at.below(common),
-                    &rest[common..],
-                    value,
-                    loader,
-                    probe,
-                )?;
-                let extension = NodeBox::new(Node::Extension {
-                    path: path.clone(),
-                    child: Link::Mem(child),
-                });
-                return Ok((extension, previous));
-            }
-            if common == rest.len() {
-                // The key ends inside the extension: a prefix of the keys below.
-                return Err(TrieError::KeyNotPrefixFree.into());
-            }
-            // The key leaves the extension at `common`: a new branch there
-            // holds the rest of the extension (or its branch directly) and
-            // the new leaf. The old child is kept as it was, unloaded.
-            let old = if common + 1 == path.len() {
-                child.clone()
-            } else {
-                Link::Mem(NodeBox::new(Node::Extension {
-                    path: path[common + 1..].into(),
-                    child: child.clone(),
-                }))
-            };
-            let branch = branch_of_two(
-                (path[common], old),
-                (rest[common], Link::Mem(leaf(&rest[common + 1..], value))),
-            );
-            Ok((above(&rest[..common], branch), None))
-        }
-        Node::Branch { children } => {
-            check_inner_end(at.depth, at.max)?;
-            // A key ending at a branch is a prefix of the keys below it.
-            let (&nibble, tail) = rest.split_first().ok_or(TrieError::KeyNotPrefixFree)?;
-            let slot = usize::from(nibble);
-            let (child, previous) = insert_at(
-                &children[slot],
-                Role::Child,
-                at.below(1),
-                tail,
-                value,
-                loader,
-                probe,
-            )?;
-            let mut children = children.clone();
-            children[slot] = Link::Mem(child);
-            Ok((NodeBox::new(Node::Branch { children }), previous))
+/// What an update does at the bottom of its path.
+enum Op<V> {
+    Insert(Held<V>),
+    Remove,
+}
+
+/// The new node at a position after an update below it.
+struct Change<V> {
+    /// The canonical node for the new entries; `None` if none are left.
+    node: Option<Arc<NodeBox<V>>>,
+    /// The weight of the entries below the position before the update.
+    before: u64,
+    /// The weight after.
+    after: u64,
+    /// The value the update replaced or removed.
+    previous: Option<V>,
+}
+
+/// An entry being rearranged: its key below the position the rearrangement
+/// started at, its value and its weight.
+pub(crate) struct Item<V> {
+    pub(crate) rest: Vec<u8>,
+    pub(crate) value: Held<V>,
+    pub(crate) weight: u64,
+}
+
+impl<V: TrieValue> Item<V> {
+    fn new(depth: usize, rest: Vec<u8>, value: Held<V>) -> Self {
+        let weight = entry_weight(depth + rest.len(), value.stored_len());
+        Self {
+            rest,
+            value,
+            weight,
         }
     }
 }
 
-fn remove_at<V, L>(
-    link: &Link<V>,
-    role: Role,
-    at: At,
-    rest: &[u8],
-    loader: &L,
-    probe: &mut Probe,
-) -> Result<Removal<V>, L::Error>
-where
-    V: TrieValue,
-    L: NodeLoader<V> + ?Sized,
-{
-    let Some(node) = resolve(link, role, loader, probe)? else {
-        return Ok(Removal::Absent);
-    };
-    match &node.node {
-        Node::Leaf { path, value } => {
-            check_leaf_end(at.depth + path.len(), at.max)?;
-            Ok(if **path == *rest {
-                Removal::Removed {
-                    replacement: None,
-                    value: value.clone(),
-                }
-            } else {
-                Removal::Absent
+/// The canonical node of sorted, prefix-free `items` whose keys share their
+/// first `offset` nibbles below the items' common position, with its
+/// weight; `None` for no items. This is the shape rule: one entry, or
+/// entries weighing at most [`BUCKET_WEIGHT`], are a bucket over their
+/// longest common prefix; otherwise the node is a branch at the first
+/// nibble where the keys differ, below an extension over the nibbles they
+/// share, and each child is decided the same way.
+pub(crate) fn build<V: TrieValue>(
+    items: &[Item<V>],
+    offset: usize,
+) -> Option<(Arc<NodeBox<V>>, u64)> {
+    let (first, last) = (items.first()?, items.last()?);
+    let weight: u64 = items.iter().map(|item| item.weight).sum();
+    let shared = common_prefix(&first.rest[offset..], &last.rest[offset..]);
+    let at = offset + shared;
+    let path = &first.rest[offset..at];
+    if items.len() == 1 || weight <= BUCKET_WEIGHT {
+        let entries = items
+            .iter()
+            .map(|item| Entry {
+                rest: item.rest[at..].into(),
+                value: item.value.clone(),
             })
-        }
-        Node::Extension { path, child } => {
-            check_inner_end(at.depth + path.len(), at.max)?;
-            if !rest.starts_with(path) {
-                return Ok(Removal::Absent);
-            }
-            match remove_at(
-                child,
-                Role::ExtensionChild,
-                at.below(path.len()),
-                &rest[path.len()..],
-                loader,
-                probe,
-            )? {
-                Removal::Absent => Ok(Removal::Absent),
-                Removal::Removed {
-                    replacement: Some(child),
-                    value,
-                } => Ok(Removal::Removed {
-                    replacement: Some(prefixed(path, &Link::Mem(Arc::clone(&child)), &child)),
-                    value,
-                }),
-                Removal::Removed {
-                    replacement: None, ..
-                } => Err(TrieError::inconsistent("extension over an emptied branch").into()),
-            }
-        }
-        Node::Branch { children } => {
-            check_inner_end(at.depth, at.max)?;
-            // A key ending at a branch is not stored: branches hold no values.
-            let Some((&nibble, tail)) = rest.split_first() else {
-                return Ok(Removal::Absent);
-            };
-            let slot = usize::from(nibble);
-            match remove_at(
-                &children[slot],
-                Role::Child,
-                at.below(1),
-                tail,
-                loader,
-                probe,
-            )? {
-                Removal::Absent => Ok(Removal::Absent),
-                Removal::Removed { replacement, value } => {
-                    let mut children = children.clone();
-                    children[slot] = replacement.map_or(Link::Empty, Link::Mem);
-                    Ok(Removal::Removed {
-                        replacement: Some(normalize_branch(children, loader, probe)?),
-                        value,
-                    })
-                }
-            }
-        }
+            .collect();
+        return Some((
+            NodeBox::new(Node::Bucket {
+                shared: path.into(),
+                entries,
+            }),
+            weight,
+        ));
+    }
+    let mut children: [Link<V>; 16] = std::array::from_fn(|_| Link::Empty);
+    let mut start = 0;
+    while let Some(item) = items.get(start) {
+        // Prefix-free keys that differ at `at` all have a nibble there.
+        let nibble = item.rest[at];
+        let end = start + items[start..].partition_point(|item| item.rest[at] == nibble);
+        let (child, _) = build(&items[start..end], at + 1)?;
+        children[usize::from(nibble)] = Link::Mem(child);
+        start = end;
+    }
+    let branch = NodeBox::new(Node::Branch {
+        children: Box::new(children),
+        weight,
+    });
+    Some((above(path, branch), weight))
+}
+
+/// A bucket of one entry: its whole remaining key is the shared path.
+fn single<V>(rest: &[u8], value: Held<V>) -> Arc<NodeBox<V>> {
+    NodeBox::new(Node::Bucket {
+        shared: rest.into(),
+        entries: Box::new([Entry {
+            rest: Box::new([]),
+            value,
+        }]),
+    })
+}
+
+/// A branch holding exactly two children in distinct slots.
+fn branch_of_two<V>(first: (u8, Link<V>), second: (u8, Link<V>), weight: u64) -> Arc<NodeBox<V>> {
+    let mut children: [Link<V>; 16] = std::array::from_fn(|_| Link::Empty);
+    children[usize::from(first.0)] = first.1;
+    children[usize::from(second.0)] = second.1;
+    NodeBox::new(Node::Branch {
+        children: Box::new(children),
+        weight,
+    })
+}
+
+/// `branch`, preceded by an extension over `prefix` when that is nonempty.
+fn above<V>(prefix: &[u8], branch: Arc<NodeBox<V>>) -> Arc<NodeBox<V>> {
+    if prefix.is_empty() {
+        branch
+    } else {
+        NodeBox::new(Node::Extension {
+            path: prefix.into(),
+            child: Link::Mem(branch),
+        })
     }
 }
 
-/// Rebuilds a branch after a removal below it, collapsing it into its only
-/// remaining child when one is left.
-fn normalize_branch<V, L>(
-    children: Box<[Link<V>; 16]>,
-    loader: &L,
-    probe: &mut Probe,
-) -> Result<Arc<NodeBox<V>>, L::Error>
-where
-    V: TrieValue,
-    L: NodeLoader<V> + ?Sized,
-{
-    let mut occupied = (0u8..)
-        .zip(children.iter())
-        .filter(|(_, child)| !child.is_empty());
-    let (Some((nibble, only)), None) = (occupied.next(), occupied.next()) else {
-        return Ok(NodeBox::new(Node::Branch { children }));
-    };
-    // A single child is left: load it (a counted visit) to merge its path.
-    let sibling = resolve(only, Role::Child, loader, probe)?
-        .ok_or(TrieError::inconsistent("empty link counted as a child"))?;
-    Ok(prefixed(&[nibble], only, &sibling))
-}
-
-/// Puts `prefix` in front of `node`, reached through `link`: a leaf or an
+/// Puts `prefix` in front of `node`, reached through `link`: a bucket or an
 /// extension absorbs the prefix into its path; a branch gets an extension
 /// over `prefix` that keeps `link` as it was (stored or in memory).
 fn prefixed<V: Clone>(prefix: &[u8], link: &Link<V>, node: &NodeBox<V>) -> Arc<NodeBox<V>> {
     match &node.node {
-        Node::Leaf { path, value } => NodeBox::new(Node::Leaf {
-            path: join(prefix, path),
-            value: value.clone(),
+        Node::Bucket { shared, entries } => NodeBox::new(Node::Bucket {
+            shared: join(prefix, shared),
+            entries: entries.clone(),
         }),
         Node::Extension { path, child } => NodeBox::new(Node::Extension {
             path: join(prefix, path),
@@ -844,6 +764,337 @@ fn prefixed<V: Clone>(prefix: &[u8], link: &Link<V>, node: &NodeBox<V>) -> Arc<N
             child: link.clone(),
         }),
     }
+}
+
+/// A node the update descended through, rebuilt on the way back up.
+enum Step<V> {
+    /// An extension over `path`; the update continued below it.
+    Extension { path: Box<[u8]> },
+    /// A branch at `at` of weight `weight`; the update continued in `slot`.
+    Branch {
+        node: Arc<NodeBox<V>>,
+        at: At,
+        slot: usize,
+        weight: u64,
+    },
+}
+
+/// Applies `op` to the key whose nibbles are `key`, in the map behind
+/// `root`. Returns the canonical root node of the map's new entries, or
+/// `None` when nothing changed (a removal of an absent key).
+///
+/// The walk descends iteratively to the bucket the key belongs to (or to
+/// where it leaves the trie), decides the new node there, then rebuilds the
+/// path bottom-up: an extension puts its path in front of the node below,
+/// a branch takes the new child and weight and collapses or merges where
+/// the shape rule says so. Its stack is the path, not the call stack.
+fn update_at<V, L>(
+    root: &Link<V>,
+    at: At,
+    key: &[u8],
+    op: &Op<V>,
+    loader: &L,
+    probe: &mut Probe,
+) -> Result<Option<Change<V>>, L::Error>
+where
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    let mut steps: Vec<Step<V>> = Vec::new();
+    let mut link = root.clone();
+    let mut role = Role::Root;
+    let mut at = at;
+    let bottom = loop {
+        let rest = &key[at.depth..];
+        let Some(node) = resolve(&link, role, loader, probe)? else {
+            break match op {
+                Op::Remove => None,
+                Op::Insert(value) => Some(Change {
+                    node: Some(single(rest, value.clone())),
+                    before: 0,
+                    after: entry_weight(at.depth + rest.len(), value.stored_len()),
+                    previous: None,
+                }),
+            };
+        };
+        match &node.node {
+            Node::Bucket { shared, entries } => {
+                break update_bucket(at, shared, entries, rest, op, loader, probe)?;
+            }
+            Node::Extension { path, child } => {
+                check_inner_end(at.depth + path.len(), at.max)?;
+                if rest.starts_with(path) {
+                    steps.push(Step::Extension { path: path.clone() });
+                    at = at.below(path.len());
+                    link = child.clone();
+                    role = Role::ExtensionChild;
+                    continue;
+                }
+                break leave_extension(at, path, child, rest, op, loader, probe)?;
+            }
+            Node::Branch { children, weight } => {
+                check_inner_end(at.depth, at.max)?;
+                // A key ending at a branch is a prefix of the keys below it:
+                // never stored, and not insertable.
+                let Some(&nibble) = rest.first() else {
+                    break match op {
+                        Op::Remove => None,
+                        Op::Insert(_) => return Err(TrieError::KeyNotPrefixFree.into()),
+                    };
+                };
+                let slot = usize::from(nibble);
+                link = children[slot].clone();
+                steps.push(Step::Branch {
+                    node: Arc::clone(&node),
+                    at,
+                    slot,
+                    weight: *weight,
+                });
+                at = at.below(1);
+                role = Role::Child;
+            }
+        }
+    };
+    let Some(mut change) = bottom else {
+        return Ok(None);
+    };
+    while let Some(step) = steps.pop() {
+        change = match step {
+            Step::Extension { path } => {
+                let child = change
+                    .node
+                    .ok_or(TrieError::inconsistent("extension over an emptied branch"))?;
+                Change {
+                    node: Some(prefixed(&path, &Link::Mem(Arc::clone(&child)), &child)),
+                    ..change
+                }
+            }
+            Step::Branch {
+                node,
+                at,
+                slot,
+                weight,
+            } => {
+                let Node::Branch { children, .. } = &node.node else {
+                    return Err(TrieError::inconsistent("a branch step is not a branch").into());
+                };
+                // The other children keep their weight; a branch has at
+                // least two, so the updated one weighed less than the branch.
+                let after = weight
+                    .checked_sub(change.before)
+                    .filter(|others| *others > 0)
+                    .and_then(|others| others.checked_add(change.after))
+                    .ok_or(TrieError::inconsistent(
+                        "branch weight not above its child's",
+                    ))?;
+                let mut children = children.clone();
+                children[slot] = change.node.map_or(Link::Empty, Link::Mem);
+                Change {
+                    node: Some(normalize_branch(at, children, slot, after, loader, probe)?),
+                    before: weight,
+                    after,
+                    previous: change.previous,
+                }
+            }
+        };
+    }
+    Ok(Some(change))
+}
+
+/// The bottom of an update in a bucket at `at`: the canonical node of the
+/// bucket's entries with the key inserted, replaced or removed (a bucket,
+/// or the subtree a split makes), or `None` for a removal of an absent key.
+fn update_bucket<V, L>(
+    at: At,
+    shared: &[u8],
+    entries: &[Entry<V>],
+    rest: &[u8],
+    op: &Op<V>,
+    loader: &L,
+    probe: &mut Probe,
+) -> Result<Option<Change<V>>, L::Error>
+where
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    let before = check_bucket(at.depth, at.max, shared, entries)?;
+    let mut items: Vec<Item<V>> = entries
+        .iter()
+        .map(|entry| {
+            Item::new(
+                at.depth,
+                join(shared, &entry.rest).into_vec(),
+                entry.value.clone(),
+            )
+        })
+        .collect();
+    let found = items.binary_search_by(|item| item.rest.as_slice().cmp(rest));
+    let previous = match (op, found) {
+        (Op::Remove, Err(_)) => return Ok(None),
+        (Op::Remove, Ok(index)) => {
+            let removed = items.remove(index);
+            Some(read_value(&removed.value, loader, probe)?)
+        }
+        (Op::Insert(value), Ok(index)) => {
+            let replaced = std::mem::replace(
+                &mut items[index],
+                Item::new(at.depth, rest.to_vec(), value.clone()),
+            );
+            Some(read_value(&replaced.value, loader, probe)?)
+        }
+        (Op::Insert(value), Err(index)) => {
+            // In sorted order a key's extensions follow it directly, and the
+            // key it extends precedes it directly.
+            let extends = index
+                .checked_sub(1)
+                .is_some_and(|before| rest.starts_with(&items[before].rest));
+            let extended = items
+                .get(index)
+                .is_some_and(|after| after.rest.starts_with(rest));
+            if extends || extended {
+                return Err(TrieError::KeyNotPrefixFree.into());
+            }
+            items.insert(index, Item::new(at.depth, rest.to_vec(), value.clone()));
+            None
+        }
+    };
+    Ok(Some(Change {
+        after: items.iter().map(|item| item.weight).sum(),
+        node: build(&items, 0).map(|(node, _)| node),
+        before,
+        previous,
+    }))
+}
+
+/// The bottom of an update whose key leaves the extension `path` (over the
+/// branch `child`) at `at`: absent for a removal; for an insert, a new branch
+/// where the key leaves, holding the rest of the extension and the new
+/// entry. Its weight needs the old branch's weight, so the branch is
+/// examined (loaded if stored).
+fn leave_extension<V, L>(
+    at: At,
+    path: &[u8],
+    child: &Link<V>,
+    rest: &[u8],
+    op: &Op<V>,
+    loader: &L,
+    probe: &mut Probe,
+) -> Result<Option<Change<V>>, L::Error>
+where
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    let Op::Insert(value) = op else {
+        return Ok(None);
+    };
+    let common = common_prefix(path, rest);
+    if common == rest.len() {
+        // The key ends inside the extension: a prefix of the keys below.
+        return Err(TrieError::KeyNotPrefixFree.into());
+    }
+    let branch = resolve(child, Role::ExtensionChild, loader, probe)?
+        .ok_or(TrieError::inconsistent("extension without a child"))?;
+    let Node::Branch { weight: below, .. } = &branch.node else {
+        return Err(TrieError::inconsistent("extension child is not a branch").into());
+    };
+    // The old branch keeps its stored link; only the part of the extension
+    // below the new branch is rebuilt.
+    let old = if common + 1 == path.len() {
+        child.clone()
+    } else {
+        Link::Mem(NodeBox::new(Node::Extension {
+            path: path[common + 1..].into(),
+            child: child.clone(),
+        }))
+    };
+    let after = below
+        .checked_add(entry_weight(at.depth + rest.len(), value.stored_len()))
+        .ok_or(TrieError::inconsistent("weight overflow"))?;
+    let new = Link::Mem(single(&rest[common + 1..], value.clone()));
+    let branch = branch_of_two((path[common], old), (rest[common], new), after);
+    Ok(Some(Change {
+        node: Some(above(&rest[..common], branch)),
+        before: *below,
+        after,
+        previous: None,
+    }))
+}
+
+/// The node at a branch's position after the child in `updated` changed and
+/// the entries below now weigh `weight`: the branch itself; its only child
+/// with the slot's nibble in front (a collapse); or, at or under
+/// [`BUCKET_WEIGHT`], one bucket of every entry below (a merge). The
+/// siblings a collapse or a merge needs are examined (loaded if stored);
+/// the updated child was built by this update and is not a visit.
+fn normalize_branch<V, L>(
+    at: At,
+    children: Box<[Link<V>; 16]>,
+    updated: usize,
+    weight: u64,
+    loader: &L,
+    probe: &mut Probe,
+) -> Result<Arc<NodeBox<V>>, L::Error>
+where
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    let occupied = children.iter().filter(|child| !child.is_empty()).count();
+    let child = |slot: usize, probe: &mut Probe| -> Result<Arc<NodeBox<V>>, L::Error> {
+        let found = match &children[slot] {
+            Link::Mem(node) if slot == updated => Some(Arc::clone(node)),
+            link => resolve(link, Role::Child, loader, probe)?,
+        };
+        Ok(found.ok_or(TrieError::inconsistent("empty link counted as a child"))?)
+    };
+    if occupied == 0 {
+        return Err(TrieError::inconsistent("branch left without children").into());
+    }
+    if occupied == 1 {
+        let slot = (0..16)
+            .find(|slot| !children[*slot].is_empty())
+            .expect("one child");
+        let only = child(slot, probe)?;
+        // The child weighs what the branch does, where that is visible.
+        let own = match &only.node {
+            Node::Bucket { shared, entries } => {
+                Some(check_bucket(at.depth + 1, at.max, shared, entries)?)
+            }
+            Node::Branch { weight, .. } => Some(*weight),
+            Node::Extension { .. } => None,
+        };
+        if own.is_some_and(|own| own != weight) {
+            return Err(TrieError::inconsistent("branch weight disagrees with its child").into());
+        }
+        return Ok(prefixed(&[slot as u8], &children[slot], &only));
+    }
+    if weight > BUCKET_WEIGHT {
+        return Ok(NodeBox::new(Node::Branch { children, weight }));
+    }
+    let mut items = Vec::new();
+    let mut total = 0u64;
+    for slot in (0..16).filter(|slot| !children[*slot].is_empty()) {
+        let node = child(slot, probe)?;
+        let Node::Bucket { shared, entries } = &node.node else {
+            return Err(TrieError::inconsistent(
+                "a subtree at or under the bucket weight is not a bucket",
+            )
+            .into());
+        };
+        total += check_bucket(at.depth + 1, at.max, shared, entries)?;
+        for entry in entries.iter() {
+            let mut rest = Vec::with_capacity(1 + shared.len() + entry.rest.len());
+            rest.push(slot as u8);
+            rest.extend_from_slice(shared);
+            rest.extend_from_slice(&entry.rest);
+            items.push(Item::new(at.depth, rest, entry.value.clone()));
+        }
+    }
+    if total != weight {
+        return Err(TrieError::inconsistent("branch weight disagrees with its children").into());
+    }
+    Ok(build(&items, 0)
+        .ok_or(TrieError::inconsistent("a merge found no entries"))?
+        .0)
 }
 
 #[cfg(test)]
@@ -859,9 +1110,9 @@ mod staging_ownership_tests {
         };
         weak.push(Arc::downgrade(node));
         match &node.node {
-            Node::Leaf { .. } => (),
+            Node::Bucket { .. } => (),
             Node::Extension { child, .. } => track(child, weak),
-            Node::Branch { children } => {
+            Node::Branch { children, .. } => {
                 for child in children.iter() {
                     track(child, weak);
                 }
@@ -895,7 +1146,7 @@ mod staging_ownership_tests {
             map = map
                 .insert(
                     &i.to_be_bytes(),
-                    vec![1; 1 + usize::from(i % 64)],
+                    vec![1; 1 + usize::from(i % 80)],
                     &MemoryOnly,
                     &mut Probe::new(),
                 )
@@ -904,7 +1155,8 @@ mod staging_ownership_tests {
         }
         let mut weak = Vec::new();
         track(&map.root, &mut weak);
-        assert!(weak.len() > 512);
+        // 512 entries of about 43 bytes on average fill a few dozen buckets.
+        assert!(weak.len() > 8, "{}", weak.len());
         let caller_clone = map.clone();
         let mut staged = Staged::new();
         map.stage(&mut staged);

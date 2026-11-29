@@ -45,7 +45,9 @@ impl std::error::Error for CodecError {}
 /// - **Order-preserving.** Bytewise order of encodings is the key order.
 /// - **Prefix-free.** No encoding is a strict prefix of another encoding
 ///   of the same type. Trie branches carry no values, so a key that is a
-///   strict prefix of another stored key cannot be represented;
+///   strict prefix of another stored key cannot be represented once the
+///   subtree holding both is a branch, and buckets follow the same rule so
+///   that the shape depends on the entries alone;
 ///   [`MerkleMap::insert`](crate::MerkleMap::insert) rejects such a key with
 ///   [`TrieError::KeyNotPrefixFree`](crate::TrieError::KeyNotPrefixFree)
 ///   and leaves the map unchanged. Fixed-width encodings are trivially
@@ -53,8 +55,8 @@ impl std::error::Error for CodecError {}
 ///   as [`order::encode_bytes`](crate::order::encode_bytes).
 ///
 /// Lookups, removals and proofs accept any byte string: a key that is
-/// prefix-related to a stored key is simply absent, since only leaves hold
-/// values. Seek positions and interval bounds are raw byte strings and need
+/// prefix-related to a stored key is simply absent, since only bucket
+/// entries hold values. Seek positions and interval bounds are raw byte strings and need
 /// not be encodings of a key.
 pub trait TrieKey: Sized {
     /// The largest encoded length in bytes; at least one.
@@ -108,17 +110,19 @@ impl TrieKey for u64 {
     }
 }
 
-/// A leaf value with a canonical byte encoding.
+/// An entry value with a canonical byte encoding.
 ///
-/// `encode` is the leaf value that enters the node encoding and therefore
-/// the root hash; it must be canonical (equal values encode equally) and
-/// deterministic, and `decode` must accept exactly the encodings `encode`
-/// produces. A leaf value is never empty: [`MerkleMap::insert`] rejects a
-/// value that encodes to nothing with
-/// [`TrieError::EmptyValue`](crate::TrieError::EmptyValue), and the decoder
-/// rejects stored leaves with empty values. (The map panics if an encoding
-/// it hashes is empty anyway, which only a nondeterministic `encode` can
-/// cause.)
+/// `encode` is the value that enters the bucket encoding (or, when longer
+/// than [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX) bytes, the value
+/// object a bucket references by hash) and therefore the root hash; it must
+/// be canonical (equal values encode equally) and deterministic, and
+/// `decode` must accept exactly the encodings `encode` produces. A value is
+/// never empty: [`MerkleMap::insert`] rejects a value that encodes to
+/// nothing with [`TrieError::EmptyValue`](crate::TrieError::EmptyValue), and
+/// the decoder rejects stored empty values. (The map panics if an encoding
+/// it hashes is empty, or has another length than
+/// [`encoded_len`](Self::encoded_len) said, which only an inconsistent
+/// implementation can cause.)
 ///
 /// [`MerkleMap::insert`]: crate::MerkleMap::insert
 ///
@@ -126,7 +130,7 @@ impl TrieKey for u64 {
 /// entry). Such a value encodes the nested map's root hash and length, which
 /// is the hashing hook: hashing the outer map hashes the nested map's dirty
 /// nodes on demand. [`stage_nested`](Self::stage_nested) is the staging
-/// hook: the staging walk calls it for every leaf value of a new node so the
+/// hook: the staging walk calls it for every value of a new bucket so the
 /// value can stage its nested maps into the same object space.
 pub trait TrieValue: Clone {
     /// Returns the canonical, nonempty encoding.
@@ -135,20 +139,20 @@ pub trait TrieValue: Clone {
     /// Decodes an encoding produced by [`encode`](Self::encode).
     fn decode(bytes: &[u8]) -> Result<Self, CodecError>;
 
-    /// Whether [`encode`](Self::encode) returns the empty string, which no
-    /// leaf may hold; [`MerkleMap::insert`](crate::MerkleMap::insert) asks
-    /// before it does anything else.
+    /// The length of [`encode`](Self::encode)'s output.
+    /// [`MerkleMap::insert`](crate::MerkleMap::insert) asks it, before it
+    /// does anything else, to reject an empty value, to decide whether the
+    /// value is held inside its bucket or as an object of its own, and for
+    /// the entry's weight.
     ///
-    /// The default encodes the value. A type whose encoding can never be
-    /// empty (it always holds a length prefix or a fixed-width field)
-    /// overrides this to return `false` without encoding. That matters for
-    /// values holding nested maps: encoding one writes the nested root,
-    /// which hashes the nested map's nodes built since they were last
-    /// hashed, so with the default every insert of such a value would hash
-    /// eagerly instead of when a root is requested. An override must agree
-    /// with `encode`.
-    fn encodes_empty(&self) -> bool {
-        self.encode().is_empty()
+    /// The default encodes the value. A type that knows its length without
+    /// encoding overrides this. That matters for values holding nested maps:
+    /// encoding one writes the nested root, which hashes the nested map's
+    /// nodes built since they were last hashed, so with the default every
+    /// insert of such a value would hash eagerly instead of when a root is
+    /// requested. An override must agree with `encode`.
+    fn encoded_len(&self) -> usize {
+        self.encode().len()
     }
 
     /// Stages the new nodes of maps nested in this value into `sink`.
@@ -181,9 +185,13 @@ impl TrieValue for Vec<u8> {
         self.clone()
     }
 
+    fn encoded_len(&self) -> usize {
+        self.len()
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         if bytes.is_empty() {
-            return Err(CodecError::new("empty leaf value"));
+            return Err(CodecError::new("empty value"));
         }
         Ok(bytes.to_vec())
     }

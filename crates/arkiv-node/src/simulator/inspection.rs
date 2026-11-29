@@ -89,9 +89,9 @@ fn common(
                 .as_ref()
                 .map_or_else(|| map.to_owned(), |id| format!("{map}:{id}"));
             let (kind, reason) = match path.trace.terminal {
-                PathTerminal::Inclusion => ("inclusion", "leaf-match"),
+                PathTerminal::Inclusion => ("inclusion", "bucket-entry"),
                 PathTerminal::EmptyRoot => ("absence", "empty-root"),
-                PathTerminal::DivergentLeaf => ("absence", "divergent-leaf"),
+                PathTerminal::NotInBucket => ("absence", "not-in-bucket"),
                 PathTerminal::DivergentExtension => ("absence", "divergent-extension"),
                 PathTerminal::EmptyBranchSlot => ("absence", "empty-branch-slot"),
                 PathTerminal::KeyEndsAtBranch => ("absence", "key-ends-at-branch"),
@@ -105,7 +105,7 @@ fn common(
                     let kind = match node.kind {
                         NodeKind::Branch => "branch",
                         NodeKind::Extension => "extension",
-                        NodeKind::Leaf => "leaf",
+                        NodeKind::Bucket => "bucket",
                     };
                     let source = match node.source {
                         PathSource::Root => "root",
@@ -129,6 +129,8 @@ fn common(
                         "compressedPath": nibbles(&node.compressed_path),
                         "selectedNibble": node.selected_nibble.map(|n| format!("{n:x}")),
                         "children": children,
+                        "weight": node.weight.map(|w| w.to_string()),
+                        "entryCount": node.entries.len(),
                         "valueBytes": node.value_bytes.to_string(),
                     })
                 })
@@ -229,7 +231,7 @@ pub fn range_json(request: &RangeRequest, inspection: &RangeInspection) -> Value
                     let kind = match n.kind {
                         NodeKind::Branch => "branch",
                         NodeKind::Extension => "extension",
-                        NodeKind::Leaf => "leaf",
+                        NodeKind::Bucket => "bucket",
                     };
                     let source = match n.source {
                         PathSource::Root => "root",
@@ -257,17 +259,20 @@ pub fn range_json(request: &RangeRequest, inspection: &RangeInspection) -> Value
                             value
                         })
                         .collect::<Vec<_>>();
-                    let leaf = interval.leaves[index].as_ref().map(|leaf| {
-                        json!({
-                            "key": hex(&leaf.key),
-                            "attribute": leaf.attribute.as_str(),
-                            "valueType": leaf.tag.name(),
-                            "value": leaf.value.as_ref().map(to_json),
-                            "included": leaf.included,
-                            "postingRoot": hex(leaf.posting_root.as_slice()),
-                            "postingCount": leaf.posting_count,
+                    let entries = interval.leaves[index]
+                        .iter()
+                        .map(|leaf| {
+                            json!({
+                                "key": hex(&leaf.key),
+                                "attribute": leaf.attribute.as_str(),
+                                "valueType": leaf.tag.name(),
+                                "value": leaf.value.as_ref().map(to_json),
+                                "included": leaf.included,
+                                "postingRoot": hex(leaf.posting_root.as_slice()),
+                                "postingCount": leaf.posting_count,
+                            })
                         })
-                    });
+                        .collect::<Vec<_>>();
                     json!({
                         "index": index,
                         "proofIndex": n.proof_index,
@@ -279,11 +284,12 @@ pub fn range_json(request: &RangeRequest, inspection: &RangeInspection) -> Value
                         "compressedPath": nibbles(&n.compressed_path),
                         "selectedNibble": Value::Null,
                         "children": children,
+                        "weight": n.weight.map(|w| w.to_string()),
                         "valueBytes": n.value_bytes.to_string(),
                         "parentIndex": node.parent_index,
                         "parentSlot": node.parent_slot.map(|s| format!("{s:x}")),
                         "prefix": nibbles(&node.prefix),
-                        "leaf": leaf,
+                        "entries": entries,
                     })
                 })
                 .collect::<Vec<_>>();

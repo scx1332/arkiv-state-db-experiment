@@ -127,7 +127,7 @@ impl Walk<'_> {
         };
         map.walk_stored(
             &loader,
-            &mut |id: &ObjectId, len| {
+            &mut |id: &ObjectId, len, _| {
                 let mut marks = self.marks.borrow_mut();
                 if marks.counted.insert((space, id.0)) {
                     let reach = marks.per_space.entry(space).or_default();

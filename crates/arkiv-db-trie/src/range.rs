@@ -4,7 +4,7 @@ use std::{cmp::Ordering, fmt, marker::PhantomData, sync::Arc};
 
 use crate::{
     Link, NodeBox, NodeLoader, TrieError, TrieKey, TrieValue,
-    map::{Probe, Role, check_inner_end, check_leaf_end, max_nibbles, resolve},
+    map::{Probe, Role, check_bucket, check_inner_end, max_nibbles, read_value, resolve},
     nibbles,
     node::Node,
 };
@@ -14,10 +14,11 @@ use crate::{
 /// [`iter`](crate::MerkleMap::iter).
 ///
 /// It owns the nodes it walks (the map handle may be dropped) and borrows
-/// only the loader. Nodes are visited, and stored ones loaded, only as
-/// entries are requested, so a caller can stop early without paying for
-/// the rest of the range. Each item is a `Result`; after an error the
-/// iterator ends. [`probe`](Self::probe) reports the visits so far.
+/// only the loader. Nodes are visited, and stored ones and value objects
+/// loaded, only as entries are requested, so a caller can stop early
+/// without paying for the rest of the range. Each item is a `Result`; after
+/// an error the iterator ends. [`probe`](Self::probe) reports the visits so
+/// far.
 pub struct Range<'l, K, V, L: ?Sized> {
     loader: &'l L,
     /// The root and the lower bound's nibbles, until the first step.
@@ -28,6 +29,8 @@ pub struct Range<'l, K, V, L: ?Sized> {
     path: Vec<u8>,
     /// The next node to visit and its depth in nibbles.
     pending: Option<(Pending<V>, usize)>,
+    /// The bucket whose entries are being yielded.
+    bucket: Option<Cursor<V>>,
     /// The key length bound in nibbles.
     max_nibbles: usize,
     probe: Probe,
@@ -39,6 +42,13 @@ struct Frame<V> {
     branch: Arc<NodeBox<V>>,
     depth: usize,
     next_slot: usize,
+}
+
+/// A bucket being read: its depth and the next entry to yield.
+struct Cursor<V> {
+    bucket: Arc<NodeBox<V>>,
+    depth: usize,
+    next: usize,
 }
 
 enum Pending<V> {
@@ -66,6 +76,7 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
             frames: Vec::new(),
             path: Vec::new(),
             pending: None,
+            bucket: None,
             max_nibbles: max_nibbles::<K>(),
             probe: Probe::new(),
             done: false,
@@ -79,7 +90,8 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
     }
 
     /// Descends along the lower bound, leaving the first entry at or above
-    /// it pending and every later sibling on the frame stack.
+    /// it next (in a bucket cursor or as a pending node) and every later
+    /// sibling on the frame stack.
     fn seek(&mut self, root: Link<V>, lower: Option<Vec<u8>>) -> Result<(), L::Error> {
         let Some(lower) = lower else {
             self.pending = Some((Pending::Link(root, Role::Root), 0));
@@ -94,13 +106,29 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
             };
             let rest = &lower[depth..];
             match &node.node {
-                Node::Leaf { path, .. } => {
-                    check_leaf_end(depth + path.len(), self.max_nibbles)?;
+                Node::Bucket { shared, entries } => {
+                    check_bucket(depth, self.max_nibbles, shared, entries)?;
                     // Slice order is the order of whole keys sharing the
                     // visited prefix, a proper prefix first.
-                    if **path >= *rest {
-                        self.pending = Some((Pending::Node(Arc::clone(&node)), depth));
-                    }
+                    let common = shared.len().min(rest.len());
+                    let next = match shared[..common].cmp(&rest[..common]) {
+                        // Every key below is above the bound.
+                        Ordering::Greater => 0,
+                        // Every key below is under the bound.
+                        Ordering::Less => entries.len(),
+                        // The bound ends within the shared path: every key
+                        // below extends it, so none is under it.
+                        Ordering::Equal if rest.len() <= shared.len() => 0,
+                        Ordering::Equal => {
+                            let tail = &rest[shared.len()..];
+                            entries.partition_point(|entry| *entry.rest < *tail)
+                        }
+                    };
+                    self.bucket = Some(Cursor {
+                        bucket: Arc::clone(&node),
+                        depth,
+                        next,
+                    });
                     return Ok(());
                 }
                 Node::Extension { path, child } => {
@@ -128,11 +156,15 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
                         }
                     }
                 }
-                Node::Branch { children } => {
+                Node::Branch { children, .. } => {
                     check_inner_end(depth, self.max_nibbles)?;
                     // The bound ends at the branch: every key below extends it.
                     let Some(&nibble) = rest.first() else {
-                        self.pending = Some((Pending::Node(Arc::clone(&node)), depth));
+                        self.frames.push(Frame {
+                            branch: Arc::clone(&node),
+                            depth,
+                            next_slot: 0,
+                        });
                         return Ok(());
                     };
                     let slot = usize::from(nibble);
@@ -155,6 +187,23 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
             self.seek(root, lower)?;
         }
         loop {
+            if let Some(cursor) = &mut self.bucket {
+                let Node::Bucket { shared, entries } = &cursor.bucket.node else {
+                    return Err(TrieError::inconsistent("iterator cursor is not a bucket").into());
+                };
+                if let Some(entry) = entries.get(cursor.next) {
+                    cursor.next += 1;
+                    self.path.truncate(cursor.depth);
+                    self.path.extend_from_slice(shared);
+                    self.path.extend_from_slice(&entry.rest);
+                    let key = K::decode(&nibbles::pack(&self.path))
+                        .map_err(|error| TrieError::Key { error })?;
+                    let value = read_value(&entry.value, self.loader, &mut self.probe)?;
+                    return Ok(Some((key, value)));
+                }
+                self.bucket = None;
+                continue;
+            }
             if let Some((pending, depth)) = self.pending.take() {
                 let node = match pending {
                     Pending::Node(node) => node,
@@ -167,12 +216,13 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
                 };
                 self.path.truncate(depth);
                 match &node.node {
-                    Node::Leaf { path, value } => {
-                        self.path.extend_from_slice(path);
-                        check_leaf_end(self.path.len(), self.max_nibbles)?;
-                        let key = K::decode(&nibbles::pack(&self.path))
-                            .map_err(|error| TrieError::Key { error })?;
-                        return Ok(Some((key, value.clone())));
+                    Node::Bucket { shared, entries } => {
+                        check_bucket(depth, self.max_nibbles, shared, entries)?;
+                        self.bucket = Some(Cursor {
+                            bucket: node,
+                            depth,
+                            next: 0,
+                        });
                     }
                     Node::Extension { path, child } => {
                         check_inner_end(depth + path.len(), self.max_nibbles)?;
@@ -194,7 +244,7 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> Range<'l, K, V, L>
             let Some(frame) = self.frames.last_mut() else {
                 return Ok(None);
             };
-            let Node::Branch { children } = &frame.branch.node else {
+            let Node::Branch { children, .. } = &frame.branch.node else {
                 return Err(TrieError::inconsistent("iterator frame is not a branch").into());
             };
             match (frame.next_slot..16).find(|slot| !children[*slot].is_empty()) {
@@ -236,6 +286,7 @@ where
                 self.done = true;
                 self.frames.clear();
                 self.pending = None;
+                self.bucket = None;
                 Some(Err(error))
             }
         }

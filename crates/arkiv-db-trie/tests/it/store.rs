@@ -2,13 +2,13 @@
 //! fallible operation through a loader.
 //!
 //! The store is the `HashMap`-backed `MemoryNodeStore` with loaders written
-//! here. Expected object sets come from the independent reference
-//! construction in `support`, and visit counts are compared with the
-//! in-memory map, so they do not depend on what is cached. Missing, corrupt
-//! and unreadable objects must surface as errors, never as absent keys.
-//! The last test hand-builds tries with valid hashes and a non-canonical
-//! shape; of those, a root leaf shorter than the key reads as absent and
-//! fails only in iteration.
+//! here. Expected object sets (nodes and value objects) come from the
+//! independent reference construction in `support`, and visit counts are
+//! compared with the in-memory map, so they do not depend on what is cached.
+//! Missing, corrupt and unreadable objects (value objects included) must
+//! surface as errors, never as absent keys. The per-update creation bounds
+//! are reached by the crafted spine key set. The last test hand-builds
+//! tries with valid hashes and a non-canonical shape.
 
 use std::{
     cell::Cell,
@@ -16,11 +16,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::support::{Rng, byte_model, deep_keys, hash_builder_root, reference};
+use crate::support::{Rng, byte_model, reference, spine_keys};
 use alloy_primitives::{B256, keccak256};
 use arkiv_db_trie::{
-    CodecError, MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox, NodeLoader, ObjectId, ObjectSink,
-    Probe, Staged, TrieError, TrieValue, walk,
+    CodecError, INLINE_VALUE_MAX, MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox, NodeLoader,
+    ObjectId, ObjectSink, Probe, Staged, TrieError, TrieValue, walk,
 };
 
 type Map<const N: usize> = MerkleMap<[u8; N], Vec<u8>>;
@@ -40,29 +40,50 @@ fn staged_ids(staged: &Staged) -> BTreeSet<B256> {
     staged.objects().iter().map(|(id, _)| *id).collect()
 }
 
-/// Every staged object is content-addressed, and only a root may be short.
+/// Every staged object is content-addressed, only a root may be short,
+/// and no node exceeds the bound on node encodings for the longest keys
+/// the tests use.
 fn check_staged(staged: &Staged, root: B256) {
     for (id, bytes) in staged.objects() {
         assert_eq!(keccak256(bytes), *id);
         assert!(*id == root || bytes.len() >= 32, "short non-root object");
+        if bytes[0] >= 0xc0 {
+            assert!(bytes.len() <= arkiv_db_trie::max_node_len(2048));
+        }
     }
 }
+
+/// `ℓ` for keys of `n` bytes and values of 1 to `max_value` bytes: the
+/// largest entry weight less one, divided by the smallest.
+fn spread(n: usize, max_value: usize) -> u64 {
+    let stored = max_value.min(INLINE_VALUE_MAX) as u64;
+    (n as u64 + stored + 1) / (n as u64 + 3)
+}
+
+/// Values of 1 to 100 bytes: some held in buckets, some as value objects.
+const MAX_VALUE: usize = 100;
 
 fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
     let mut rng = Rng(seed);
     let mut model: BTreeMap<[u8; N], Vec<u8>> = (0..count)
-        .map(|_| (rng.key::<N>(alphabet), rng.value(50)))
+        .map(|_| (rng.key::<N>(alphabet), rng.value(MAX_VALUE)))
         .collect();
+    let update = 2 * N as u64 + 17 + spread(N, MAX_VALUE);
     let memory = build(&model);
     let root = memory.root_hash();
 
-    // Staging emits exactly the trie's objects, once each.
+    // Staging emits exactly the trie's objects, nodes and value objects,
+    // each once and byte for byte.
     let mut staged = Staged::new();
     memory.stage(&mut staged);
     check_staged(&staged, root);
-    let objects = reference::objects(&byte_model(&model));
+    let expected = reference::object_bytes(&byte_model(&model));
+    let objects: BTreeSet<B256> = expected.keys().copied().collect();
     assert_eq!(staged_ids(&staged), objects);
     assert_eq!(staged.len(), objects.len(), "no object staged twice");
+    for (id, bytes) in staged.objects() {
+        assert_eq!(&expected[id], bytes);
+    }
     let mut store = MemoryNodeStore::new();
     assert_eq!(store.commit(&staged), objects.len());
 
@@ -109,10 +130,12 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
                 .unwrap()
         );
         assert_eq!(walk(root, &lower, &proof), Ok(model.get(&lower).cloned()));
-        // Every proof node is a stored object loaded once, and nothing else is.
+        // Every proof item is a stored object (a node or the value object)
+        // loaded once, and nothing else is.
         assert_eq!(probe.loads as usize, proof.len());
     }
-    // A full iteration loads every object exactly once.
+    // A full iteration loads every object exactly once (the values are
+    // random, so no two keys share a value object).
     let mut range = stored.iter(&store);
     let entries: Vec<_> = range.by_ref().map(Result::unwrap).collect();
     assert_eq!(
@@ -137,7 +160,7 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
         let mut probe = Probe::new();
         match step % 3 {
             0 => {
-                let (key, value) = (rng.key::<N>(alphabet), rng.value(50));
+                let (key, value) = (rng.key::<N>(alphabet), rng.value(MAX_VALUE));
                 let (next, previous) = map.insert(&key, value.clone(), &store, &mut probe).unwrap();
                 assert_eq!(previous, model.insert(key, value));
                 map = next;
@@ -146,13 +169,13 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
                 let key = *model.keys().nth(rng.below(model.len())).unwrap();
                 let (next, removed) = map.remove(&key, &store, &mut probe).unwrap();
                 assert_eq!(removed, model.remove(&key));
-                // The path and at most one collapse sibling.
-                assert!(probe.nodes <= 2 * N as u64 + 2);
+                // The path, the removed value and the merge siblings.
+                assert!(probe.nodes <= update);
                 map = next;
             }
             _ => {
                 let key = *model.keys().nth(rng.below(model.len())).unwrap();
-                let value = rng.value(50);
+                let value = rng.value(MAX_VALUE);
                 map = map
                     .insert(&key, value.clone(), &store, &mut probe)
                     .unwrap()
@@ -165,10 +188,7 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
         operations += 1;
     }
     assert_eq!(store.reads() - reads_before, loads);
-    assert!(
-        loads <= operations * (2 * N as u64 + 2),
-        "only touched paths load"
-    );
+    assert!(loads <= operations * update, "only touched paths load");
     assert_eq!(map.root_hash(), reference::root(&byte_model(&model)));
 
     // Staging again emits only nodes of the new trie, every one the store
@@ -191,10 +211,10 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
         missing.is_subset(&again_ids),
         "a needed node was not staged"
     );
-    // An insert creates at most 2·N + 2 nodes (the new key's path and the
-    // leaf or extension it splits off), a replacement 2·N + 1 and a removal
-    // 2·N; `update_creation_bounds` reaches the first and the last.
-    assert!(again.len() as u64 <= operations * (2 * N as u64 + 2));
+    // An update creates at most 2·N + 16 + ℓ nodes and one value object;
+    // `update_creation_bounds` reaches the bound for an insert and a
+    // removal.
+    assert!(again.len() as u64 <= operations * (2 * N as u64 + 17 + spread(N, MAX_VALUE)));
     assert!(
         again.len() < objects.len(),
         "staging did not rewrite the map"
@@ -227,6 +247,65 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
     let before = again.len();
     map.stage(&mut again);
     assert_eq!(again.len(), before);
+}
+
+/// What garbage collection relies on: a walk from a root reaches exactly
+/// the objects (nodes and value objects) of that version, for the old and
+/// the new version after lazy updates of a committed map, and the objects
+/// one version no longer reaches are exactly the reference's difference.
+#[test]
+fn walks_reach_exactly_the_objects_of_their_version() {
+    let walk_ids = |map: &Map<8>, store: &MemoryNodeStore| {
+        let mut ids = BTreeSet::new();
+        let mut kinds = [0usize; 2];
+        map.walk_stored::<_, TrieError>(
+            store,
+            &mut |id: &ObjectId, _, kind| {
+                kinds[usize::from(kind == arkiv_db_trie::ObjectKind::Value)] += 1;
+                ids.insert(*id)
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        (ids, kinds)
+    };
+    let mut rng = Rng(31);
+    let mut model: BTreeMap<[u8; 8], Vec<u8>> = (0..1500)
+        .map(|_| (rng.key::<8>(16), rng.value(MAX_VALUE)))
+        .collect();
+    let (mut store, stored) = committed(&model);
+    let old_model = model.clone();
+    let mut map = stored.clone();
+    for step in 0..300 {
+        let key = *model.keys().nth(rng.below(model.len())).unwrap();
+        if step % 3 == 0 {
+            map = map.remove(&key, &store, &mut Probe::new()).unwrap().0;
+            model.remove(&key);
+        } else {
+            let (key, value) = (rng.key::<8>(16), rng.value(MAX_VALUE));
+            map = map
+                .insert(&key, value.clone(), &store, &mut Probe::new())
+                .unwrap()
+                .0;
+            model.insert(key, value);
+        }
+    }
+    let mut staged = Staged::new();
+    map.stage(&mut staged);
+    store.commit(&staged);
+    let new = Map::<8>::from_root(map.root_hash(), map.len()).unwrap();
+    let (old_ids, old_kinds) = walk_ids(&stored, &store);
+    let (new_ids, new_kinds) = walk_ids(&new, &store);
+    assert_eq!(old_ids, reference::objects(&byte_model(&old_model)));
+    assert_eq!(new_ids, reference::objects(&byte_model(&model)));
+    assert!(
+        old_kinds[1] > 0 && new_kinds[1] > 0,
+        "value objects reached"
+    );
+    // The store holds the union; the objects only the old version reaches
+    // are what collection may delete once that version is released.
+    let union: BTreeSet<B256> = old_ids.union(&new_ids).copied().collect();
+    assert_eq!(store.len(), union.len());
 }
 
 #[test]
@@ -263,114 +342,144 @@ fn a_short_root_is_stored_by_hash() {
     assert!(nothing.is_empty());
 }
 
-#[test]
-fn a_collapse_loads_the_stored_sibling() {
-    // The deep-path key set with 40-byte values, so that every leaf and
-    // branch is at least 32 bytes and stored on its own.
-    const N: usize = 8;
-    let keys = deep_keys::<N>();
-    let model: BTreeMap<[u8; N], Vec<u8>> = keys.iter().map(|key| (*key, vec![7; 40])).collect();
+/// Commits `model` and reopens it from its root.
+fn committed<const N: usize>(model: &BTreeMap<[u8; N], Vec<u8>>) -> (MemoryNodeStore, Map<N>) {
+    let memory = build(model);
     let mut staged = Staged::new();
-    let memory = build(&model);
     memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
     let stored = Map::<N>::from_root(memory.root_hash(), model.len() as u64).unwrap();
-    // Hand-derived: 2·N stored branches and the leaf on the path, then the
-    // zero key's leaf, the one sibling left in the deepest branch.
+    (store, stored)
+}
+
+#[test]
+fn collapses_and_merges_load_the_stored_siblings() {
+    // Keys of 300 bytes with 40-byte values weigh 342: eleven are 3,762
+    // bytes (a bucket), twelve 4,104 (a branch).
+    const N: usize = 300;
+    let key = |first: u8, second: u8| {
+        let mut key = [0u8; N];
+        key[0] = first;
+        key[1] = second;
+        key
+    };
+    // A root branch over twelve one-entry buckets (first nibbles 0..=11).
+    let model: BTreeMap<[u8; N], Vec<u8>> = (0..12u8)
+        .map(|first| (key(first << 4, 0), vec![first; 40]))
+        .collect();
+    let (store, stored) = committed(&model);
+    // Removing one leaves 3,762 bytes: the branch merges its eleven other
+    // children, each loaded: the root, the removed key's bucket and eleven
+    // siblings.
     let mut probe = Probe::new();
-    let (smaller, removed) = stored.remove(&keys[2 * N], &store, &mut probe).unwrap();
-    assert_eq!(removed, Some(vec![7; 40]));
+    let (merged, removed) = stored.remove(&key(0x30, 0), &store, &mut probe).unwrap();
+    assert_eq!(removed, Some(vec![3; 40]));
     assert_eq!(
         probe,
         Probe {
-            nodes: 2 * N as u64 + 2,
-            loads: 2 * N as u64 + 2
+            nodes: 13,
+            loads: 13
         }
     );
-    let mut expected = byte_model(&model);
-    expected.remove(keys[2 * N].as_slice());
-    assert_eq!(smaller.root_hash(), hash_builder_root(&expected));
-    // Removing a key whose last branch keeps a branch sibling: the new
-    // extension keeps the sibling's stored link (it is not re-staged).
-    let mut probe = Probe::new();
-    let (other, _) = stored.remove(&keys[1], &store, &mut probe).unwrap();
-    let mut expected = byte_model(&model);
-    expected.remove(keys[1].as_slice());
-    assert_eq!(other.root_hash(), hash_builder_root(&expected));
+    let mut smaller = byte_model(&model);
+    smaller.remove(key(0x30, 0).as_slice());
+    assert_eq!(merged.root_hash(), reference::root(&smaller));
     let mut again = Staged::new();
-    other.stage(&mut again);
-    // The root branch collapses into an extension over the old branch at
-    // depth 1, whose stored link is reused: only the extension is new.
-    assert_eq!(again.len(), 1);
+    merged.stage(&mut again);
+    assert_eq!(again.len(), 1, "one bucket of the eleven entries");
+
+    // A root branch over a heavy branch (twelve keys under first byte 0)
+    // and one other key: removing the other key leaves one child, a branch,
+    // which the root collapses into: an extension over the stored branch,
+    // examined (loaded) to learn its kind.
+    let mut model: BTreeMap<[u8; N], Vec<u8>> = (0..12u8)
+        .map(|second| (key(0, second << 4), vec![second; 40]))
+        .collect();
+    model.insert(key(0x10, 0), vec![0xff; 40]);
+    let (store, stored) = committed(&model);
+    let mut probe = Probe::new();
+    let (collapsed, _) = stored.remove(&key(0x10, 0), &store, &mut probe).unwrap();
+    assert_eq!(probe, Probe { nodes: 3, loads: 3 });
+    let mut smaller = byte_model(&model);
+    smaller.remove(key(0x10, 0).as_slice());
+    assert_eq!(collapsed.root_hash(), reference::root(&smaller));
+    assert_eq!(reference::path_shape(&smaller, &key(0, 0)).0, "ebk");
+    let mut again = Staged::new();
+    collapsed.stage(&mut again);
+    assert_eq!(again.len(), 1, "only the extension is new");
 }
 
-/// The most nodes one update creates, reached exactly, for key length `N`.
-fn update_creation_bounds<const N: usize>() {
-    // The deep-path key set without its last key, with 40-byte values so
-    // that every leaf and branch is at least 32 bytes and an object of its
-    // own.
-    let keys = deep_keys::<N>();
-    let last = keys[2 * N];
-    let without: BTreeMap<[u8; N], Vec<u8>> = keys[..2 * N]
+/// The most nodes one update creates, reached exactly, for key length `N`
+/// and values of `value_len` bytes whose entries weigh 264: fifteen weigh
+/// 3,960 (a bucket), sixteen 4,224 (a branch).
+fn update_creation_bounds<const N: usize>(value_len: usize) {
+    let (side, spine) = spine_keys::<N>();
+    let value = |seed: u8| vec![seed; value_len];
+    // A value no other key holds, so its object is new.
+    let fresh = {
+        let mut fresh = vec![0xee; value_len];
+        fresh[0] = 0xff;
+        fresh
+    };
+    assert_eq!(reference::weight(&spine[0], &value(0)), 264);
+    let hashed = value_len > INLINE_VALUE_MAX;
+    let without: BTreeMap<[u8; N], Vec<u8>> = side
         .iter()
-        .map(|key| (*key, vec![7; 40]))
+        .chain(&spine[..15])
+        .enumerate()
+        .map(|(index, key)| (*key, value(index as u8)))
         .collect();
-    let memory = build(&without);
-    let mut staged = Staged::new();
-    memory.stage(&mut staged);
-    let mut store = MemoryNodeStore::new();
-    store.commit(&staged);
-    let stored = Map::<N>::from_root(memory.root_hash(), without.len() as u64).unwrap();
+    let (mut store, stored) = committed(&without);
+    let last = spine[15];
+    assert_eq!(
+        reference::path_shape(&byte_model(&without), &last),
+        ("b".repeat(2 * N - 1) + "k", 15)
+    );
 
-    // Hand-derived: without `last`, the zero key's path has branches at
-    // nibbles 0..=2·N−2 and ends at a leaf whose path is the one nibble
-    // left. Inserting `last`, which differs from the zero key only in that
-    // nibble, visits those 2·N − 1 branches and the leaf, then replaces
-    // the leaf by a branch holding two leaves with empty paths. New nodes:
-    // the 2·N − 1 rebuilt branches, the new branch and the new key's leaf
-    // (the new key's whole path, 2·N + 1 nodes) plus the zero key's leaf
-    // re-created with a shorter path: 2·N + 2.
+    // Inserting the sixteenth spine key visits the 2·N − 1 branches and the
+    // spine bucket, and splits the bucket into a branch over sixteen
+    // one-entry buckets: 2·N − 1 rebuilt branches, the new branch and
+    // sixteen buckets, 2·N + 16 nodes (and the new value's object).
     let mut probe = Probe::new();
     let (grown, previous) = stored
-        .insert(&last, vec![8; 40], &store, &mut probe)
+        .insert(&last, fresh.clone(), &store, &mut probe)
         .unwrap();
     assert_eq!(previous, None);
     assert_eq!(probe.nodes, 2 * N as u64);
     let mut again = Staged::new();
     grown.stage(&mut again);
     check_staged(&again, grown.root_hash());
-    assert_eq!(again.len(), 2 * N + 2);
+    assert_eq!(again.len(), 2 * N + 16 + usize::from(hashed));
     // Independently: exactly the objects of the new trie the old one lacks.
     let mut with = byte_model(&without);
-    with.insert(last.to_vec(), vec![8; 40]);
+    with.insert(last.to_vec(), fresh.clone());
     let old_objects = reference::objects(&byte_model(&without));
     let new_objects: BTreeSet<B256> = reference::objects(&with)
         .difference(&old_objects)
         .copied()
         .collect();
-    assert_eq!(staged_ids(&again), new_objects);
-    // With the zero key's value, the two new leaves (both with empty
-    // paths) are the same object, staged once.
-    let (same, _) = stored
-        .insert(&last, vec![7; 40], &store, &mut Probe::new())
-        .unwrap();
-    let mut deduplicated = Staged::new();
-    same.stage(&mut deduplicated);
-    assert_eq!(deduplicated.len(), 2 * N + 1);
+    let staged = staged_ids(&again);
+    assert_eq!(
+        (
+            staged.difference(&new_objects).count(),
+            new_objects.difference(&staged).count()
+        ),
+        (0, 0)
+    );
 
-    // Removing `last` again from the committed full trie visits its path
-    // (2·N branches and its leaf) and the collapse sibling, and creates the
-    // 2·N − 1 branches above the collapsed one plus the zero key's leaf
-    // with its nibble back: 2·N nodes. The result is the earlier trie, so
-    // every one of them is already stored (the walk cannot know that).
+    // Removing it again from the committed trie visits its path (2·N
+    // branches and its bucket), the removed value when it is held by hash,
+    // and the fifteen siblings the deepest branch merges: 2·N + 16, or
+    // 2·N + 17. It creates the 2·N − 1 branches above and the merged
+    // bucket: 2·N nodes, every one already stored.
     store.commit(&again);
     let full = Map::<N>::from_root(grown.root_hash(), grown.len()).unwrap();
     let mut probe = Probe::new();
     let (shrunk, removed) = full.remove(&last, &store, &mut probe).unwrap();
-    assert_eq!(removed, Some(vec![8; 40]));
-    assert_eq!(probe.nodes, 2 * N as u64 + 2);
-    assert_eq!(shrunk.root_hash(), memory.root_hash());
+    assert_eq!(removed, Some(fresh));
+    assert_eq!(probe.nodes, 2 * N as u64 + 16 + u64::from(hashed));
+    assert_eq!(shrunk.root_hash(), stored.root_hash());
     let mut restaged = Staged::new();
     shrunk.stage(&mut restaged);
     assert_eq!(restaged.len(), 2 * N);
@@ -379,24 +488,29 @@ fn update_creation_bounds<const N: usize>() {
 
 #[test]
 fn update_creation_bounds_are_reached() {
-    update_creation_bounds::<1>();
-    update_creation_bounds::<8>();
-    update_creation_bounds::<21>();
-    update_creation_bounds::<33>();
-    update_creation_bounds::<88>();
+    crate::map::deep(|| {
+        // 200 + 62 + 2 = 264, values in the bucket.
+        update_creation_bounds::<200>(62);
+        // 230 + 32 + 2 = 264, values held by hash.
+        update_creation_bounds::<230>(65);
+    });
 }
 
 #[test]
 fn missing_and_corrupt_objects_are_errors_not_absence() {
     let mut rng = Rng(9);
     let model: BTreeMap<[u8; 8], Vec<u8>> = (0..500)
-        .map(|_| (rng.key::<8>(255), rng.value(40)))
+        .map(|_| (rng.key::<8>(255), rng.value(90)))
         .collect();
     let memory = build(&model);
     let root = memory.root_hash();
     let mut staged = Staged::new();
     memory.stage(&mut staged);
-    let (victim_key, victim_value) = model.iter().nth(77).unwrap();
+    let (victim_key, victim_value) = model
+        .iter()
+        .filter(|(_, value)| value.len() <= 64)
+        .nth(77)
+        .unwrap();
     let proof = memory
         .prove(victim_key, &MemoryOnly, &mut Probe::new())
         .unwrap();
@@ -462,6 +576,43 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     assert_eq!(
         map.get(victim_key, &store, &mut probe).unwrap().as_ref(),
         Some(victim_value)
+    );
+
+    // A lost or corrupt value object: reading the value fails, finding the
+    // key does not depend on it.
+    let (held_key, held_value) = model.iter().find(|(_, value)| value.len() > 64).unwrap();
+    let proof = memory
+        .prove(held_key, &MemoryOnly, &mut Probe::new())
+        .unwrap();
+    let object = keccak256(proof.last().unwrap());
+    let bytes = store.remove(&object).unwrap();
+    let missing = TrieError::Missing { id: object };
+    assert_eq!(
+        map.get(held_key, &store, &mut Probe::new()),
+        Err(missing.clone())
+    );
+    assert_eq!(
+        map.prove(held_key, &store, &mut Probe::new()),
+        Err(missing.clone())
+    );
+    assert_eq!(
+        map.remove(held_key, &store, &mut Probe::new()).unwrap_err(),
+        missing
+    );
+    assert!(map.iter(&store).any(|item| item == Err(missing.clone())));
+    let mut flipped = bytes.clone();
+    flipped[9] ^= 1;
+    store.overwrite(object, flipped);
+    assert_eq!(
+        map.get(held_key, &store, &mut Probe::new()),
+        Err(TrieError::HashMismatch { id: object })
+    );
+    store.overwrite(object, bytes);
+    assert_eq!(
+        map.get(held_key, &store, &mut Probe::new())
+            .unwrap()
+            .as_ref(),
+        Some(held_value)
     );
 
     // A lost root.
@@ -631,6 +782,11 @@ impl TrieValue for Postings {
         out
     }
 
+    /// Known without hashing the posting map.
+    fn encoded_len(&self) -> usize {
+        40
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let (root, len) = bytes
             .split_at_checked(32)
@@ -671,7 +827,7 @@ fn terms_model(terms: &BTreeMap<[u8; 4], BTreeSet<u64>>) -> BTreeMap<Vec<u8>, Ve
     terms
         .iter()
         .map(|(term, ids)| {
-            let mut value = hash_builder_root(&posting_model(ids)).to_vec();
+            let mut value = reference::root(&posting_model(ids)).to_vec();
             value.extend_from_slice(&(ids.len() as u64).to_be_bytes());
             (term.to_vec(), value)
         })
@@ -699,7 +855,7 @@ fn nested_maps_stage_through_the_value_hook() {
             .0;
     }
     let outer = terms_model(&model);
-    assert_eq!(terms.root_hash(), hash_builder_root(&outer));
+    assert_eq!(terms.root_hash(), reference::root(&outer));
 
     let mut staged = Staged::new();
     terms.stage(&mut staged);
@@ -735,7 +891,7 @@ fn nested_maps_stage_through_the_value_hook() {
         .unwrap();
     model.get_mut(&term).unwrap().insert(5000);
     let outer = terms_model(&model);
-    assert_eq!(updated.root_hash(), hash_builder_root(&outer));
+    assert_eq!(updated.root_hash(), reference::root(&outer));
     let mut again = Staged::new();
     updated.stage(&mut again);
     let mut expected = reference::objects(&outer);
@@ -750,9 +906,10 @@ fn nested_maps_stage_through_the_value_hook() {
             .filter(|id| !store.contains(id))
             .all(|id| again_ids.contains(id))
     );
-    // Replacing the term's value rebuilds its path (≤ 2·4 + 1 nodes);
-    // inserting a posting creates at most 2·8 + 2.
-    assert!(again.len() <= 9 + 18, "staged {}", again.len());
+    // Replacing the term's value by one of the same length rebuilds its
+    // path (≤ 2·4 + 1 nodes); inserting a posting, all of whose entries
+    // weigh the same, creates at most 2·8 + 16.
+    assert!(again.len() <= 9 + 32, "staged {}", again.len());
 }
 
 #[test]
@@ -804,7 +961,7 @@ fn a_shared_sink_stages_nested_maps_whatever_was_staged_first() {
         .unwrap()
         .0;
     // The terms value's encoding, from the independent posting model.
-    let mut plain_value = hash_builder_root(&posting_model(&ids)).to_vec();
+    let mut plain_value = reference::root(&posting_model(&ids)).to_vec();
     plain_value.extend_from_slice(&(ids.len() as u64).to_be_bytes());
     let plain = Map::<4>::new()
         .insert(&term, plain_value.clone(), &MemoryOnly, &mut Probe::new())
@@ -853,6 +1010,28 @@ fn put_all(store: &mut MemoryNodeStore, nodes: &[Vec<u8>]) -> B256 {
     keccak256(&nodes[0])
 }
 
+/// A bucket from raw parts: the shared path and `(rest, value)` entries,
+/// inline values under flag 2.
+fn bucket(shared: &[u8], entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    use reference::{compact, list, string};
+    let mut items = Vec::new();
+    for (rest, value) in entries {
+        items.push(string(&compact(rest, true)));
+        items.push(string(value));
+    }
+    list(&[string(&compact(shared, true)), list(&items)])
+}
+
+/// A branch from raw parts: references by slot and a weight.
+fn branch(children: &[(usize, Vec<u8>)], weight: u64) -> Vec<u8> {
+    let mut items = vec![vec![0x80]; 16];
+    for (slot, reference) in children {
+        items[*slot] = reference.clone();
+    }
+    items.push(reference::integer(weight));
+    reference::list(&items)
+}
+
 #[test]
 fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     use reference::{compact, list, string};
@@ -861,43 +1040,40 @@ fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     let mut store = MemoryNodeStore::new();
     let inconsistent = |reason| TrieError::Inconsistent { reason };
 
-    // An extension whose hashed child is a leaf, not a branch.
-    let leaf = list(&[string(&compact(&[2, 3, 4], true)), string(&[9; 40])]);
-    let extension = list(&[string(&compact(&[1], false)), hashed(&leaf)]);
-    let root = put_all(&mut store, &[extension.clone(), leaf.clone()]);
+    // An extension whose hashed child is a bucket, not a branch.
+    let child = bucket(&[2, 3, 4], &[(&[], &[9; 40])]);
+    let extension = list(&[string(&compact(&[1], false)), hashed(&child)]);
+    let root = put_all(&mut store, &[extension.clone(), child.clone()]);
     let map = Map::<2>::from_root(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("extension child is not a branch"))
     );
     assert!(matches!(
-        walk(root, &key, &[extension, leaf]),
+        walk(root, &key, &[extension, child]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
     ));
 
-    // A branch referencing a 5-byte leaf by hash instead of inline.
-    let small = list(&[string(&compact(&[2, 3, 4], true)), string(&[5])]);
-    assert_eq!(small.len(), 5);
-    let big = list(&[string(&compact(&[3, 4, 5], true)), string(&[6; 40])]);
-    let mut slots: Vec<Vec<u8>> = vec![string(&[]); 17];
-    slots[1] = hashed(&small);
-    slots[2] = hashed(&big);
-    let branch = list(&slots);
-    let root = put_all(&mut store, &[branch.clone(), small.clone(), big]);
+    // A branch referencing an 8-byte bucket by hash instead of inline.
+    let small = bucket(&[2, 3, 4], &[(&[], &[5])]);
+    assert_eq!(small.len(), 7);
+    let big = bucket(&[3, 4, 5], &[(&[], &[6; 40])]);
+    let root_branch = branch(&[(1, hashed(&small)), (2, hashed(&big))], 5000);
+    let root = put_all(&mut store, &[root_branch.clone(), small.clone(), big]);
     let map = Map::<2>::from_root(root, 2).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("hash-referenced node shorter than 32 bytes"))
     );
     assert!(matches!(
-        walk(root, &key, &[branch, small]),
+        walk(root, &key, &[root_branch, small]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
     ));
 
-    // A root leaf two nibbles short of the four-nibble key: its key is a
+    // A root bucket two nibbles short of the four-nibble key: its key is a
     // whole byte within the 2-byte bound, so a lookup proves the key absent;
     // iteration decodes the stored key and rejects its width.
-    let short = list(&[string(&compact(&[1, 2], true)), string(&[7])]);
+    let short = bucket(&[1, 2], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&short));
     let map = Map::<2>::from_root(root, 1).unwrap();
     assert_eq!(map.get(&key, &store, &mut Probe::new()), Ok(None));
@@ -908,28 +1084,172 @@ fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     );
     assert_eq!(walk(root, &key, &[short]), Ok(None));
 
-    // A root leaf ending inside a byte, or beyond the key bound.
-    let odd = list(&[string(&compact(&[1, 2, 3], true)), string(&[7])]);
+    // A root bucket whose key ends inside a byte, or beyond the key bound.
+    let odd = bucket(&[1, 2, 3], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&odd));
     let map = Map::<2>::from_root(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
-        Err(inconsistent("leaf key ends inside a byte"))
+        Err(inconsistent("bucket key ends inside a byte"))
     );
     assert!(matches!(
         walk(root, &key, &[odd]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 0, .. })
     ));
-    let long = list(&[string(&compact(&[1, 2, 3, 4, 5, 6], true)), string(&[7])]);
+    let long = bucket(&[1, 2, 3, 4, 5, 6], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&long));
     let map = Map::<2>::from_root(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
-        Err(inconsistent("leaf key exceeds the key length bound"))
+        Err(inconsistent("bucket key exceeds the key length bound"))
     );
     let items: Vec<_> = map.iter(&store).collect();
     assert_eq!(
         items,
-        [Err(inconsistent("leaf key exceeds the key length bound"))]
+        [Err(inconsistent("bucket key exceeds the key length bound"))]
     );
+}
+
+/// A bucket over the weight only at its depth (each key is one byte longer
+/// there than its nibbles in the bucket show), and branch weights that
+/// disagree with what the children hold: hash-valid, decodable, and
+/// rejected where the depth or the children are known.
+#[test]
+fn weights_are_checked_where_they_are_known() {
+    use reference::{compact, list, string};
+    let hashed = |node: &[u8]| string(keccak256(node).as_slice());
+    let mut store = MemoryNodeStore::new();
+
+    // Below an extension over one nibble and a branch, a bucket at depth 2
+    // with two entries of 3,964 nibbles below it: keys of 1,983 bytes at
+    // depth 2 (weights 2 · (1,983 + 64 + 2) = 4,098), of 1,982 bytes by the
+    // bytes alone (2 · 2,048 = 4,096).
+    let rest = |first: u8| {
+        let mut rest = vec![first];
+        rest.extend(std::iter::repeat_n(0, 3963));
+        rest
+    };
+    let (low, high) = (rest(1), rest(2));
+    let heavy = bucket(&[], &[(&low, &[1; 64]), (&high, &[2; 64])]);
+    assert!(arkiv_db_trie::NodeBox::<Vec<u8>>::decode_stored(&keccak256(&heavy), &heavy).is_ok());
+    let other = bucket(&[0; 3964], &[(&[], &[3; 64])]);
+    let inner = branch(&[(0, hashed(&heavy)), (1, hashed(&other))], 9000);
+    let root_node = list(&[string(&compact(&[5], false)), hashed(&inner)]);
+    let root = put_all(
+        &mut store,
+        &[root_node.clone(), inner.clone(), heavy.clone(), other],
+    );
+    let map = MerkleMap::<[u8; 1983], Vec<u8>>::from_root(root, 3).unwrap();
+    let mut key = [0u8; 1983];
+    key[0] = 0x50;
+    key[1] = 0x10;
+    assert_eq!(
+        map.get(&key, &store, &mut Probe::new()),
+        Err(TrieError::Inconsistent {
+            reason: "bucket of several entries over the weight bound"
+        })
+    );
+    assert!(matches!(
+        walk(root, &key, &[root_node, inner, heavy]),
+        Err(arkiv_db_trie::ProofError::InvalidNode { index: 2, .. })
+    ));
+
+    // A branch claiming 4,200 bytes over three one-entry buckets of 12
+    // bytes each (2-byte keys, 8-byte values): removing one would leave
+    // 4,188 by the claim, 24 in fact. Nothing checks the claim until a
+    // merge or a collapse needs the children.
+    let leaf = |nibbles: &[u8], value: u8| bucket(nibbles, &[(&[], &[value; 8])]);
+    let children: Vec<Vec<u8>> = (0..3u8).map(|slot| leaf(&[1, 2, 3], slot)).collect();
+    let forged = branch(
+        &children
+            .iter()
+            .enumerate()
+            .map(|(slot, child)| (slot, child.clone()))
+            .collect::<Vec<_>>(),
+        4200,
+    );
+    let root = put_all(&mut store, std::slice::from_ref(&forged));
+    let map = Map::<2>::from_root(root, 3).unwrap();
+    // A removal that keeps the branch over the bound rebuilds it with the
+    // claimed weight less the entry: not detectable from the path.
+    let removed = map.remove(&[0x01, 0x23], &store, &mut Probe::new());
+    assert!(removed.is_ok());
+    // A claim at the bound's edge: the removal brings it to `W` and the
+    // merge finds 24 bytes.
+    let forged = branch(
+        &children
+            .iter()
+            .enumerate()
+            .map(|(slot, child)| (slot, child.clone()))
+            .collect::<Vec<_>>(),
+        4108,
+    );
+    let root = put_all(&mut store, std::slice::from_ref(&forged));
+    let map = Map::<2>::from_root(root, 3).unwrap();
+    assert_eq!(
+        map.remove(&[0x01, 0x23], &store, &mut Probe::new())
+            .unwrap_err(),
+        TrieError::Inconsistent {
+            reason: "branch weight disagrees with its children"
+        }
+    );
+    // Two children: the collapse compares the survivor's weight.
+    let forged = branch(&[(0, children[0].clone()), (1, children[1].clone())], 5000);
+    let root = put_all(&mut store, std::slice::from_ref(&forged));
+    let map = Map::<2>::from_root(root, 2).unwrap();
+    assert_eq!(
+        map.remove(&[0x01, 0x23], &store, &mut Probe::new())
+            .unwrap_err(),
+        TrieError::Inconsistent {
+            reason: "branch weight disagrees with its child"
+        }
+    );
+    // A child weighing as much as its parent branch claims.
+    let heavy_child = branch(&[(0, children[0].clone()), (1, children[1].clone())], 5000);
+    let parent = branch(&[(0, hashed(&heavy_child)), (1, children[2].clone())], 5000);
+    let root = put_all(&mut store, &[parent.clone(), heavy_child.clone()]);
+    assert!(matches!(
+        walk(root, &[0x00, 0x23], &[parent, heavy_child]),
+        Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
+    ));
+}
+
+/// The largest node a dense map of `N`-byte keys with `value`-byte values
+/// builds.
+fn largest_node<const N: usize>(count: u32, value: usize) -> usize {
+    let mut map = Map::<N>::new();
+    for index in 0..count {
+        let bytes = index.to_be_bytes();
+        let mut key = [0u8; N];
+        let take = N.min(4);
+        key[N - take..].copy_from_slice(&bytes[4 - take..]);
+        map = map
+            .insert(&key, vec![0x81; value], &MemoryOnly, &mut Probe::new())
+            .unwrap()
+            .0;
+    }
+    let mut staged = Staged::new();
+    map.stage(&mut staged);
+    staged
+        .objects()
+        .iter()
+        .filter(|(_, bytes)| bytes[0] >= 0xc0)
+        .map(|(_, bytes)| bytes.len())
+        .max()
+        .unwrap()
+}
+
+/// No node exceeds the bound on node encodings, for the densest buckets:
+/// one-byte keys with one-byte values (weight 4, four bytes an entry),
+/// and keys and values whose entries carry the most header bytes per
+/// byte of weight.
+#[test]
+fn node_encodings_stay_within_the_bound() {
+    let bound = |n| arkiv_db_trie::max_node_len(n);
+    assert!(largest_node::<1>(256, 1) <= bound(1));
+    assert!(largest_node::<2>(4000, 1) <= bound(2));
+    assert!(largest_node::<2>(4000, 54) <= bound(2));
+    assert!(largest_node::<8>(4000, 56) <= bound(8));
+    assert!(largest_node::<60>(2000, 64) <= bound(60));
+    assert!(largest_node::<300>(200, 2) <= bound(300));
 }

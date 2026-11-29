@@ -366,6 +366,28 @@ class ChunkPostings:
         return trie.count(touched)
 
 
+class DirectPostings(ChunkPostings):
+    """Chunked postings whose smallest sets need no directory at all: a
+    posting of at most `direct` ids is the ids themselves (8 bytes each)
+    in the term entry, after the 8-byte entry count. A larger posting is a
+    directory whose root is always an object (nothing is embedded)."""
+
+    def __init__(self, bits, layout, direct):
+        super().__init__(bits, layout, 0)
+        self.direct = direct
+
+    def term_value(self, ids):
+        return 8 + 8 * len(ids) if len(ids) <= self.direct else 40
+
+    def count(self, ids, new):
+        if len(ids) <= self.direct:
+            return Count()
+        trie, chunks = self.directory(ids)
+        first_new = ids[len(ids) - new] >> self.bits
+        touched = [i for i, (chunk, _) in enumerate(chunks) if chunk >= first_new]
+        return trie.count(touched)
+
+
 # ---------------------------------------------------------------- one namespace
 
 
@@ -464,6 +486,9 @@ def models():
             layout,
             ChunkPostings(bits, layout, EMBED),
         )
+    layout = Layout(weight=4096, inline_value=INLINE)
+    for direct in (4, 7):
+        out[f"both W=4096 c=14 direct={direct}"] = (layout, DirectPostings(14, layout, direct))
     return out
 
 

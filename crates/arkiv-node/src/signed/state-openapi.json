@@ -4109,7 +4109,7 @@
           "kind": {
             "type": "string",
             "enum": [
-              "leaf",
+              "bucket",
               "extension",
               "branch"
             ]
@@ -4162,6 +4162,25 @@
             "items": {
               "$ref": "#/components/schemas/Child"
             }
+          },
+          "weight": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A branch's weight: the bytes of every entry below it."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BucketEntry"
+            },
+            "description": "A bucket's entries in key order; empty for a branch or extension."
           }
         },
         "required": [
@@ -4174,10 +4193,51 @@
           "key",
           "valueBytes",
           "decoded",
-          "children"
+          "children",
+          "weight",
+          "entries"
         ],
         "additionalProperties": false,
-        "description": "One actual trie node. Prefix and compressedPath are hexadecimal nibbles without 0x. Raw records and non-leaf nodes have decoded:null."
+        "description": "One actual trie node. Prefix and compressedPath (a bucket's shared path) are hexadecimal nibbles without 0x. key, valueBytes and decoded describe the selected entry of a bucket (selected by a path continuing with the entry's nibbles, or the only entry); otherwise they are null."
+      },
+      "BucketEntry": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "path": {
+            "$ref": "#/components/schemas/Path"
+          },
+          "valueBytes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Bytes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "valueHash": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "path",
+          "valueBytes",
+          "valueHash"
+        ],
+        "additionalProperties": false,
+        "description": "One bucket entry: its complete key, the path that selects it, and its value inline or the hash of its value object."
       },
       "ExploreResponse": {
         "type": "object",
@@ -6240,7 +6300,7 @@
             "enum": [
               "branch",
               "extension",
-              "leaf"
+              "bucket"
             ]
           },
           "compressedPath": {
@@ -6315,7 +6375,24 @@
           "valueBytes": {
             "type": "string",
             "pattern": "^(0|[1-9][0-9]*)$",
-            "description": "Unsigned decimal string (not a JSON number)."
+            "description": "Unsigned decimal string (not a JSON number): the bytes of a bucket's inline values."
+          },
+          "weight": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A branch's weight, as an unsigned decimal string; null for other nodes."
+          },
+          "entryCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "A point-path bucket's number of entries."
           },
           "parentIndex": {
             "anyOf": [
@@ -6341,9 +6418,9 @@
           "prefix": {
             "type": "string"
           },
-          "leaf": {
-            "anyOf": [
-              {
+          "entries": {
+            "type": "array",
+            "items": {
                 "type": "object",
                 "properties": {
                   "key": {
@@ -6396,11 +6473,7 @@
                   "postingRoot",
                   "postingCount"
                 ]
-              },
-              {
-                "type": "null"
               }
-            ]
           }
         },
         "required": [

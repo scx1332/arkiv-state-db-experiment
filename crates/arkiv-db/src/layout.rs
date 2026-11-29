@@ -360,9 +360,9 @@ impl TrieValue for Blob {
         encoder.into_bytes()
     }
 
-    /// Never: the length prefix is 4 bytes.
-    fn encodes_empty(&self) -> bool {
-        false
+    /// The 4-byte length prefix and the bytes.
+    fn encoded_len(&self) -> usize {
+        4 + self.0.len()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
@@ -389,9 +389,9 @@ impl TrieValue for RecordId {
         encode_leaf(self)
     }
 
-    /// Never: 8 bytes.
-    fn encodes_empty(&self) -> bool {
-        false
+    /// 8 bytes.
+    fn encoded_len(&self) -> usize {
+        8
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
@@ -408,8 +408,8 @@ impl TrieValue for Member {
         vec![1]
     }
 
-    fn encodes_empty(&self) -> bool {
-        false
+    fn encoded_len(&self) -> usize {
+        1
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
@@ -446,10 +446,10 @@ impl TrieValue for Posting {
         encoder.into_bytes()
     }
 
-    /// Never: 40 bytes. Answered without encoding, so inserting a term
-    /// leaf does not hash its posting map (hashing waits for a root).
-    fn encodes_empty(&self) -> bool {
-        false
+    /// 40 bytes. Answered without encoding, so inserting a term leaf does
+    /// not hash its posting map (hashing waits for a root).
+    fn encoded_len(&self) -> usize {
+        40
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
@@ -488,11 +488,6 @@ impl TrieValue for StoredRecord {
         encoder.put(&self.key);
         encoder.put(&self.cells[..]);
         encoder.into_bytes()
-    }
-
-    /// Never: at least the key and the cell count.
-    fn encodes_empty(&self) -> bool {
-        false
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
@@ -581,11 +576,13 @@ impl TrieValue for NamespaceState {
         encoder.into_bytes()
     }
 
-    /// Never: at least the descriptor. Answered without encoding, so
-    /// committing a namespace's leaf does not hash its maps (hashing waits
-    /// for a root).
-    fn encodes_empty(&self) -> bool {
-        false
+    /// The descriptor, the allocator and four handles of 40 bytes.
+    /// Answered without encoding the handles, so committing a namespace's
+    /// leaf does not hash its maps (hashing waits for a root).
+    fn encoded_len(&self) -> usize {
+        let mut encoder = Encoder::new();
+        encoder.put(&self.descriptor);
+        encoder.into_bytes().len() + 8 + 4 * 40
     }
 
     /// Also rejects a key count other than the row count (every live
@@ -1030,14 +1027,16 @@ mod tests {
             key,
             cells: Arc::from(Vec::new()),
         };
-        assert!(!row.encodes_empty() && !row.encode().is_empty());
-        let blob = Blob(Arc::from(&b""[..]));
-        assert!(!blob.encodes_empty() && !blob.encode().is_empty());
-        assert!(!Member.encodes_empty() && !Member.encode().is_empty());
-        let id = RecordId::from_ordinal(1).unwrap();
-        assert!(!id.encodes_empty() && !TrieValue::encode(&id).is_empty());
-        let posting = Posting(PostingMap::new());
-        assert!(!posting.encodes_empty() && !posting.encode().is_empty());
+        fn agrees<V: TrieValue>(value: &V) {
+            assert_eq!(value.encoded_len(), value.encode().len());
+            assert!(value.encoded_len() > 0);
+        }
+        agrees(&row);
+        agrees(&Blob(Arc::from(&b""[..])));
+        agrees(&Blob(Arc::from(&[7u8; 100][..])));
+        agrees(&Member);
+        agrees(&RecordId::from_ordinal(1).unwrap());
+        agrees(&Posting(PostingMap::new()));
         let leaf = NamespaceState {
             descriptor: NamespaceDescriptor {
                 id: NamespaceId::from_ordinal(1).unwrap(),
@@ -1048,7 +1047,7 @@ mod tests {
             records: Records::new(),
             typed: TypedState::new(),
         };
-        assert!(!leaf.encodes_empty() && !leaf.encode().is_empty());
+        agrees(&leaf);
     }
 
     #[test]

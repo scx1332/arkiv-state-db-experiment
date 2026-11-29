@@ -379,9 +379,15 @@ fn page_slice<'a>(
     Ok((selected, next))
 }
 
-// Maximum canonical node encodings for fixed-size metadata maps. A branch
-// with sixteen hash children is 532 bytes; 1024 also bounds their leaves.
-const META_NODE_BYTES: usize = 1024;
+// Maximum canonical node encodings of the metadata maps (catalog, keys,
+// terms): a bucket of up to `W` bytes of entries is the largest node, and
+// term keys are the longest keys (see `arkiv_db_trie::max_node_len`).
+const META_NODE_BYTES: usize = arkiv_db_trie::max_node_len(<TermKey as TrieKey>::MAX_LEN);
+// The largest node that can hold inline nodes: a branch (at most 540 bytes)
+// or an extension (at most the key's nibbles and a reference: 588 bytes for
+// the longest term keys).
+const INLINE_HOLDER_BYTES: usize = 1024;
+const _: () = assert!(<TermKey as TrieKey>::MAX_LEN + 40 <= INLINE_HOLDER_BYTES);
 fn row_node_bound(limits: Limits) -> Result<usize, ProofError> {
     limits
         .max_cells
@@ -568,7 +574,8 @@ fn proven_namespace(
     inspection: &mut Option<&mut InspectionCollector>,
     meter: &mut VerifyMeter,
 ) -> Result<Option<NamespaceState>, ProofError> {
-    let path = read_path(d, 17, META_NODE_BYTES, meter)?;
+    // At most 2·8 + 1 nodes, and the value object of the catalog value.
+    let path = read_path(d, 18, META_NODE_BYTES, meter)?;
     let leaf = proven(
         header.catalog_root,
         &id.to_bytes(),
@@ -634,7 +641,8 @@ fn verified_row(
     if d.get::<RecordId>()? != id {
         return Err(ProofError::InvalidProof);
     }
-    let path = read_path(d, 17, row_node_bound(limits)?, meter)?;
+    // At most 2·8 + 1 nodes, and the row's value object.
+    let path = read_path(d, 18, row_node_bound(limits)?, meter)?;
     let leaf = proven(
         namespace.typed.rows.root_hash(),
         &id.ordinal().to_be_bytes(),
@@ -647,6 +655,7 @@ fn verified_row(
     .ok_or(ProofError::InvalidProof)?;
     let row = decode_row(&leaf, id, term, limits, meter)?;
     let key = row.key.as_ref().ok_or(ProofError::InvalidProof)?;
+    // Key-binding values (8 bytes) are always inline: no value object.
     let path = read_path(d, 67, META_NODE_BYTES, meter)?;
     let binding = proven(
         namespace.typed.keys.root_hash(),
@@ -760,7 +769,7 @@ fn verify_eq_inner(
     let namespace = namespace.ok_or(ProofError::InvalidProof)?;
     let term_key = TermKey::value(&request.query.attribute, &request.query.value);
     // A term path visits at most `2 · L + 1` nodes for the instance's
-    // longest term key `L`.
+    // longest term key `L` (term values are always inline).
     let term_path = read_path(
         &mut d,
         2 * TermKey::max_len_for(&limits) + 1,
@@ -989,7 +998,7 @@ impl<'a> Serving<'a> {
     /// [`Self::path`] for a map whose keys this instance bounds below
     /// `K::MAX_LEN` (term keys under the instance's limits): a path for a
     /// key of at most `max_key_len` bytes visits at most `2 · max_key_len + 1`
-    /// nodes.
+    /// nodes, and the value object of a value held by hash.
     fn path_bounded<K: TrieKey, V: TrieValue + Send + Sync + 'static>(
         &mut self,
         map: &MerkleMap<K, V>,
@@ -998,7 +1007,8 @@ impl<'a> Serving<'a> {
         max_node: usize,
         max_key_len: usize,
     ) -> Result<Vec<Vec<u8>>, ProofError> {
-        let structural = 2 * max_key_len + 1;
+        // The path, and the value object of a value held by hash.
+        let structural = 2 * max_key_len + 2;
         self.append(4)?;
         if map.is_empty() {
             return Ok(Vec::new());
@@ -1164,11 +1174,12 @@ pub fn verify_host(
     if header.root() != root {
         return Err(ProofError::InvalidProof);
     }
-    let count = bounded_count(&mut d, 65, 4)?;
+    // At most 2·32 + 1 nodes and a value object.
+    let count = bounded_count(&mut d, 66, 4)?;
     let mut path = Vec::with_capacity(count);
     for _ in 0..count {
         let node = d.bytes()?;
-        if node.len() > crate::HOST_VALUE_MAX + 1024 {
+        if node.len() > (crate::HOST_VALUE_MAX + 1024).max(arkiv_db_trie::max_node_len(32)) {
             return Err(ProofError::ProofLimitExceeded);
         }
         path.push(node);

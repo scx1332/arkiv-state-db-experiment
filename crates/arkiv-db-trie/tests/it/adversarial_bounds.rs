@@ -177,7 +177,7 @@ fn arbitrary_raw_bounds_match_the_model() {
                 assert_eq!(old, model.remove(&raw));
                 map = next;
             } else {
-                let value = vec![rng.below(256) as u8; 1 + 32 * rng.below(2)];
+                let value = vec![rng.below(256) as u8; [1, 33, 70][rng.below(3)]];
                 let result = map.insert(
                     &Raw(raw.clone()),
                     value.clone(),

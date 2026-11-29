@@ -1,25 +1,25 @@
-//! Shared test support: a seeded generator, the independent oracles and
-//! closed-interval wrappers for the interval verifier.
+//! Shared test support: a seeded generator, the independent reference
+//! construction and closed-interval wrappers for the interval verifier.
 //!
-//! Two root/proof oracles, neither of which shares code with the crate
-//! under test:
-//!
-//! - `alloy_trie::HashBuilder` (with `ProofRetainer`) over sorted leaves,
-//!   usable for keys of at most 32 bytes because alloy's `Nibbles` holds at
-//!   most 64 nibbles;
-//! - `reference`, a textbook recursive Merkle Patricia construction written
-//!   here from the Ethereum yellow paper (appendices B, C and D) with its
-//!   own RLP and hex-prefix code, for any key length. It is checked against
-//!   `HashBuilder` for keys up to 32 bytes and then used for 33- and 88-byte
-//!   keys.
+//! `reference` builds state layout 3 from a sorted list of entries, written
+//! from the text of `docs/proposals/2026-11-29-state-layout-3.md` ("Leaf
+//! buckets") with its own RLP, hex-prefix, weight and shape code. It shares
+//! nothing with the crate under test except the two parameters of the
+//! layout, `W` ([`BUCKET_WEIGHT`]) and `V` ([`INLINE_VALUE_MAX`]), which are
+//! read from the crate so that tuning `W` is one change.
+//! (`alloy_trie::HashBuilder` builds the Ethereum trie of state layout 2 and
+//! is no oracle for layout 3.)
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{B256, keccak256};
-use alloy_trie::{EMPTY_ROOT_HASH, HashBuilder, Nibbles, proof::ProofRetainer};
-use arkiv_db_trie::{IntervalEntries, IntervalLimits, KeyRange, ProofError, VerifiedInterval};
+use alloy_trie::EMPTY_ROOT_HASH;
+use arkiv_db_trie::{
+    BUCKET_WEIGHT, INLINE_VALUE_MAX, IntervalEntries, IntervalLimits, KeyRange, ProofError,
+    VerifiedInterval,
+};
 
 /// SplitMix64: small, seeded and deterministic.
 pub struct Rng(pub u64);
@@ -71,41 +71,19 @@ impl Rng {
     }
 }
 
-/// The root `HashBuilder` computes over sorted `(key, value)` leaves.
-pub fn hash_builder_root(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> B256 {
-    let mut builder = HashBuilder::default();
-    for (key, value) in entries {
-        builder.add_leaf(Nibbles::unpack(key), value);
-    }
-    builder.root()
-}
-
-/// The proof `ProofRetainer` keeps for `key`, as this crate emits proofs:
-/// sorted by path (root first), with retained nodes shorter than 32 bytes
-/// dropped except the root, because those are inline in their parent. The
-/// empty map's retained `0x80` becomes the empty proof.
-pub fn retainer_proof(entries: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> Vec<Vec<u8>> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let retainer = ProofRetainer::from_iter([Nibbles::unpack(key)]);
-    let mut builder = HashBuilder::default().with_proof_retainer(retainer);
-    for (key, value) in entries {
-        builder.add_leaf(Nibbles::unpack(key), value);
-    }
-    builder.root();
-    builder
-        .take_proof_nodes()
-        .into_nodes_sorted()
-        .into_iter()
-        .filter(|(path, node)| path.is_empty() || node.len() >= 32)
-        .map(|(_, node)| node.to_vec())
-        .collect()
-}
-
-/// An independent Merkle Patricia construction over sorted leaves.
+/// An independent construction of state layout 3 over sorted entries.
+///
+/// The shape rule, from the proposal: the node at a position holds the
+/// entries whose keys share the position's nibbles; one entry, or entries
+/// whose weight (key length + stored value length + 2, the stored length
+/// being the value's when it is at most `V` bytes, else 32) is at most `W`,
+/// are a bucket; otherwise the node is a branch at the first nibble where
+/// the keys differ, with an extension above it when they share more.
 pub mod reference {
     use super::*;
+
+    const W: u64 = BUCKET_WEIGHT;
+    const V: usize = INLINE_VALUE_MAX;
 
     fn length_prefix(offset: u8, len: usize) -> Vec<u8> {
         if len < 56 {
@@ -136,9 +114,18 @@ pub mod reference {
         out
     }
 
-    /// Hex-prefix encoding (yellow paper appendix C).
-    pub fn compact(nibbles: &[u8], leaf: bool) -> Vec<u8> {
-        let flag = if leaf { 2 } else { 0 };
+    /// RLP scalar: big-endian without leading zeros.
+    pub fn integer(value: u64) -> Vec<u8> {
+        let be = value.to_be_bytes();
+        let skip = be.iter().take_while(|byte| **byte == 0).count();
+        string(&be[skip..])
+    }
+
+    /// Hex-prefix encoding (yellow paper appendix C): flag 2 (bucket paths
+    /// and entries with inline values) or 0 (extension paths and entries
+    /// whose value is held by hash), plus one when the path is odd.
+    pub fn compact(nibbles: &[u8], two: bool) -> Vec<u8> {
+        let flag = if two { 2 } else { 0 };
         let mut out = Vec::new();
         let rest = if nibbles.len() % 2 == 1 {
             out.push(((flag + 1) << 4) | nibbles[0]);
@@ -160,62 +147,132 @@ pub mod reference {
             .collect()
     }
 
+    /// A value object: the value as an RLP string.
+    pub fn value_object(value: &[u8]) -> Vec<u8> {
+        string(value)
+    }
+
+    /// The weight of one entry.
+    pub fn weight(key: &[u8], value: &[u8]) -> u64 {
+        let stored = if value.len() <= V { value.len() } else { 32 };
+        (key.len() + stored + 2) as u64
+    }
+
     /// A child reference: the encoding if under 32 bytes, else its hash;
     /// a hashed child is an object of its own and is added to `objects`.
-    fn reference(encoding: Vec<u8>, objects: &mut BTreeSet<B256>) -> Vec<u8> {
+    fn reference(encoding: Vec<u8>, objects: &mut BTreeMap<B256, Vec<u8>>) -> Vec<u8> {
         if encoding.len() < 32 {
             encoding
         } else {
             let id = keccak256(&encoding);
-            objects.insert(id);
+            objects.insert(id, encoding);
             string(id.as_slice())
         }
     }
 
-    type Leaves<'a> = [(Vec<u8>, &'a [u8])];
+    /// One entry as a stored map holds it.
+    struct Leaf<'a> {
+        key: &'a [u8],
+        path: Vec<u8>,
+        value: &'a [u8],
+    }
 
-    /// The encoding of the node holding `leaves` (sorted, sharing their
-    /// first `depth` nibbles); adds the ids of hashed descendants to `objects`.
-    fn node(leaves: &Leaves<'_>, depth: usize, objects: &mut BTreeSet<B256>) -> Vec<u8> {
-        if let [(path, value)] = leaves {
-            return list(&[string(&compact(&path[depth..], true)), string(value)]);
-        }
-        let first = &leaves[0].0;
-        let last = &leaves[leaves.len() - 1].0;
-        let shared = first[depth..]
+    type Objects = BTreeMap<B256, Vec<u8>>;
+
+    fn total(leaves: &[Leaf<'_>]) -> u64 {
+        leaves.iter().map(|leaf| weight(leaf.key, leaf.value)).sum()
+    }
+
+    fn is_bucket(leaves: &[Leaf<'_>]) -> bool {
+        leaves.len() == 1 || total(leaves) <= W
+    }
+
+    /// The nibbles the paths of `leaves` (sorted) share from `depth` on.
+    fn shared(leaves: &[Leaf<'_>], depth: usize) -> usize {
+        let first = &leaves[0].path[depth..];
+        let last = &leaves[leaves.len() - 1].path[depth..];
+        first
             .iter()
-            .zip(&last[depth..])
+            .zip(last)
             .take_while(|(left, right)| left == right)
-            .count();
-        if shared > 0 {
-            let child = node(leaves, depth + shared, objects);
-            return list(&[
-                string(&compact(&first[depth..depth + shared], false)),
-                reference(child, objects),
-            ]);
+            .count()
+    }
+
+    /// The bucket of `leaves` at `depth`.
+    fn bucket(leaves: &[Leaf<'_>], depth: usize, objects: &mut Objects) -> Vec<u8> {
+        let at = depth + shared(leaves, depth);
+        let mut items = Vec::new();
+        for leaf in leaves {
+            let rest = &leaf.path[at..];
+            if leaf.value.len() <= V {
+                items.push(string(&compact(rest, true)));
+                items.push(string(leaf.value));
+            } else {
+                let object = value_object(leaf.value);
+                let id = keccak256(&object);
+                objects.insert(id, object);
+                items.push(string(&compact(rest, false)));
+                items.push(string(id.as_slice()));
+            }
         }
+        list(&[
+            string(&compact(&leaves[0].path[depth..at], true)),
+            list(&items),
+        ])
+    }
+
+    /// The branch whose children are the groups of `leaves` by the nibble
+    /// at `depth`.
+    fn branch(leaves: &[Leaf<'_>], depth: usize, objects: &mut Objects) -> Vec<u8> {
         let mut items = Vec::new();
         for nibble in 0..16u8 {
-            let group: Vec<(Vec<u8>, &[u8])> = leaves
-                .iter()
-                .filter(|(path, _)| path[depth] == nibble)
-                .cloned()
-                .collect();
+            // Sorted paths that share `depth` nibbles group by the next one.
+            let start = leaves.partition_point(|leaf| leaf.path[depth] < nibble);
+            let end = leaves.partition_point(|leaf| leaf.path[depth] <= nibble);
+            let group = &leaves[start..end];
             items.push(if group.is_empty() {
                 string(&[])
             } else {
-                let child = node(&group, depth + 1, objects);
+                let child = node(group, depth + 1, objects);
                 reference(child, objects)
             });
         }
-        items.push(string(&[]));
+        items.push(integer(total(leaves)));
         list(&items)
     }
 
-    fn leaves(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, &[u8])> {
+    /// The encoding of the node holding `leaves` (sorted, sharing their
+    /// first `depth` nibbles); adds every object below it to `objects`.
+    fn node(leaves: &[Leaf<'_>], depth: usize, objects: &mut Objects) -> Vec<u8> {
+        if is_bucket(leaves) {
+            return bucket(leaves, depth, objects);
+        }
+        let shared = shared(leaves, depth);
+        let below = branch(leaves, depth + shared, objects);
+        if shared == 0 {
+            return below;
+        }
+        list(&[
+            string(&compact(&leaves[0].path[depth..depth + shared], false)),
+            reference(below, objects),
+        ])
+    }
+
+    /// The leaves whose path has `nibble` at `depth`.
+    fn select<'s, 'a>(leaves: &'s [Leaf<'a>], depth: usize, nibble: u8) -> &'s [Leaf<'a>] {
+        let start = leaves.partition_point(|leaf| leaf.path[depth] < nibble);
+        let end = leaves.partition_point(|leaf| leaf.path[depth] <= nibble);
+        &leaves[start..end]
+    }
+
+    fn leaves(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<Leaf<'_>> {
         entries
             .iter()
-            .map(|(key, value)| (unpack(key), value.as_slice()))
+            .map(|(key, value)| Leaf {
+                key,
+                path: unpack(key),
+                value,
+            })
             .collect()
     }
 
@@ -224,56 +281,111 @@ pub mod reference {
         if entries.is_empty() {
             return EMPTY_ROOT_HASH;
         }
-        keccak256(node(&leaves(entries), 0, &mut BTreeSet::new()))
+        keccak256(node(&leaves(entries), 0, &mut BTreeMap::new()))
     }
 
-    /// The ids of the objects a store holds for the trie of `entries`: the
-    /// root, whatever its size, and every node of 32 bytes or more.
-    pub fn objects(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> BTreeSet<B256> {
-        let mut objects = BTreeSet::new();
+    /// The objects a store holds for the trie of `entries`, by id: the
+    /// root, whatever its size, every node of 32 bytes or more and every
+    /// value object.
+    pub fn object_bytes(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> BTreeMap<B256, Vec<u8>> {
+        let mut objects = BTreeMap::new();
         if !entries.is_empty() {
             let root = node(&leaves(entries), 0, &mut objects);
-            objects.insert(keccak256(&root));
+            objects.insert(keccak256(&root), root);
         }
         objects
     }
 
-    /// The root node and every node of 32 bytes or more on `key`'s path.
-    pub fn proof(entries: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> Vec<Vec<u8>> {
+    /// The ids of [`object_bytes`].
+    pub fn objects(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> BTreeSet<B256> {
+        object_bytes(entries).into_keys().collect()
+    }
+
+    /// The node kinds on the path from the root to the bucket of `key` (or
+    /// to where `key` leaves the trie): `'b'` branch, `'e'` extension, `'k'`
+    /// bucket, with the number of entries of the bucket.
+    pub fn path_shape(entries: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> (String, usize) {
         let key = unpack(key);
-        let mut group = leaves(entries);
-        let mut proof = Vec::new();
+        let all = leaves(entries);
+        let mut group = all.as_slice();
         let mut depth = 0;
-        let mut root = true;
+        let mut shape = String::new();
         while !group.is_empty() {
-            let encoding = node(&group, depth, &mut BTreeSet::new());
-            if root || encoding.len() >= 32 {
-                proof.push(encoding);
+            if is_bucket(group) {
+                shape.push('k');
+                return (shape, group.len());
             }
-            root = false;
-            if group.len() == 1 {
-                break;
-            }
-            let first = group[0].0.clone();
-            let last = &group[group.len() - 1].0;
-            let shared = first[depth..]
-                .iter()
-                .zip(&last[depth..])
-                .take_while(|(left, right)| left == right)
-                .count();
+            let shared = shared(group, depth);
             if shared > 0 {
-                // A key ending inside the shared path is absent here.
-                if key.get(depth..depth + shared) != Some(&first[depth..depth + shared]) {
+                shape.push('e');
+                if key.get(depth..depth + shared) != Some(&group[0].path[depth..depth + shared]) {
                     break;
                 }
                 depth += shared;
-                continue;
             }
+            shape.push('b');
+            let Some(&nibble) = key.get(depth) else {
+                break;
+            };
+            group = select(group, depth, nibble);
+            depth += 1;
+        }
+        (shape, 0)
+    }
+
+    /// The point proof of `key`: the root node and every node of 32 bytes
+    /// or more on its path, then, when `key` is present with a value of more
+    /// than `V` bytes, its value object.
+    pub fn proof(entries: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> Vec<Vec<u8>> {
+        let key = unpack(key);
+        let all = leaves(entries);
+        let mut group = all.as_slice();
+        let mut proof = Vec::new();
+        let mut depth = 0;
+        let mut root = true;
+        fn push(proof: &mut Vec<Vec<u8>>, encoding: Vec<u8>, root: &mut bool) {
+            if *root || encoding.len() >= 32 {
+                proof.push(encoding);
+            }
+            *root = false;
+        }
+        while !group.is_empty() {
+            if is_bucket(group) {
+                push(
+                    &mut proof,
+                    bucket(group, depth, &mut BTreeMap::new()),
+                    &mut root,
+                );
+                if let Some(leaf) = group.iter().find(|leaf| leaf.path == key)
+                    && leaf.value.len() > V
+                {
+                    proof.push(value_object(leaf.value));
+                }
+                break;
+            }
+            let shared = shared(group, depth);
+            if shared > 0 {
+                push(
+                    &mut proof,
+                    node(group, depth, &mut BTreeMap::new()),
+                    &mut root,
+                );
+                // A key leaving or ending inside the shared path is absent.
+                if key.get(depth..depth + shared) != Some(&group[0].path[depth..depth + shared]) {
+                    break;
+                }
+                depth += shared;
+            }
+            push(
+                &mut proof,
+                branch(group, depth, &mut BTreeMap::new()),
+                &mut root,
+            );
             // A key ending at this branch is absent (branches hold no value).
             let Some(&nibble) = key.get(depth) else {
                 break;
             };
-            group.retain(|(path, _)| path[depth] == nibble);
+            group = select(group, depth, nibble);
             depth += 1;
         }
         proof
@@ -290,10 +402,10 @@ pub fn byte_model<const N: usize>(
         .collect()
 }
 
-/// `2·N + 1` keys that force a branch at every nibble of the all-zero key:
-/// key `0` is all zeros and key `j + 1` is zero except nibble `j`, which is
-/// one, so key `j + 1` leaves the zero key's path at the branch of depth
-/// `j`.
+/// `2·N + 1` keys that part from the all-zero key at every nibble: key `0`
+/// is all zeros and key `j + 1` is zero except nibble `j`, which is one, so
+/// key `j + 1` leaves the zero key's path at depth `j`. There is a branch
+/// at depth `j` when the `2·N + 1 − j` keys below it weigh more than `W`.
 pub fn deep_keys<const N: usize>() -> Vec<[u8; N]> {
     let mut keys = vec![[0u8; N]];
     for nibble in 0..2 * N {
@@ -304,8 +416,37 @@ pub fn deep_keys<const N: usize>() -> Vec<[u8; N]> {
     keys
 }
 
+/// The key set that makes one insert create the most nodes, for keys of
+/// `N` bytes whose entries all weigh `e` with `W/16 < e ≤ W/15`:
+///
+/// - side keys `j` for every nibble `j < 2N − 1`, zero except nibble `j`,
+///   which is one, so the zero key's path has a branch at each of those
+///   depths (more than 16 entries weigh more than `W` below each);
+/// - spine keys `s` for `s` in `0..16`, zero except the last nibble, which
+///   is `s`.
+///
+/// Returns `(side keys, spine keys)`. Fifteen spine keys weigh at most `W`
+/// and are one bucket at depth `2N − 1`; the sixteenth splits it into a
+/// branch with sixteen one-entry buckets.
+pub fn spine_keys<const N: usize>() -> (Vec<[u8; N]>, Vec<[u8; N]>) {
+    let mut side = Vec::new();
+    for nibble in 0..2 * N - 1 {
+        let mut key = [0u8; N];
+        key[nibble / 2] = if nibble % 2 == 0 { 0x10 } else { 0x01 };
+        side.push(key);
+    }
+    let spine = (0..16u8)
+        .map(|last| {
+            let mut key = [0u8; N];
+            key[N - 1] = last;
+            key
+        })
+        .collect();
+    (side, spine)
+}
+
 /// [`arkiv_db_trie::walk_interval`] over the closed interval
-/// `[lower, upper]`, with keys of at most 256 bytes.
+/// `[lower, upper]`, with keys of at most 4,096 bytes.
 pub fn walk_closed<N: AsRef<[u8]>>(
     root: arkiv_db_trie::ObjectId,
     lower: &[u8],
@@ -319,7 +460,7 @@ pub fn walk_closed<N: AsRef<[u8]>>(
         nodes,
         IntervalLimits {
             max_entries,
-            max_key_len: 256,
+            max_key_len: 4096,
         },
     )
 }
@@ -339,7 +480,7 @@ pub fn inspect_closed<N: AsRef<[u8]>>(
         nodes,
         IntervalLimits {
             max_entries,
-            max_key_len: 256,
+            max_key_len: 4096,
         },
     )
 }

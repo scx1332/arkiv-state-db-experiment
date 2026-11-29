@@ -181,10 +181,22 @@ pub(super) async fn handle(
             };
             let tree_node = m.node.map(|n| {
                 let kind = match n.kind {
-                    NodeKind::Leaf => "leaf",
+                    NodeKind::Bucket => "bucket",
                     NodeKind::Extension => "extension",
                     NodeKind::Branch => "branch",
                 };
+                let entries = n
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "key": hex(&entry.key),
+                            "path": entry.route,
+                            "valueBytes": entry.value.as_ref().map(|v| hex(v)),
+                            "valueHash": entry.value_hash.map(|h| hex(h.as_slice())),
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 let children = n
                     .children
                     .into_iter()
@@ -218,6 +230,8 @@ pub(super) async fn handle(
                     "valueBytes": n.value.as_ref().map(|v| hex(v)),
                     "decoded": decoded,
                     "children": children,
+                    "weight": n.weight.map(|w| w.to_string()),
+                    "entries": entries,
                 })
             });
             let result = json!({

@@ -8,7 +8,8 @@
 //! (the trie crate's [`MemoryOnly`] loader, which a memory map never
 //! consults), an [`ObjectReader`] for a state opened from committed roots
 //! (read and decoded on every load, uncached), or the durable engine's
-//! gated store context with its bounded decoded-node cache. A [`Loader`] is
+//! gated store context with its bounded decoded-node cache, which also
+//! retains decoded value objects. A [`Loader`] is
 //! one map's view of it: the object space the map's nodes live in and the
 //! kind of map, which together with the object id key the cache, since the
 //! maps of a namespace share its space and decode to different node types.
@@ -173,6 +174,29 @@ impl<V: TrieValue + Send + Sync + 'static> NodeLoader<V> for Loader<'_> {
                 },
             };
         node.ok_or_else(|| self.failure(StorageErrorKind::Missing, id, "referenced but absent"))
+    }
+
+    /// Reads, verifies and decodes a value object (or takes it from the
+    /// durable cache), naming the map and space in any failure, as
+    /// [`load`](Self::load) does for nodes.
+    fn load_value(&self, id: &ObjectId) -> Result<V, LoadError> {
+        let corrupt =
+            |error: TrieError| self.failure(StorageErrorKind::Corrupt, id, &error.to_string());
+        let value = match &self.nodes.source {
+            Source::Durable(context) => context
+                .load_value::<V>(self.space, self.map, &id.0)
+                .map_err(|failure| match failure {
+                    LoadFailure::Storage(error) => LoadError(error),
+                    LoadFailure::Decode(error) => corrupt(error),
+                })?,
+            Source::Memory | Source::Reader(_) => match NodeLoader::<V>::read(self, id)? {
+                Some(bytes) => {
+                    Some(arkiv_db_trie::decode_stored_value(id, &bytes).map_err(corrupt)?)
+                }
+                None => None,
+            },
+        };
+        value.ok_or_else(|| self.failure(StorageErrorKind::Missing, id, "referenced but absent"))
     }
 }
 

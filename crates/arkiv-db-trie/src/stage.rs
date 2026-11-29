@@ -1,30 +1,37 @@
-//! Collecting the new nodes of a map for an atomic commit.
+//! Collecting the new objects of a map for an atomic commit.
 //!
 //! The staging walk ([`MerkleMap::stage`](crate::MerkleMap::stage)) starts
 //! at a map's root and emits `(id, encoding)` for every node built in memory
-//! (`from_store == false`) that must be an object of its own: the root,
-//! whatever its size, and every node of 32 bytes or more. Inline nodes live
-//! inside their parent's encoding and are never emitted separately. The
-//! walk stops at [`Link::Stored`](crate::Link::Stored) links and at
-//! `from_store` nodes, because everything below them is already committed,
-//! so its work is bounded by the nodes the updates since the last commit
-//! created. Leaf values of new nodes get the chance to stage their nested
-//! maps. The caller decides the object space: it hands each space its own
-//! sink, which also deduplicates by id within that space.
+//! (`from_store == false`) that must be an object of its own (the root,
+//! whatever its size, and every node of 32 bytes or more) and for every
+//! value object built in memory (a value of more than
+//! [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX) bytes that a new bucket
+//! references by hash). Inline nodes live inside their parent's encoding
+//! and are never emitted separately. The walk stops at
+//! [`Link::Stored`](crate::Link::Stored) links and at `from_store` nodes,
+//! because everything below them is already committed, and skips values a
+//! bucket holds only by the id of a committed object, so its work is bounded
+//! by the objects the updates since the last commit created. Values of new
+//! buckets get the chance to stage their nested maps. The caller decides the
+//! object space: it hands each space its own sink, which also deduplicates
+//! by id within that space.
 //!
 //! The walk does not stop at a node whose id the sink already holds. Maps
-//! with different value types may share a space and so a sink, and a leaf
-//! of one map can be byte-identical to a leaf of another whose value names
-//! a nested map (the same bytes read as a plain value in one and as a
-//! nested root in the other). An equal id therefore does not mean that the
-//! nested maps below it were staged, so every new node is walked and every
-//! new leaf value visited, and only the recording is deduplicated.
+//! with different value types may share a space and so a sink, and a bucket
+//! of one map can be byte-identical to a bucket of another whose values name
+//! nested maps (the same bytes read as plain values in one and as nested
+//! roots in the other). An equal id therefore does not mean that the nested
+//! maps below it were staged, so every new node is walked and every value of
+//! a new bucket visited, and only the recording is deduplicated.
 
 use std::{collections::HashSet, fmt};
 
 use alloy_primitives::keccak256;
 
-use crate::{Link, ObjectId, TrieValue, nibbles, node::Node};
+use crate::{
+    Link, ObjectId, TrieValue, nibbles,
+    node::{Held, INLINE_VALUE_MAX, Node},
+};
 
 /// A preparation failure, independent of the durable sink's own errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +61,8 @@ impl fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
-/// A finite new-node allowance shared across all maps of one preparation phase.
+/// A finite new-object allowance (nodes and value objects) shared across all
+/// maps of one preparation phase.
 ///
 /// Use a fresh budget with the same limit for preflight and staging, and pass
 /// each phase's budget through every nested-map callback. Empty/stored links
@@ -136,6 +144,12 @@ fn path_size(nibble_count: usize) -> Result<usize, StageError> {
     }
 }
 
+/// The RLP framing of a branch weight: at most a one-byte header and eight
+/// bytes.
+fn weight_size(weight: u64) -> usize {
+    1 + (u64::BITS - weight.leading_zeros()).div_ceil(8) as usize
+}
+
 pub(crate) fn preflight_link<V: TrieValue, E: From<StageError>>(
     link: &Link<V>,
     max_object_bytes: usize,
@@ -152,16 +166,38 @@ pub(crate) fn preflight_link<V: TrieValue, E: From<StageError>>(
     }
     budget.visit()?;
     let payload = match &node.node {
-        Node::Leaf { path, value } => {
-            let value = value_size(value, budget)?;
-            add(path_size(path.len())?, framed_size(value)?)?
+        Node::Bucket { shared, entries } => {
+            let mut list = 0;
+            for entry in entries.iter() {
+                let value = match &entry.value {
+                    Held::Inline { value, .. } => {
+                        // At most `INLINE_VALUE_MAX` bytes, by construction.
+                        framed_size(value_size(value, budget)?.min(INLINE_VALUE_MAX))?
+                    }
+                    Held::Object(object) => {
+                        budget.visit()?;
+                        let size = framed_size(value_size(&object.value, budget)?)?;
+                        if size > max_object_bytes {
+                            return Err(StageError::ObjectTooLarge {
+                                size,
+                                limit: max_object_bytes,
+                            }
+                            .into());
+                        }
+                        33
+                    }
+                    Held::Stored(_) => 33,
+                };
+                list = add(list, add(path_size(entry.rest.len())?, value)?)?;
+            }
+            add(path_size(shared.len())?, framed_size(list)?)?
         }
         Node::Extension { path, child } => {
             let reference = preflight_link(child, max_object_bytes, budget, value_size)?;
             add(path_size(path.len())?, reference)?
         }
-        Node::Branch { children } => {
-            let mut payload = 1; // Empty value after the sixteen child slots.
+        Node::Branch { children, weight } => {
+            let mut payload = weight_size(*weight);
             for child in children.iter() {
                 payload = add(
                     payload,
@@ -207,11 +243,23 @@ pub(crate) fn try_stage_link<V: TrieValue, S: TryObjectSink + ?Sized>(
         sink.record(id, buffer)?;
     }
     match &node.node {
-        Node::Leaf { value, .. } => nested(value, sink, budget)?,
+        Node::Bucket { entries, .. } => {
+            for entry in entries.iter() {
+                match &entry.value {
+                    Held::Inline { value, .. } => nested(value, sink, budget)?,
+                    Held::Object(object) => {
+                        budget.visit()?;
+                        sink.record(object.id(), &object.encoding())?;
+                        nested(&object.value, sink, budget)?;
+                    }
+                    Held::Stored(_) => {}
+                }
+            }
+        }
         Node::Extension { child, .. } => {
             try_stage_link(child, false, sink, budget, nested, buffer)?
         }
-        Node::Branch { children } => {
+        Node::Branch { children, .. } => {
             for child in children.iter() {
                 try_stage_link(child, false, sink, budget, nested, buffer)?;
             }
@@ -255,7 +303,8 @@ pub(crate) fn stage_link<V: TrieValue>(
 
 /// The destination of a staging walk, one per object space.
 pub trait ObjectSink {
-    /// Records the new object `id` with its node encoding.
+    /// Records the new object `id` with its bytes: a node's encoding or a
+    /// value object.
     ///
     /// The same `id` may be recorded more than once, always with the same
     /// encoding; a sink keeps it once. The walk does not depend on whether

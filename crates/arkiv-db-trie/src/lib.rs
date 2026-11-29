@@ -1,42 +1,49 @@
-//! A persistent Merkle Patricia map for authenticated, lazily loaded state.
+//! A persistent Merkle Patricia map with leaf buckets, for authenticated,
+//! lazily loaded state (state layout 3).
 //!
 //! [`MerkleMap`] is a hexary Patricia trie over bounded, prefix-free,
-//! variable-length keys whose node
-//! encoding is the Ethereum MPT encoding of `alloy_trie::nodes` (RLP leaf,
-//! extension and branch nodes, hex-prefix paths, children referenced inline
-//! below 32 bytes and by keccak256 otherwise). Its shape is canonical, so
-//! the root hash is a function of the key/value set alone and matches
-//! `alloy_trie::HashBuilder` over the same sorted leaves. It is the one
-//! structure the engine's state is built from.
+//! variable-length keys. The bottom of every map is a **bucket**: the node
+//! at a position is one bucket holding every entry below it when those
+//! entries are one entry or weigh at most [`BUCKET_WEIGHT`] bytes (an
+//! entry weighs its key, its stored value and two bytes), and otherwise a
+//! branch (carrying the subtree's weight) at the first nibble where the keys
+//! differ, below an extension when they share more. A value of more than
+//! [`INLINE_VALUE_MAX`] bytes is an object of its own that the bucket
+//! references by keccak256. Since the shape follows from the entries alone,
+//! the root hash is a function of the key/value set. Nodes are RLP with
+//! hex-prefix paths and children referenced inline below 32 bytes and by
+//! keccak256 otherwise; `docs/state-trie.md` gives every encoding. It is the
+//! one structure the engine's state is built from.
 //!
 //! - **Persistence and sharing.** A handle is a root [`Link`] plus the
 //!   entry count. Updates copy the nodes on one key path and share the
-//!   rest, so earlier handles stay valid and cheap.
+//!   rest, so earlier handles stay valid and cheap. A bucket over the weight
+//!   splits; a branch at or under it merges its children into one bucket.
 //! - **Stored and in-memory nodes.** A link is [`Link::Empty`],
 //!   [`Link::Mem`] (a node in memory) or [`Link::Stored`] (the id of a
 //!   committed node). Handles and nodes hold no store; operations take a
-//!   [`NodeLoader`] by reference, load stored nodes on demand, verify
-//!   `keccak256(bytes) == id`, and are fallible: a failed read is an error,
-//!   never an absent key. [`MerkleMap::from_root`] opens a committed map
-//!   without reading anything.
+//!   [`NodeLoader`] by reference, load stored nodes and value objects on
+//!   demand, verify `keccak256(bytes) == id`, and are fallible: a failed
+//!   read is an error, never an absent key. [`MerkleMap::from_root`] opens a
+//!   committed map without reading anything.
 //! - **Staging.** [`MerkleMap::stage`] emits the objects to commit: the
-//!   root (stored by hash even when shorter than 32 bytes) and every other
-//!   new node of at least 32 bytes, stopping at stored and already
-//!   committed nodes, deduplicated per sink. Nested maps inside leaf values
-//!   are staged through [`TrieValue::stage_nested`] or
+//!   root (stored by hash even when shorter than 32 bytes), every other
+//!   new node of at least 32 bytes and every new value object, stopping at
+//!   stored and already committed nodes, deduplicated per sink. Nested maps
+//!   inside values are staged through [`TrieValue::stage_nested`] or
 //!   [`MerkleMap::stage_with`]. For bounded durable preparation,
-//!   [`MerkleMap::preflight_with`] checks new nodes before encoding/hashing,
+//!   [`MerkleMap::preflight_with`] checks new objects before encoding/hashing,
 //!   then [`MerkleMap::try_stage_with`] stops on sink or traversal failures.
 //!   A [`StageBudget`] is shared across nested maps in each phase.
 //! - **Sorted bulk construction.** [`SortedTrieBuilder`] emits the same
-//!   canonical objects directly from sorted encoded leaves while retaining
-//!   only the current key's branch frontier and one value. It supports the
-//!   same variable-length keys as the persistent map.
-//! - **Proofs.** [`MerkleMap::proof`] yields the root node and every
-//!   hash-referenced node on a key's path; [`walk`] is the strict verifier
-//!   that returns the proven value or rejects the proof.
-//!   [`MerkleMap::interval_proof`] and [`walk_interval`] do the same for
-//!   every entry of a key interval.
+//!   canonical objects directly from sorted encoded entries while retaining
+//!   only the current key's branch frontier and the entries that may still
+//!   form one bucket (at most `W` bytes of them).
+//! - **Proofs.** [`MerkleMap::proof`] yields the root node, every
+//!   hash-referenced node on a key's path and, for a value held by hash,
+//!   the value object; [`walk`] is the strict verifier that returns the
+//!   proven value or rejects the proof. [`MerkleMap::interval_proof`] and
+//!   [`walk_interval`] do the same for every entry of a key interval.
 //! - **Visit counting.** Every operation reports a [`Probe`]: nodes
 //!   examined (independent of what was cached or loaded) and loads made.
 //! - **Key encodings.** [`TrieKey`] bounds a key's length and fixes its
@@ -90,17 +97,21 @@ mod stage;
 pub use alloy_trie::EMPTY_ROOT_HASH;
 pub use codec::{CodecError, TrieKey, TrieValue, is_prefix_free};
 pub use error::TrieError;
-pub use explore::{ExploreChild, ExploreNode};
+pub use explore::{ExploreChild, ExploreEntry, ExploreNode};
 pub use interval::{
-    IntervalDecision, IntervalEntries, IntervalLimits, IntervalNode, IntervalProofIter, KeyRange,
-    MAX_INTERVAL_TRACE_NODES, VerifiedInterval, inspect_interval, walk_interval,
+    IntervalDecision, IntervalEntries, IntervalEntry, IntervalLimits, IntervalNode,
+    IntervalProofIter, KeyRange, MAX_INTERVAL_TRACE_NODES, VerifiedInterval, inspect_interval,
+    walk_interval,
 };
 pub use loader::{MemoryNodeStore, MemoryOnly, NodeLoader};
 pub use map::{MerkleMap, Probe};
-pub use node::{Link, NodeBox, NodeKind, ObjectId, object_references};
+pub use node::{
+    BUCKET_WEIGHT, INLINE_VALUE_MAX, Link, NodeBox, NodeKind, ObjectId, ObjectKind,
+    decode_stored_value, max_node_len, object_references,
+};
 pub use proof::{
-    PathChild, PathNode, PathSource, PathTerminal, ProofError, ProofIter, VerifiedPath,
-    inspect_path, walk,
+    BucketEntry, EntryValue, PathChild, PathNode, PathSource, PathTerminal, ProofError, ProofIter,
+    VerifiedPath, inspect_path, walk,
 };
 pub use range::Range;
 pub use sorted::{SortedTrieBuilder, SortedTrieError};

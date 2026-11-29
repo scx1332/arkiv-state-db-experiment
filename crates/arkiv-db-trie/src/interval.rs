@@ -1,7 +1,9 @@
 //! Complete intervals over encoded variable-length keys. Only subtrees
-//! whose key prefix can intersect the interval are opened. Witness nodes are
-//! in depth-first key order; inline children remain in their parent's
-//! encoding.
+//! whose key prefix can intersect the interval are opened. Witness items
+//! are in depth-first key order; inline children remain in their parent's
+//! encoding. Buckets are supplied whole, each followed by the value objects
+//! of its entries in the interval whose values are held by hash, in key
+//! order; the verifier keeps the entries in the interval.
 //!
 //! Bounds are raw byte strings compared by unsigned bytewise lexicographic
 //! order (a proper prefix first), each inclusive, exclusive or unbounded.
@@ -13,12 +15,17 @@ use std::ops::Bound;
 
 use alloy_primitives::keccak256;
 
+use std::collections::VecDeque;
+
 use crate::{
     EMPTY_ROOT_HASH, Link, NodeLoader, ObjectId, PathNode, PathSource, Probe, ProofError,
     TrieValue,
-    map::{Role, check_inner_end, check_leaf_end, resolve},
+    map::{Role, check_bucket, check_inner_end, resolve},
     nibbles,
-    node::{Node, RawChild, RawNode, decode_raw},
+    node::{
+        Held, Node, RawChild, RawNode, RawValue, check_bucket_at, decode_raw, decode_value_object,
+    },
+    proof::value_object,
 };
 
 /// An interval of encoded keys: each end inclusive, exclusive or unbounded.
@@ -150,6 +157,8 @@ pub struct IntervalProofIter<'a, V, L: ?Sized> {
     range: Nibbled,
     max_nibbles: usize,
     pending: Vec<(Link<V>, Role, usize, Option<u8>)>,
+    /// Value objects of the last bucket's entries in the interval.
+    values: VecDeque<Held<V>>,
     prefix: Vec<u8>,
     probe: Probe,
 }
@@ -165,6 +174,7 @@ impl<'a, V: TrieValue, L: NodeLoader<V> + ?Sized> IntervalProofIter<'a, V, L> {
             } else {
                 vec![(root, Role::Root, 0, None)]
             },
+            values: VecDeque::new(),
             prefix: Vec::new(),
             probe: Probe::new(),
         }
@@ -175,7 +185,13 @@ impl<'a, V: TrieValue, L: NodeLoader<V> + ?Sized> IntervalProofIter<'a, V, L> {
     }
 
     fn step(&mut self) -> Result<Option<Vec<u8>>, L::Error> {
-        while let Some((link, role, depth, slot)) = self.pending.pop() {
+        loop {
+            if let Some(value) = self.values.pop_front() {
+                return Ok(Some(value_object(&value, self.loader, &mut self.probe)?));
+            }
+            let Some((link, role, depth, slot)) = self.pending.pop() else {
+                return Ok(None);
+            };
             self.prefix.truncate(depth);
             if let Some(slot) = slot {
                 self.prefix.push(slot);
@@ -185,8 +201,21 @@ impl<'a, V: TrieValue, L: NodeLoader<V> + ?Sized> IntervalProofIter<'a, V, L> {
                 continue;
             };
             match &node.node {
-                Node::Leaf { path, .. } => {
-                    check_leaf_end(prefix.len() + path.len(), self.max_nibbles)?;
+                Node::Bucket { shared, entries } => {
+                    check_bucket(prefix.len(), self.max_nibbles, shared, entries)?;
+                    let base = prefix.len();
+                    prefix.extend_from_slice(shared);
+                    for entry in entries.iter() {
+                        if matches!(entry.value, Held::Inline { .. }) {
+                            continue;
+                        }
+                        prefix.truncate(base + shared.len());
+                        prefix.extend_from_slice(&entry.rest);
+                        if self.range.contains(prefix) {
+                            self.values.push_back(entry.value.clone());
+                        }
+                    }
+                    prefix.truncate(base);
                 }
                 Node::Extension { path, child } => {
                     check_inner_end(prefix.len() + path.len(), self.max_nibbles)?;
@@ -200,7 +229,7 @@ impl<'a, V: TrieValue, L: NodeLoader<V> + ?Sized> IntervalProofIter<'a, V, L> {
                         ));
                     }
                 }
-                Node::Branch { children } => {
+                Node::Branch { children, .. } => {
                     check_inner_end(prefix.len(), self.max_nibbles)?;
                     for (slot, child) in children.iter().enumerate().rev() {
                         if child.is_empty() {
@@ -225,7 +254,6 @@ impl<'a, V: TrieValue, L: NodeLoader<V> + ?Sized> IntervalProofIter<'a, V, L> {
                 return Ok(Some(bytes));
             }
         }
-        Ok(None)
     }
 }
 
@@ -236,6 +264,7 @@ impl<V: TrieValue, L: NodeLoader<V> + ?Sized> Iterator for IntervalProofIter<'_,
             Ok(node) => node.map(Ok),
             Err(error) => {
                 self.pending.clear();
+                self.values.clear();
                 Some(Err(error))
             }
         }
@@ -253,6 +282,24 @@ pub enum IntervalDecision {
     Empty,
 }
 
+/// One entry of a bucket the strict interval verifier visited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntervalEntry {
+    /// The complete encoded key.
+    pub key: Vec<u8>,
+    /// The value: inline, or read from its value object when the entry is in
+    /// the interval; `None` for a value held by hash outside it (its object
+    /// is not part of the witness).
+    pub value: Option<Vec<u8>>,
+    /// The id of the value object, for a value held by hash.
+    pub value_hash: Option<ObjectId>,
+    /// Whether the key lies in the interval.
+    pub included: bool,
+    /// For a value held by hash in the interval, the witness index of its
+    /// value object.
+    pub value_index: Option<usize>,
+}
+
 /// One node actually visited by the strict interval verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntervalNode {
@@ -267,13 +314,11 @@ pub struct IntervalNode {
     /// Nibble prefix before this node's compressed path, if any.
     pub prefix: Vec<u8>,
     /// Aligned with `path_node.children`: sixteen branch slots, one extension
-    /// child, or no entries for a leaf. Empty slots are marked even outside
+    /// child, or no entries for a bucket. Empty slots are marked even outside
     /// the interval, since their absence is authenticated by the parent.
     pub child_decisions: Vec<IntervalDecision>,
-    /// Complete encoded key for a visited leaf, including excluded leaves.
-    pub leaf_key: Option<Vec<u8>>,
-    pub leaf_value: Option<Vec<u8>>,
-    pub leaf_included: bool,
+    /// A bucket's entries in key order, including those outside the interval.
+    pub entries: Vec<IntervalEntry>,
 }
 
 /// A successful interval proof. No trace is returned on verification failure.
@@ -282,10 +327,10 @@ pub struct VerifiedInterval {
     pub nodes: Vec<IntervalNode>,
 }
 
-/// Maximum visited nodes (including inline nodes) in an inspected interval.
-/// A larger witness fails with [`ProofError::EntryLimitExceeded`]; it never
-/// yields a truncated successful trace. Ordinary interval walks have no
-/// trace-node limit.
+/// Maximum visited nodes (including inline nodes) plus bucket entries in an
+/// inspected interval: the items a trace copies. A larger witness fails
+/// with [`ProofError::EntryLimitExceeded`]; it never yields a truncated
+/// successful trace. Ordinary interval walks have no trace limit.
 pub const MAX_INTERVAL_TRACE_NODES: usize = 16_384;
 
 /// Complete encoded key/value pairs in increasing key order.
@@ -294,7 +339,8 @@ pub type IntervalEntries = Vec<(Vec<u8>, Vec<u8>)>;
 /// Strictly verify and describe the exact branching witness, using the same
 /// walker as [`walk_interval`]. Callers must bound witness size and trace
 /// allocation: each visited node copies its bytes, references and prefix,
-/// including inline nodes and leaves excluded by the final key check.
+/// and each bucket its entries, including inline nodes and entries excluded
+/// by the final key check.
 pub fn inspect_interval<N: AsRef<[u8]>>(
     root: ObjectId,
     range: &KeyRange,
@@ -319,11 +365,18 @@ pub struct IntervalLimits {
 }
 
 /// Verify and return *every* entry in the encoded-key interval, in key
-/// order. A missing intersecting child is an error, never an empty subtree.
-/// Empty intervals ([`KeyRange::is_empty`]) require an empty witness.
-/// `max_entries` is checked before copying a leaf and `max_key_len` before
-/// descending; the caller must additionally bound witness bytes/nodes before
-/// invoking this function (as with the point walker).
+/// order. A missing intersecting child or value object is an error, never an
+/// empty subtree. Empty intervals ([`KeyRange::is_empty`]) require an empty
+/// witness. `max_entries` is checked before copying an entry and
+/// `max_key_len` before descending; the caller must additionally bound
+/// witness bytes/nodes before invoking this function (as with the point
+/// walker).
+///
+/// Every node decodes strictly and is checked as [`walk`](crate::walk)
+/// checks the nodes of a path: a bucket's keys end on byte boundaries within
+/// the key bound, a bucket of several entries weighs at most
+/// [`BUCKET_WEIGHT`](crate::BUCKET_WEIGHT) at its depth, and every node
+/// weighs less than the branch above it.
 pub fn walk_interval<N: AsRef<[u8]>>(
     root: ObjectId,
     range: &KeyRange,
@@ -340,6 +393,8 @@ struct PendingNode<'a> {
     slot: Option<u8>,
     parent_index: Option<usize>,
     supplied_ancestor: usize,
+    /// The weight of the closest branch above.
+    parent_weight: Option<u64>,
 }
 
 /// Records whether the walk opens the child at `slot` of the node traced last.
@@ -380,10 +435,13 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
         slot: None,
         parent_index: None,
         supplied_ancestor: 0,
+        parent_weight: None,
     }];
     let mut prefix = Vec::new();
     let mut consumed = 0;
     let mut entries = Vec::new();
+    // Nodes and bucket entries copied into the trace so far.
+    let mut traced = 0usize;
     while let Some(PendingNode {
         child,
         role,
@@ -391,6 +449,7 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
         slot,
         parent_index,
         supplied_ancestor,
+        parent_weight,
     }) = pending.pop()
     {
         prefix.truncate(depth);
@@ -435,9 +494,10 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
         }
         let trace_index = trace.as_ref().map(|trace| trace.nodes.len());
         if let Some(trace) = trace.as_deref_mut() {
-            if trace.nodes.len() == MAX_INTERVAL_TRACE_NODES {
+            if traced == MAX_INTERVAL_TRACE_NODES {
                 return Err(ProofError::EntryLimitExceeded);
             }
+            traced += 1;
             let path_node = PathNode::from_raw(&raw, bytes, proof_index, prefix.len(), source);
             trace.nodes.push(IntervalNode {
                 child_decisions: vec![IntervalDecision::Empty; path_node.children.len()],
@@ -445,35 +505,73 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
                 parent_index,
                 parent_slot: slot,
                 prefix: prefix.clone(),
-                leaf_key: None,
-                leaf_value: None,
-                leaf_included: false,
+                entries: Vec::new(),
             });
         }
         match raw {
-            RawNode::Leaf { path, value } => {
-                let end = prefix.len() + path.len();
-                if !end.is_multiple_of(2) {
-                    return Err(invalid("leaf key ends inside a byte"));
+            RawNode::Bucket {
+                shared,
+                entries: bucket,
+            } => {
+                let weight = check_bucket_at(
+                    prefix.len(),
+                    max_nibbles,
+                    shared.len(),
+                    bucket
+                        .iter()
+                        .map(|entry| (entry.rest.len(), entry.value.stored_len())),
+                )
+                .map_err(invalid)?;
+                if parent_weight.is_some_and(|parent| weight >= parent) {
+                    return Err(invalid("node weighs no less than its parent branch"));
                 }
-                if end > max_nibbles {
-                    return Err(invalid("leaf key exceeds the key length bound"));
-                }
-                prefix.extend_from_slice(&path);
-                let included = range.contains(&prefix);
-                if included {
-                    if entries.len() == max_entries {
-                        return Err(ProofError::EntryLimitExceeded);
+                prefix.extend_from_slice(&shared);
+                let base = prefix.len();
+                for entry in &bucket {
+                    prefix.truncate(base);
+                    prefix.extend_from_slice(&entry.rest);
+                    let included = range.contains(&prefix);
+                    let key = nibbles::pack(&prefix);
+                    let (value, value_hash, value_index) = match entry.value {
+                        RawValue::Inline(value) => (Some(value.to_vec()), None, None),
+                        RawValue::Hash(hash) if included => {
+                            let index = consumed;
+                            let object = nodes
+                                .get(index)
+                                .ok_or(ProofError::Incomplete { index })?
+                                .as_ref();
+                            if keccak256(object) != hash {
+                                return Err(ProofError::HashMismatch { index });
+                            }
+                            let value = decode_value_object(object)
+                                .map_err(|reason| ProofError::InvalidNode { index, reason })?;
+                            consumed += 1;
+                            (Some(value.to_vec()), Some(hash), Some(index))
+                        }
+                        RawValue::Hash(hash) => (None, Some(hash), None),
+                    };
+                    if included {
+                        if entries.len() == max_entries {
+                            return Err(ProofError::EntryLimitExceeded);
+                        }
+                        entries.push((key.clone(), value.clone().unwrap_or_default()));
                     }
-                    entries.push((nibbles::pack(&prefix), value.to_vec()));
-                }
-                if let Some(node) = trace
-                    .as_deref_mut()
-                    .and_then(|trace| trace.nodes.last_mut())
-                {
-                    node.leaf_key = Some(nibbles::pack(&prefix));
-                    node.leaf_value = Some(value.to_vec());
-                    node.leaf_included = included;
+                    if let Some(node) = trace
+                        .as_deref_mut()
+                        .and_then(|trace| trace.nodes.last_mut())
+                    {
+                        if traced == MAX_INTERVAL_TRACE_NODES {
+                            return Err(ProofError::EntryLimitExceeded);
+                        }
+                        traced += 1;
+                        node.entries.push(IntervalEntry {
+                            key,
+                            value,
+                            value_hash,
+                            included,
+                            value_index,
+                        });
+                    }
                 }
             }
             RawNode::Extension { path, child } => {
@@ -491,12 +589,16 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
                         slot: None,
                         parent_index: trace_index,
                         supplied_ancestor: proof_index,
+                        parent_weight,
                     });
                 }
             }
-            RawNode::Branch { children } => {
+            RawNode::Branch { children, weight } => {
                 if prefix.len() >= max_nibbles {
                     return Err(invalid("branch reaches the key length bound"));
+                }
+                if parent_weight.is_some_and(|parent| weight >= parent) {
+                    return Err(invalid("node weighs no less than its parent branch"));
                 }
                 for (slot, child) in children.into_iter().enumerate().rev() {
                     if child == RawChild::Empty {
@@ -513,6 +615,7 @@ fn walk_interval_inner<N: AsRef<[u8]>>(
                             slot: Some(slot as u8),
                             parent_index: trace_index,
                             supplied_ancestor: proof_index,
+                            parent_weight: Some(weight),
                         });
                     }
                     prefix.pop();

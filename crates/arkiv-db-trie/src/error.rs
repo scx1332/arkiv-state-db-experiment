@@ -37,21 +37,24 @@ pub enum TrieError {
         /// What was wrong.
         reason: &'static str,
     },
-    /// A leaf value inside the object failed [`TrieValue::decode`](crate::TrieValue::decode).
+    /// A value inside the object, or the value object itself, failed
+    /// [`TrieValue::decode`](crate::TrieValue::decode).
     Value {
-        /// The object holding the leaf.
+        /// The object holding the value.
         id: ObjectId,
         /// The value decoder's error.
         error: CodecError,
     },
-    /// A key assembled from a leaf path failed [`TrieKey::decode`](crate::TrieKey::decode).
+    /// A key assembled from a bucket entry's path failed [`TrieKey::decode`](crate::TrieKey::decode).
     Key {
         /// The key decoder's error.
         error: CodecError,
     },
     /// Individually valid nodes contradict the map's shape, for example a
     /// stored key ending inside a byte or beyond the key type's
-    /// [`TrieKey::MAX_LEN`](crate::TrieKey::MAX_LEN), an extension whose
+    /// [`TrieKey::MAX_LEN`](crate::TrieKey::MAX_LEN), a bucket of several
+    /// entries over [`BUCKET_WEIGHT`](crate::BUCKET_WEIGHT) at its depth,
+    /// branch weights that disagree with their children, an extension whose
     /// child is not a branch, or a hash-referenced node shorter than 32
     /// bytes.
     Inconsistent {
@@ -68,7 +71,7 @@ pub enum TrieError {
     },
     /// [`MerkleMap::insert`](crate::MerkleMap::insert) was given a value
     /// whose [`TrieValue::encode`](crate::TrieValue::encode) is empty,
-    /// which no leaf can hold. A caller error, raised before anything is
+    /// which no entry can hold. A caller error, raised before anything is
     /// read or changed.
     EmptyValue,
     /// [`MerkleMap::insert`](crate::MerkleMap::insert) was given a key that
@@ -99,10 +102,7 @@ impl fmt::Display for TrieError {
                 write!(formatter, "trie node {id} is malformed: {reason}")
             }
             Self::Value { id, error } => {
-                write!(
-                    formatter,
-                    "a leaf value in trie node {id} is invalid: {error}"
-                )
+                write!(formatter, "a value in trie object {id} is invalid: {error}")
             }
             Self::Key { error } => write!(formatter, "a trie key is invalid: {error}"),
             Self::Inconsistent { reason } => write!(formatter, "inconsistent trie: {reason}"),

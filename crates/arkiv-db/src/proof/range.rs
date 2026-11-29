@@ -256,9 +256,10 @@ pub struct InspectedRangeInterval {
     pub range: KeyRange,
     pub supplied_nodes: usize,
     pub trace: arkiv_db_trie::VerifiedInterval,
-    /// Successfully decoded term leaves, aligned with trace nodes. Opaque
-    /// siblings have no trace node and must never receive invented values.
-    pub leaves: Vec<Option<InspectedRangeLeaf>>,
+    /// Successfully decoded term entries of each bucket, aligned with trace
+    /// nodes (empty for a branch or extension). Opaque siblings have no
+    /// trace node and must never receive invented values.
+    pub leaves: Vec<Vec<InspectedRangeLeaf>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedRangeLeaf {
@@ -368,21 +369,25 @@ fn terms_inner<N: AsRef<[u8]>>(
             .nodes
             .iter()
             .map(|node| {
-                let key = node.leaf_key.as_ref()?;
-                let term = TermKey::decode(key).ok()?;
-                let posting = Posting::decode(node.leaf_value.as_ref()?).ok()?;
-                Some(InspectedRangeLeaf {
-                    key: key.clone(),
-                    attribute: term.name,
-                    tag: term.tag,
-                    value: term
-                        .value
-                        .as_ref()
-                        .and_then(|v| Value::from_term_bytes(term.tag, v)),
-                    included: node.leaf_included,
-                    posting_root: posting.0.root_hash(),
-                    posting_count: posting.0.len(),
-                })
+                node.entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let term = TermKey::decode(&entry.key).ok()?;
+                        let posting = Posting::decode(entry.value.as_ref()?).ok()?;
+                        Some(InspectedRangeLeaf {
+                            key: entry.key.clone(),
+                            attribute: term.name,
+                            tag: term.tag,
+                            value: term
+                                .value
+                                .as_ref()
+                                .and_then(|v| Value::from_term_bytes(term.tag, v)),
+                            included: entry.included,
+                            posting_root: posting.0.root_hash(),
+                            posting_count: posting.0.len(),
+                        })
+                    })
+                    .collect()
             })
             .collect();
         inspection.interval = Some(InspectedRangeInterval {
@@ -547,7 +552,7 @@ fn verify_range_inner(
                 .trace
                 .nodes
                 .iter()
-                .position(|node| node.leaf_key.as_ref() == Some(&term_key))
+                .position(|node| node.entries.iter().any(|entry| entry.key == term_key))
                 .ok_or(ProofError::InvalidProof)?;
             i.posting_sets.push(InspectedRangePosting {
                 term_node_index,
@@ -633,7 +638,10 @@ pub(crate) fn generate_range(
             serving.append_capacity(META_NODE_BYTES + 4)?;
             // A supplied node contains at most its byte length in inline nodes.
             // Between two yields at most a key-depth stack of such nodes ends.
-            let visit_bound = (2 * max_key_len + 1) * META_NODE_BYTES;
+            // Only branches and extensions hold inline nodes, and for term
+            // keys neither exceeds `INLINE_HOLDER_BYTES`; a bucket holds
+            // entries, not nodes.
+            let visit_bound = (2 * max_key_len + 1) * INLINE_HOLDER_BYTES;
             serving
                 .meter
                 .check_capacity(&[(Op::ProofNode, visit_bound as u64)])?;

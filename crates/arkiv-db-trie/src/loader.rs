@@ -8,9 +8,10 @@ use std::{
     },
 };
 
-use crate::{NodeBox, ObjectId, TrieError, TrieValue, stage::Staged};
+use crate::{NodeBox, ObjectId, TrieError, TrieValue, node::decode_stored_value, stage::Staged};
 
-/// Supplies the committed nodes of one map's object space.
+/// Supplies the committed objects (nodes and value objects) of one map's
+/// object space.
 ///
 /// Map handles hold no loader: every operation that may follow a
 /// [`Link::Stored`](crate::Link::Stored) link takes one by reference, so a
@@ -44,6 +45,18 @@ pub trait NodeLoader<V: TrieValue> {
     fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<V>>, Self::Error> {
         let bytes = self.read(id)?.ok_or(TrieError::Missing { id: *id })?;
         Ok(NodeBox::decode_stored(id, &bytes)?)
+    }
+
+    /// Loads, verifies and decodes the value object stored under `id`: a
+    /// value of more than [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX)
+    /// bytes that a bucket references by hash. The default reads the bytes,
+    /// checks `keccak256(bytes) == id` and the object's form, and decodes
+    /// the value with [`TrieValue::decode`]. A host with a decoded-node
+    /// cache may override it to cache values too, calling
+    /// [`decode_stored_value`](crate::decode_stored_value) on a miss.
+    fn load_value(&self, id: &ObjectId) -> Result<V, Self::Error> {
+        let bytes = self.read(id)?.ok_or(TrieError::Missing { id: *id })?;
+        Ok(decode_stored_value(id, &bytes)?)
     }
 }
 

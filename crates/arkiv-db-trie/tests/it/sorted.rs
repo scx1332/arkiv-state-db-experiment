@@ -1,8 +1,10 @@
-//! Streaming construction must preserve both the root and the exact object set.
+//! Streaming construction must preserve both the root and the exact object
+//! set: the persistent map's staging and the reference construction's
+//! objects, byte for byte, value objects included.
 
 use std::collections::BTreeMap;
 
-use crate::support::Rng;
+use crate::support::{Rng, reference};
 use arkiv_db_trie::{
     CodecError, EMPTY_ROOT_HASH, MemoryNodeStore, MemoryOnly, MerkleMap, ObjectId, ObjectSink,
     Probe, SortedTrieBuilder, SortedTrieError, StageError, Staged, TrieKey, TryObjectSink,
@@ -70,6 +72,17 @@ fn check(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Sink {
     assert_eq!(builder.len(), model.len() as u64);
     let (root, len) = builder.finish(&mut actual).unwrap();
     assert_eq!((root, len), (oracle.root_hash(), oracle.len()));
+    assert_eq!(root, reference::root(model));
+    assert_eq!(
+        actual
+            .staged
+            .objects()
+            .iter()
+            .cloned()
+            .collect::<BTreeMap<_, _>>(),
+        reference::object_bytes(model),
+        "streaming emits exactly the reference's objects"
+    );
     assert_eq!(
         actual
             .staged
@@ -119,16 +132,60 @@ fn empty_single_inline_root_and_inline_children() {
             "inline roots are emitted"
         );
     }
-    // Tiny leaves, an inline branch, and an extension above that branch.
+    // Tiny entries: one small bucket, the root.
     let sink = check(&BTreeMap::from([
         (vec![0x12, 0x30], vec![1]),
         (vec![0x12, 0x31], vec![2]),
     ]));
+    assert_eq!(sink.staged.len(), 1);
+    // Two keys of 2,047 bytes parting at their last nibble weigh 2 · 2,050:
+    // an extension over the 4,093 shared nibbles (the root), a branch of 28
+    // bytes inline in it, and two one-entry buckets of 5 bytes inline in
+    // the branch.
+    let mut low = vec![0x77; 2047];
+    let mut high = low.clone();
+    low[2046] = 0x70;
+    high[2046] = 0x71;
+    let sink = check(&BTreeMap::from([(low, vec![1]), (high, vec![2])]));
     assert_eq!(
         sink.staged.len(),
         1,
         "inline descendants are not separate objects"
     );
+}
+
+#[test]
+fn values_over_64_bytes_and_recursive_splits() {
+    // Values of 1 to 200 bytes, held in buckets and as value objects, some
+    // repeated (one object for several keys).
+    for seed in 0..12 {
+        let mut rng = Rng(100 + seed);
+        let mut model = BTreeMap::new();
+        for _ in 0..400 {
+            let mut key = Vec::new();
+            encode_bytes(&rng.some_bytes(1, 30), &mut key);
+            let len = 1 + rng.below(200);
+            let byte = rng.below(4) as u8;
+            model.insert(key, vec![byte; len]);
+        }
+        check(&model);
+    }
+    // Keys sharing a long prefix around the threshold: recursive splits.
+    for heavy in [1, 2, 3, 6] {
+        let mut model = BTreeMap::new();
+        for index in 0..heavy {
+            let mut key = vec![0x5a; 1400];
+            key[1399] = index;
+            model.insert(key, vec![index; 1]);
+        }
+        let mut apart = vec![0x5a; 1400];
+        apart[0] = 0x6a;
+        model.insert(apart, vec![9]);
+        for extra in 0..6u8 {
+            model.insert(vec![0x10 + extra, 0x00], vec![extra; 70]);
+        }
+        check(&model);
+    }
 }
 
 #[test]
@@ -222,18 +279,28 @@ fn input_errors_preserve_frontier_and_allow_corrected_input() {
 
 #[test]
 fn sink_errors_abort_immediately_and_poison_the_builder() {
-    // The third push completes a leaf, a branch and an extension. Fail each
-    // emission in turn and ensure no subsequent output or root can escape.
+    // Two keys of 2,040 bytes and 10-byte values weigh 2 · 2,052 > W: the
+    // second push makes their branch a branch for good and emits the first
+    // key's bucket; the third push completes the second key's bucket, the
+    // branch and the extension above it. Fail each emission of the third
+    // push in turn and ensure no subsequent output or root can escape.
+    let key = |first: u8, second: u8| {
+        let mut key = vec![0u8; 2040];
+        key[0] = first;
+        key[1] = second;
+        key
+    };
     for fail_at in 2..=4 {
         let mut builder = SortedTrieBuilder::<Raw>::new();
         let mut sink = Sink {
             fail_at: Some(fail_at),
             ..Sink::default()
         };
-        builder.push(&[0x12, 0x30], &[1; 40], &mut sink).unwrap();
-        builder.push(&[0x12, 0x31], &[2; 40], &mut sink).unwrap();
+        builder.push(&key(0x12, 0x30), &[1; 10], &mut sink).unwrap();
+        builder.push(&key(0x12, 0x31), &[2; 10], &mut sink).unwrap();
+        assert_eq!(sink.calls, 1);
         assert_eq!(
-            builder.push(&[0x22], &[3; 40], &mut sink),
+            builder.push(&key(0x22, 0), &[3; 10], &mut sink),
             Err(SortedTrieError::Sink(StageError::VisitLimit))
         );
         assert_eq!(sink.calls, fail_at);

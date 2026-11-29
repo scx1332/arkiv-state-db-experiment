@@ -1,20 +1,37 @@
-//! Trie nodes, their Ethereum MPT encoding, and strict decoding.
+//! Trie nodes of state layout 3, their encoding, and strict decoding.
 //!
-//! A node encodes exactly as `alloy_trie::nodes` encodes it: a leaf is the
-//! RLP list `[hex_prefix(path, leaf), value]`, an extension is
-//! `[hex_prefix(path, extension), child]`, and a branch is the 17-item list
-//! of its sixteen child references followed by an empty value. A child
-//! reference is the child's own encoding when that is shorter than 32 bytes
-//! (an *inline* child) and otherwise `0xa0 ‖ keccak256(encoding)`. Paths
-//! here may exceed alloy's 64-nibble limit; the unit tests check that the
-//! bytes are identical to alloy's encoders wherever alloy can represent the
-//! node.
+//! The node at a position of a map is decided by the entries whose keys
+//! share the position's nibble path, and by nothing else:
+//!
+//! - no entries: an empty slot;
+//! - one entry, or entries whose [weight](entry_weight) is at most
+//!   [`BUCKET_WEIGHT`]: a **bucket**;
+//! - otherwise: a **branch** at the first nibble where the keys differ, with
+//!   an **extension** above it when they share more nibbles.
+//!
+//! Encodings (RLP; `hp` is the hex-prefix path encoding of
+//! [`nibbles`](crate::nibbles), flag `2`/`3` or `0`/`1`):
+//!
+//! - bucket: `[hp(shared, 2), [hp(rest_1, f_1), v_1, …, hp(rest_n, f_n), v_n]]`,
+//!   entries in ascending key order, `shared` the longest common prefix of
+//!   the keys below the position (the whole remaining key for one entry),
+//!   `rest_i` what is left of key `i`. A value whose encoding has at most
+//!   [`INLINE_VALUE_MAX`] bytes is `v_i` itself and `f_i` is `2`/`3`; a
+//!   longer one is a [value object](encode_value_object) of its own, `v_i` is
+//!   the 32-byte keccak256 of that object and `f_i` is `0`/`1`;
+//! - extension: `[hp(path, 0), child]`;
+//! - branch: sixteen child references and the subtree's weight as a
+//!   canonical RLP integer.
+//!
+//! A child reference is the child's own encoding when that is shorter than
+//! 32 bytes (an *inline* child) and otherwise `0xa0 ‖ keccak256(encoding)`.
 //!
 //! Decoding is strict and total: it never panics, accepts only the encoding
 //! this module produces for some node (so `encode(decode(b)) == b`), and
-//! rejects the shapes a canonical map never contains (branch values,
-//! branches with fewer than two children, empty extension paths, empty leaf
-//! values, inline children of 32 bytes or more).
+//! rejects every shape a canonical map never contains that the bytes alone
+//! show. The checks that need the node's depth (keys ending on a byte
+//! boundary, the exact bucket weight) are made where the depth is known:
+//! by the map's operations and by the proof verifiers.
 
 use std::{
     fmt,
@@ -27,11 +44,54 @@ use alloy_trie::nodes::RlpNode;
 
 use crate::{TrieError, TrieValue, nibbles};
 
-/// The identity of a stored node: keccak256 of its encoding.
+/// The identity of a stored object: keccak256 of its bytes.
 ///
 /// This is the same 32-byte value that a parent embeds as its hash
 /// reference, so a store keyed by object id is content-addressed.
 pub type ObjectId = B256;
+
+/// `W`: the most a bucket of two or more entries may weigh. A subtree that
+/// weighs more is a branch; one that weighs this much or less is a bucket.
+pub const BUCKET_WEIGHT: u64 = 4096;
+
+/// `V`: the longest value encoding a bucket holds. A longer value is an
+/// object of its own and the bucket holds its keccak256.
+pub const INLINE_VALUE_MAX: usize = 64;
+
+/// What a value held by hash adds to its entry's weight: the hash.
+const HASHED_VALUE_WEIGHT: usize = 32;
+
+/// An upper bound on the encoding of any canonical node of a map whose keys
+/// have at most `max_key_len` bytes (value objects are bounded by their
+/// values instead): `2·W + max_key_len + 80`.
+///
+/// A bucket of several entries weighs at most `W`; an entry's encoding
+/// exceeds its weight by at most four bytes (one for the hex-prefix flag
+/// byte, up to three of string headers), and since an entry weighs at least
+/// four bytes there are at most `W / 4` entries: at most `2·W` for the
+/// entries, plus the shared path (`max_key_len + 1` bytes and a header) and
+/// two list headers. A bucket of one entry is at most `max_key_len + 77`
+/// bytes, an extension `max_key_len + 40`, a branch 540.
+pub const fn max_node_len(max_key_len: usize) -> usize {
+    2 * BUCKET_WEIGHT as usize + max_key_len + 80
+}
+
+/// The bytes a value of `len` encoded bytes adds to its entry's weight:
+/// `len` when the bucket holds it, 32 when it is held by hash.
+pub(crate) const fn stored_len(len: usize) -> usize {
+    if len <= INLINE_VALUE_MAX {
+        len
+    } else {
+        HASHED_VALUE_WEIGHT
+    }
+}
+
+/// The weight of one entry: its whole key in bytes, plus its stored value
+/// length ([`stored_len`]), plus two. `key_nibbles` is the key's length in
+/// nibbles (always even for a stored key).
+pub(crate) const fn entry_weight(key_nibbles: usize, stored: usize) -> u64 {
+    (key_nibbles / 2 + stored + 2) as u64
+}
 
 /// A reference to a node from a map handle or a parent node.
 ///
@@ -87,12 +147,117 @@ impl<V: TrieValue> Link<V> {
 /// The type of a node, for inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
-    /// A leaf: the remaining key path and a value.
-    Leaf,
+    /// A bucket: the entries of a subtree, each its key's rest and a value
+    /// (or the hash of a value object).
+    Bucket,
     /// An extension: a shared path segment followed by one branch.
     Extension,
-    /// A branch: up to sixteen children indexed by the next nibble.
+    /// A branch: up to sixteen children indexed by the next nibble, and the
+    /// subtree's weight.
     Branch,
+}
+
+/// The two kinds of stored object a map's object space holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    /// A trie node: an RLP list.
+    Node,
+    /// A value of more than [`INLINE_VALUE_MAX`] bytes, referenced by hash
+    /// from a bucket: an RLP string.
+    Value,
+}
+
+/// A value of a bucket entry, as the entry holds it.
+pub(crate) enum Held<V> {
+    /// An encoding of at most [`INLINE_VALUE_MAX`] bytes, inside the bucket.
+    Inline { value: V, len: u8 },
+    /// A longer value built in memory: an object of its own, not committed.
+    Object(Arc<ValueObject<V>>),
+    /// A committed value object, known only by its id.
+    Stored(ObjectId),
+}
+
+impl<V: Clone> Clone for Held<V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline { value, len } => Self::Inline {
+                value: value.clone(),
+                len: *len,
+            },
+            Self::Object(object) => Self::Object(Arc::clone(object)),
+            Self::Stored(id) => Self::Stored(*id),
+        }
+    }
+}
+
+impl<V: TrieValue> Held<V> {
+    /// Places a new value: inline when its encoding has at most
+    /// [`INLINE_VALUE_MAX`] bytes, else as a value object. Asks
+    /// [`TrieValue::encoded_len`], never hashes.
+    pub(crate) fn new(value: V) -> Result<Self, TrieError> {
+        match value.encoded_len() {
+            0 => Err(TrieError::EmptyValue),
+            len @ 1..=INLINE_VALUE_MAX => Ok(Self::Inline {
+                value,
+                len: len as u8,
+            }),
+            _ => Ok(Self::Object(Arc::new(ValueObject {
+                value,
+                id: OnceLock::new(),
+            }))),
+        }
+    }
+
+    /// What the value adds to its entry's weight.
+    pub(crate) fn stored_len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Object(_) | Self::Stored(_) => HASHED_VALUE_WEIGHT,
+        }
+    }
+}
+
+/// A value of more than [`INLINE_VALUE_MAX`] bytes built in memory. Its id
+/// (keccak256 of its [object encoding](encode_value_object)) is computed on
+/// first use and cached, like a node's reference.
+pub(crate) struct ValueObject<V> {
+    pub(crate) value: V,
+    id: OnceLock<ObjectId>,
+}
+
+impl<V: TrieValue> ValueObject<V> {
+    /// The object's bytes: the value's encoding as an RLP string.
+    pub(crate) fn encoding(&self) -> Vec<u8> {
+        let value = self.value.encode();
+        assert!(
+            value.len() > INLINE_VALUE_MAX,
+            "TrieValue::encode is shorter than TrieValue::encoded_len promised"
+        );
+        let mut out = Vec::with_capacity(value.len() + 9);
+        encode_value_object(&value, &mut out);
+        out
+    }
+
+    /// The object's id, computed once.
+    pub(crate) fn id(&self) -> ObjectId {
+        *self.id.get_or_init(|| keccak256(self.encoding()))
+    }
+}
+
+/// One entry of a bucket: what is left of its key below the bucket's
+/// shared path, and its value.
+pub(crate) struct Entry<V> {
+    pub(crate) rest: Box<[u8]>,
+    pub(crate) value: Held<V>,
+}
+
+impl<V: Clone> Clone for Entry<V> {
+    fn clone(&self) -> Self {
+        Self {
+            rest: self.rest.clone(),
+            value: self.value.clone(),
+        }
+    }
 }
 
 /// An immutable node plus its lazily computed reference.
@@ -152,13 +317,14 @@ impl<V> NodeBox<V> {
 
     /// Approximate heap bytes this decoded node keeps alive while it is
     /// held in an `Arc`: the `Arc` allocation of the node itself, its path,
-    /// a branch's child array, every inline child (recursively) and the
-    /// [`TrieValue::heap_bytes`] of each leaf value.
+    /// a branch's child array, a bucket's entries, every inline child
+    /// (recursively) and the [`TrieValue::heap_bytes`] of each inline value.
     ///
-    /// A decoded node references other committed nodes only by id, and
-    /// values decoded from the store hold nested maps only as stored roots,
-    /// so this is everything it retains. Measured once at decode; a node
-    /// built in memory reports zero (it is never retained by a host cache).
+    /// A decoded node references other committed nodes and value objects
+    /// only by id, and values decoded from the store hold nested maps only
+    /// as stored roots, so this is everything it retains. Measured once at
+    /// decode; a node built in memory reports zero (it is never retained by
+    /// a host cache).
     pub const fn retained_bytes(&self) -> usize {
         self.retained
     }
@@ -166,7 +332,7 @@ impl<V> NodeBox<V> {
     /// The node's type.
     pub const fn kind(&self) -> NodeKind {
         match self.node {
-            Node::Leaf { .. } => NodeKind::Leaf,
+            Node::Bucket { .. } => NodeKind::Bucket,
             Node::Extension { .. } => NodeKind::Extension,
             Node::Branch { .. } => NodeKind::Branch,
         }
@@ -178,8 +344,8 @@ impl<V: TrieValue> NodeBox<V> {
     /// 32 bytes, else `0xa0 ‖ keccak256(encoding)`.
     ///
     /// Computed on first use and cached. Computing it for a node built in
-    /// memory hashes its dirty descendants; it never reads the store,
-    /// because a stored child's reference is its id.
+    /// memory hashes its dirty descendants and new value objects; it never
+    /// reads the store, because a stored child's reference is its id.
     pub(crate) fn reference(&self) -> &RlpNode {
         self.rlp.get_or_init(|| {
             let mut encoding = Vec::new();
@@ -206,9 +372,10 @@ impl<V: TrieValue> NodeBox<V> {
     /// Verifies and decodes the committed object `id`.
     ///
     /// Checks `keccak256(bytes) == id`, decodes the node strictly, decodes
-    /// its inline children into [`Link::Mem`] nodes and every leaf value
-    /// with [`TrieValue::decode`], and marks them all `from_store`. Loaders
-    /// that keep a decoded-node cache call this on a miss.
+    /// its inline children into [`Link::Mem`] nodes and every inline value
+    /// with [`TrieValue::decode`], and marks them all `from_store`. Values
+    /// held by hash stay ids. Loaders that keep a decoded-node cache call
+    /// this on a miss.
     pub fn decode_stored(id: &ObjectId, bytes: &[u8]) -> Result<Arc<Self>, TrieError> {
         if keccak256(bytes) != *id {
             return Err(TrieError::HashMismatch { id: *id });
@@ -229,6 +396,29 @@ impl<V: TrieValue> NodeBox<V> {
     }
 }
 
+/// Verifies and decodes the committed value object `id`: checks
+/// `keccak256(bytes) == id` and the object's form (an RLP string of more
+/// than [`INLINE_VALUE_MAX`] bytes), then decodes the value with
+/// [`TrieValue::decode`]. Loaders that cache values call this on a miss.
+pub fn decode_stored_value<V: TrieValue>(id: &ObjectId, bytes: &[u8]) -> Result<V, TrieError> {
+    if keccak256(bytes) != *id {
+        return Err(TrieError::HashMismatch { id: *id });
+    }
+    let value =
+        decode_value_object(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
+    V::decode(value).map_err(|error| TrieError::Value { id: *id, error })
+}
+
+/// Checks that `bytes` are the committed value object `id`: its hash and its
+/// form (an RLP string of more than [`INLINE_VALUE_MAX`] bytes).
+pub(crate) fn check_value_object(id: &ObjectId, bytes: &[u8]) -> Result<(), TrieError> {
+    if keccak256(bytes) != *id {
+        return Err(TrieError::HashMismatch { id: *id });
+    }
+    decode_value_object(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
+    Ok(())
+}
+
 /// The `Arc` allocation of one node: the two reference counts plus the box.
 const fn arc_node_bytes<V>() -> usize {
     2 * std::mem::size_of::<usize>() + std::mem::size_of::<NodeBox<V>>()
@@ -242,9 +432,22 @@ fn measure<V: TrieValue>(node: &Node<V>) -> usize {
     };
     arc_node_bytes::<V>()
         + match node {
-            Node::Leaf { path, value } => path.len() + value.heap_bytes(),
+            Node::Bucket { shared, entries } => {
+                shared.len()
+                    + std::mem::size_of_val::<[Entry<V>]>(entries)
+                    + entries
+                        .iter()
+                        .map(|entry| {
+                            entry.rest.len()
+                                + match &entry.value {
+                                    Held::Inline { value, .. } => value.heap_bytes(),
+                                    Held::Object(_) | Held::Stored(_) => 0,
+                                }
+                        })
+                        .sum::<usize>()
+            }
             Node::Extension { path, child: link } => path.len() + child(link),
-            Node::Branch { children } => {
+            Node::Branch { children, .. } => {
                 std::mem::size_of::<[Link<V>; 16]>() + children.iter().map(child).sum::<usize>()
             }
         }
@@ -252,35 +455,61 @@ fn measure<V: TrieValue>(node: &Node<V>) -> usize {
 
 /// A trie node. Paths hold one nibble per byte.
 pub(crate) enum Node<V> {
-    /// The rest of a key and its value.
-    Leaf { path: Box<[u8]>, value: V },
+    /// The entries of a subtree, in ascending key order, below a shared path.
+    Bucket {
+        shared: Box<[u8]>,
+        entries: Box<[Entry<V>]>,
+    },
     /// A nonempty shared path segment; the child is always a branch.
     Extension { path: Box<[u8]>, child: Link<V> },
-    /// Children by next nibble; at least two are nonempty.
-    Branch { children: Box<[Link<V>; 16]> },
+    /// Children by next nibble (at least two are nonempty) and the weight
+    /// of every entry below, which is more than [`BUCKET_WEIGHT`].
+    Branch {
+        children: Box<[Link<V>; 16]>,
+        weight: u64,
+    },
 }
 
 impl<V: TrieValue> Node<V> {
-    /// Appends the canonical Ethereum MPT encoding.
+    /// Appends the canonical encoding.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Leaf { path, value } => {
-                let value = value.encode();
-                assert!(
-                    !value.is_empty(),
-                    "TrieValue::encode returned an empty encoding"
-                );
-                encode_leaf(path, &value, out);
+            Self::Bucket { shared, entries } => {
+                let mut payload = Vec::new();
+                for entry in entries.iter() {
+                    match &entry.value {
+                        Held::Inline { value, len } => {
+                            let value = value.encode();
+                            assert!(
+                                !value.is_empty(),
+                                "TrieValue::encode returned an empty encoding"
+                            );
+                            assert_eq!(
+                                value.len(),
+                                usize::from(*len),
+                                "TrieValue::encode disagrees with TrieValue::encoded_len"
+                            );
+                            encode_entry(&entry.rest, RawValue::Inline(&value), &mut payload);
+                        }
+                        Held::Object(object) => {
+                            encode_entry(&entry.rest, RawValue::Hash(object.id()), &mut payload);
+                        }
+                        Held::Stored(id) => {
+                            encode_entry(&entry.rest, RawValue::Hash(*id), &mut payload);
+                        }
+                    }
+                }
+                encode_bucket(shared, &payload, out);
             }
             Self::Extension { path, child } => {
                 let child = child.reference();
                 let child = child.as_deref().unwrap_or(&[EMPTY_STRING_CODE]);
                 encode_extension(path, child, out);
             }
-            Self::Branch { children } => {
+            Self::Branch { children, weight } => {
                 let references: [Option<RlpNode>; 16] =
                     std::array::from_fn(|index| children[index].reference());
-                encode_branch(&references, out);
+                encode_branch(&references, *weight, out);
             }
         }
     }
@@ -288,16 +517,35 @@ impl<V: TrieValue> Node<V> {
 
 // The encoders shared by persistent and streaming construction.
 
-pub(crate) fn encode_leaf(path: &[u8], value: &[u8], out: &mut Vec<u8>) {
-    let mut encoded_path = Vec::with_capacity(nibbles::encoded_path_len(path.len()));
-    nibbles::encode_path(path, true, &mut encoded_path);
+/// Appends one bucket entry: `hp(rest)` with the inline flag (`2`/`3`) and
+/// the value, or with the hash flag (`0`/`1`) and the value object's id.
+pub(crate) fn encode_entry(rest: &[u8], value: RawValue<'_>, out: &mut Vec<u8>) {
+    let mut path = Vec::with_capacity(nibbles::encoded_path_len(rest.len()));
+    nibbles::encode_path(rest, matches!(value, RawValue::Inline(_)), &mut path);
+    path.as_slice().encode(out);
+    match value {
+        RawValue::Inline(bytes) => bytes.encode(out),
+        RawValue::Hash(id) => id.as_slice().encode(out),
+    }
+}
+
+/// Appends a bucket over `shared`, given its entries already encoded and
+/// concatenated (`entries` is the payload of the inner list).
+pub(crate) fn encode_bucket(shared: &[u8], entries: &[u8], out: &mut Vec<u8>) {
+    let mut path = Vec::with_capacity(nibbles::encoded_path_len(shared.len()));
+    nibbles::encode_path(shared, true, &mut path);
+    let inner = Header {
+        list: true,
+        payload_length: entries.len(),
+    };
     Header {
         list: true,
-        payload_length: encoded_path.as_slice().length() + value.length(),
+        payload_length: path.as_slice().length() + inner.length_with_payload(),
     }
     .encode(out);
-    encoded_path.as_slice().encode(out);
-    value.encode(out);
+    path.as_slice().encode(out);
+    inner.encode(out);
+    out.extend_from_slice(entries);
 }
 
 pub(crate) fn encode_extension(path: &[u8], child: &[u8], out: &mut Vec<u8>) {
@@ -312,12 +560,13 @@ pub(crate) fn encode_extension(path: &[u8], child: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(child);
 }
 
-pub(crate) fn encode_branch(references: &[Option<RlpNode>; 16], out: &mut Vec<u8>) {
-    // Sixteen child slots (an empty slot is 0x80) plus the empty value.
-    let payload_length = 1 + references
-        .iter()
-        .map(|reference| reference.as_ref().map_or(1, |reference| reference.len()))
-        .sum::<usize>();
+pub(crate) fn encode_branch(references: &[Option<RlpNode>; 16], weight: u64, out: &mut Vec<u8>) {
+    // Sixteen child slots (an empty slot is 0x80) plus the weight.
+    let payload_length = weight.length()
+        + references
+            .iter()
+            .map(|reference| reference.as_ref().map_or(1, |reference| reference.len()))
+            .sum::<usize>();
     Header {
         list: true,
         payload_length,
@@ -329,7 +578,14 @@ pub(crate) fn encode_branch(references: &[Option<RlpNode>; 16], out: &mut Vec<u8
             None => out.push(EMPTY_STRING_CODE),
         }
     }
-    out.push(EMPTY_STRING_CODE);
+    weight.encode(out);
+}
+
+/// Appends a value object: the value's encoding (more than
+/// [`INLINE_VALUE_MAX`] bytes) as an RLP string. Nodes are RLP lists, so the
+/// first byte tells the two kinds of object apart.
+pub(crate) fn encode_value_object(value: &[u8], out: &mut Vec<u8>) {
+    value.encode(out);
 }
 
 /// A child reference as it appears in an encoded node.
@@ -343,12 +599,75 @@ pub(crate) enum RawChild<'a> {
     Inline(&'a [u8]),
 }
 
-/// A strictly decoded node whose children and value are still raw bytes.
+/// A bucket entry's value as it appears in an encoded bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawValue<'a> {
+    /// The value itself: 1 to [`INLINE_VALUE_MAX`] bytes.
+    Inline(&'a [u8]),
+    /// The id of the value object.
+    Hash(B256),
+}
+
+impl RawValue<'_> {
+    /// What the value adds to its entry's weight.
+    pub(crate) const fn stored_len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Hash(_) => HASHED_VALUE_WEIGHT,
+        }
+    }
+}
+
+/// A bucket entry as it appears in an encoded bucket.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RawEntry<'a> {
+    pub(crate) rest: Vec<u8>,
+    pub(crate) value: RawValue<'a>,
+}
+
+/// A strictly decoded node whose children and values are still raw bytes.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RawNode<'a> {
-    Leaf { path: Vec<u8>, value: &'a [u8] },
-    Extension { path: Vec<u8>, child: RawChild<'a> },
-    Branch { children: Box<[RawChild<'a>; 16]> },
+    Bucket {
+        shared: Vec<u8>,
+        entries: Vec<RawEntry<'a>>,
+    },
+    Extension {
+        path: Vec<u8>,
+        child: RawChild<'a>,
+    },
+    Branch {
+        children: Box<[RawChild<'a>; 16]>,
+        weight: u64,
+    },
+}
+
+/// Checks what a bucket's depth decides: every key ends on a byte boundary
+/// within `max` nibbles, and a bucket of two or more entries weighs at most
+/// [`BUCKET_WEIGHT`]. Returns the bucket's weight.
+pub(crate) fn check_bucket_at(
+    depth: usize,
+    max: usize,
+    shared: usize,
+    rests: impl Iterator<Item = (usize, usize)>,
+) -> Result<u64, &'static str> {
+    let mut weight = 0u64;
+    let mut count = 0usize;
+    for (rest, stored) in rests {
+        let end = depth + shared + rest;
+        if !end.is_multiple_of(2) {
+            return Err("bucket key ends inside a byte");
+        }
+        if end > max {
+            return Err("bucket key exceeds the key length bound");
+        }
+        weight += entry_weight(end, stored);
+        count += 1;
+    }
+    if count > 1 && weight > BUCKET_WEIGHT {
+        return Err("bucket of several entries over the weight bound");
+    }
+    Ok(weight)
 }
 
 /// Decodes one canonical node occupying all of `bytes`.
@@ -397,14 +716,16 @@ fn string_payload(item: &[u8]) -> Result<&[u8], &'static str> {
     Header::decode_bytes(&mut rest, false).map_err(|_| "expected an RLP string")
 }
 
+/// Returns the payload of an item that must be an RLP list.
+fn list_payload(item: &[u8]) -> Result<&[u8], &'static str> {
+    let mut rest = item;
+    Header::decode_bytes(&mut rest, true).map_err(|_| "expected an RLP list")
+}
+
 fn decode_short<'a>(path: &'a [u8], second: &'a [u8]) -> Result<RawNode<'a>, &'static str> {
-    let (path, leaf) = nibbles::decode_path(string_payload(path)?)?;
-    if leaf {
-        let value = string_payload(second)?;
-        if value.is_empty() {
-            return Err("empty leaf value");
-        }
-        return Ok(RawNode::Leaf { path, value });
+    let (path, bucket) = nibbles::decode_path(string_payload(path)?)?;
+    if bucket {
+        return decode_bucket(path, list_payload(second)?);
     }
     if path.is_empty() {
         return Err("empty extension path");
@@ -415,13 +736,74 @@ fn decode_short<'a>(path: &'a [u8], second: &'a [u8]) -> Result<RawNode<'a>, &'s
     }
 }
 
+fn decode_bucket(shared: Vec<u8>, mut list: &[u8]) -> Result<RawNode<'_>, &'static str> {
+    let mut entries: Vec<RawEntry<'_>> = Vec::new();
+    while !list.is_empty() {
+        let (rest, inline) = nibbles::decode_path(string_payload(split_item(&mut list)?)?)?;
+        if list.is_empty() {
+            return Err("bucket entry without a value");
+        }
+        let value = string_payload(split_item(&mut list)?)?;
+        let value = if inline {
+            match value.len() {
+                0 => return Err("empty value"),
+                1..=INLINE_VALUE_MAX => RawValue::Inline(value),
+                _ => return Err("inline value over 64 bytes"),
+            }
+        } else if value.len() == 32 {
+            RawValue::Hash(B256::from_slice(value))
+        } else {
+            return Err("value reference is not a 32-byte hash");
+        };
+        if let Some(previous) = entries.last() {
+            match previous.rest.as_slice().cmp(&rest) {
+                std::cmp::Ordering::Equal => return Err("bucket repeats a key"),
+                std::cmp::Ordering::Greater => return Err("bucket entries out of order"),
+                std::cmp::Ordering::Less if rest.starts_with(&previous.rest) => {
+                    return Err("bucket keys are not prefix-free");
+                }
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        entries.push(RawEntry { rest, value });
+    }
+    match entries.as_slice() {
+        [] => return Err("bucket without entries"),
+        [only] => {
+            if !only.rest.is_empty() {
+                return Err("bucket shared path is not the longest");
+            }
+        }
+        [first, .., last] => {
+            // Sorted and prefix-free: every rest is nonempty, and the keys
+            // share no further nibble exactly when the first and the last
+            // rest start differently.
+            if first.rest.first() == last.rest.first() {
+                return Err("bucket shared path is not the longest");
+            }
+            // Wherever it sits, every key has at least as many whole bytes
+            // as its nibbles below the position fill.
+            let lower: u64 = entries
+                .iter()
+                .map(|entry| {
+                    entry_weight(
+                        (shared.len() + entry.rest.len()).next_multiple_of(2),
+                        entry.value.stored_len(),
+                    )
+                })
+                .sum();
+            if lower > BUCKET_WEIGHT {
+                return Err("bucket of several entries over the weight bound");
+            }
+        }
+    }
+    Ok(RawNode::Bucket { shared, entries })
+}
+
 fn decode_branch<'a>(items: &[&'a [u8]; 17]) -> Result<RawNode<'a>, &'static str> {
     let mut children = Box::new([RawChild::Empty; 16]);
     for (slot, item) in children.iter_mut().zip(items) {
         *slot = decode_child(item)?;
-    }
-    if items[16] != [EMPTY_STRING_CODE] {
-        return Err("branch node carries a value");
     }
     let occupied = children
         .iter()
@@ -430,7 +812,17 @@ fn decode_branch<'a>(items: &[&'a [u8]; 17]) -> Result<RawNode<'a>, &'static str
     if occupied < 2 {
         return Err("branch node with fewer than two children");
     }
-    Ok(RawNode::Branch { children })
+    let weight = match string_payload(items[16])? {
+        [] | [0, ..] => return Err("branch weight is not a canonical integer"),
+        bytes if bytes.len() > 8 => return Err("branch weight is not a canonical integer"),
+        bytes => bytes
+            .iter()
+            .fold(0u64, |weight, byte| (weight << 8) | u64::from(*byte)),
+    };
+    if weight <= BUCKET_WEIGHT {
+        return Err("branch weight at or under the bucket bound");
+    }
+    Ok(RawNode::Branch { children, weight })
 }
 
 fn decode_child(item: &[u8]) -> Result<RawChild<'_>, &'static str> {
@@ -448,50 +840,104 @@ fn decode_child(item: &[u8]) -> Result<RawChild<'_>, &'static str> {
     }
 }
 
-/// The references one committed object makes, read from its bytes alone:
-/// the hash of every child stored as its own object and every leaf value,
-/// including those of inline children (which are part of this object).
+/// Decodes a value object: an RLP string of more than [`INLINE_VALUE_MAX`]
+/// bytes occupying all of `bytes`. Returns the value's encoding.
+pub(crate) fn decode_value_object(bytes: &[u8]) -> Result<&[u8], &'static str> {
+    let mut rest = bytes;
+    let header = Header::decode(&mut rest).map_err(|_| "invalid RLP header")?;
+    if header.list {
+        return Err("value object is an RLP list");
+    }
+    if rest.len() != header.payload_length {
+        return Err("bytes after the value object");
+    }
+    if rest.len() <= INLINE_VALUE_MAX {
+        return Err("value object of 64 bytes or less");
+    }
+    Ok(rest)
+}
+
+/// The references one committed object makes, read from its bytes alone.
+///
+/// An object is a trie node (an RLP list) or a value object (an RLP
+/// string); the first byte decides, and the kind is returned. For a node:
+/// the id of every child stored as its own object goes to `nodes`, the id
+/// of every value object its buckets reference goes to `value_objects`, and
+/// every inline value goes to `values` (inline children are part of this
+/// object and are searched too). For a value object: its value goes to
+/// `values`.
 ///
 /// This is the value-agnostic view garbage collection needs: it does not
-/// check the hash and does not decode values. Fails on bytes that are not a
-/// canonical node.
+/// check the hash and does not decode values. Fails on bytes that are
+/// neither a canonical node nor a value object.
 pub fn object_references(
     bytes: &[u8],
-    hashes: &mut Vec<B256>,
+    nodes: &mut Vec<B256>,
+    value_objects: &mut Vec<B256>,
     values: &mut Vec<Vec<u8>>,
-) -> Result<(), &'static str> {
-    fn child(
-        child: RawChild<'_>,
-        hashes: &mut Vec<B256>,
+) -> Result<ObjectKind, &'static str> {
+    fn node(
+        bytes: &[u8],
+        nodes: &mut Vec<B256>,
+        value_objects: &mut Vec<B256>,
         values: &mut Vec<Vec<u8>>,
     ) -> Result<(), &'static str> {
-        match child {
+        let mut child = |child: RawChild<'_>| match child {
             RawChild::Empty => Ok(()),
             RawChild::Hash(hash) => {
-                hashes.push(hash);
+                nodes.push(hash);
                 Ok(())
             }
-            RawChild::Inline(bytes) => object_references(bytes, hashes, values),
-        }
-    }
-    match decode_raw(bytes)? {
-        RawNode::Leaf { value, .. } => values.push(value.to_vec()),
-        RawNode::Extension { child: link, .. } => child(link, hashes, values)?,
-        RawNode::Branch { children } => {
-            for link in *children {
-                child(link, hashes, values)?;
+            RawChild::Inline(bytes) => node(bytes, nodes, value_objects, values),
+        };
+        match decode_raw(bytes)? {
+            RawNode::Bucket { entries, .. } => {
+                for entry in entries {
+                    match entry.value {
+                        RawValue::Inline(value) => values.push(value.to_vec()),
+                        RawValue::Hash(id) => value_objects.push(id),
+                    }
+                }
+                Ok(())
             }
+            RawNode::Extension { child: link, .. } => child(link),
+            RawNode::Branch { children, .. } => children.into_iter().try_for_each(child),
         }
     }
-    Ok(())
+    match bytes.first() {
+        Some(first) if *first >= 0xc0 => {
+            node(bytes, nodes, value_objects, values)?;
+            Ok(ObjectKind::Node)
+        }
+        _ => {
+            values.push(decode_value_object(bytes)?.to_vec());
+            Ok(ObjectKind::Value)
+        }
+    }
 }
 
 /// Builds a node from a decoded object, decoding inline children and values.
 fn materialize<V: TrieValue>(raw: RawNode<'_>, id: &ObjectId) -> Result<Node<V>, TrieError> {
     Ok(match raw {
-        RawNode::Leaf { path, value } => Node::Leaf {
-            path: path.into_boxed_slice(),
-            value: V::decode(value).map_err(|error| TrieError::Value { id: *id, error })?,
+        RawNode::Bucket { shared, entries } => Node::Bucket {
+            shared: shared.into_boxed_slice(),
+            entries: entries
+                .into_iter()
+                .map(|entry| {
+                    let value = match entry.value {
+                        RawValue::Inline(bytes) => Held::Inline {
+                            value: V::decode(bytes)
+                                .map_err(|error| TrieError::Value { id: *id, error })?,
+                            len: bytes.len() as u8,
+                        },
+                        RawValue::Hash(hash) => Held::Stored(hash),
+                    };
+                    Ok(Entry {
+                        rest: entry.rest.into_boxed_slice(),
+                        value,
+                    })
+                })
+                .collect::<Result<_, TrieError>>()?,
         },
         RawNode::Extension { path, child } => {
             let child = materialize_child(child, id)?;
@@ -508,13 +954,14 @@ fn materialize<V: TrieValue>(raw: RawNode<'_>, id: &ObjectId) -> Result<Node<V>,
                 child,
             }
         }
-        RawNode::Branch { children } => {
+        RawNode::Branch { children, weight } => {
             let mut links: [Link<V>; 16] = std::array::from_fn(|_| Link::Empty);
             for (link, child) in links.iter_mut().zip(*children) {
                 *link = materialize_child(child, id)?;
             }
             Node::Branch {
                 children: Box::new(links),
+                weight,
             }
         }
     })
@@ -537,396 +984,4 @@ fn materialize_child<V: TrieValue>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use alloy_primitives::{B256, keccak256};
-    use alloy_rlp::Encodable;
-    use alloy_trie::{
-        Nibbles, TrieMask,
-        nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode, TrieNode},
-    };
-
-    use super::{Link, Node, NodeBox, NodeKind, RawChild, RawNode, decode_raw};
-    use crate::TrieError;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            // SplitMix64.
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-
-        fn below(&mut self, bound: usize) -> usize {
-            (self.next() % bound as u64) as usize
-        }
-
-        fn bytes(&mut self, len: usize) -> Vec<u8> {
-            (0..len).map(|_| self.next() as u8).collect()
-        }
-
-        fn nibbles(&mut self, len: usize) -> Vec<u8> {
-            (0..len).map(|_| (self.next() & 0x0f) as u8).collect()
-        }
-
-        /// Between `min` and `min + spread - 1` random bytes.
-        fn some_bytes(&mut self, min: usize, spread: usize) -> Vec<u8> {
-            let len = min + self.below(spread);
-            self.bytes(len)
-        }
-
-        /// Between `min` and `min + spread - 1` random nibbles.
-        fn some_nibbles(&mut self, min: usize, spread: usize) -> Vec<u8> {
-            let len = min + self.below(spread);
-            self.nibbles(len)
-        }
-    }
-
-    fn encode(node: &Node<Vec<u8>>) -> Vec<u8> {
-        let mut out = Vec::new();
-        node.encode(&mut out);
-        out
-    }
-
-    fn inline_leaf(rng: &mut Rng) -> Arc<NodeBox<Vec<u8>>> {
-        let path = rng.some_nibbles(0, 4).into_boxed_slice();
-        let value = rng.some_bytes(1, 8);
-        NodeBox::new(Node::Leaf { path, value })
-    }
-
-    #[test]
-    fn encoding_matches_alloy_nodes() {
-        let mut rng = Rng(11);
-        for _ in 0..500 {
-            // Leaf: any path alloy can hold (up to 64 nibbles).
-            let path = rng.some_nibbles(0, 65);
-            let value = rng.some_bytes(1, 70);
-            let ours = encode(&Node::Leaf {
-                path: path.clone().into_boxed_slice(),
-                value: value.clone(),
-            });
-            let alloy = alloy_rlp::encode(LeafNode::new(Nibbles::from_nibbles(&path), value));
-            assert_eq!(ours, alloy);
-
-            // Extension over a hashed or an inline child.
-            let path = rng.some_nibbles(1, 64);
-            let child = if rng.next().is_multiple_of(2) {
-                Link::Stored(B256::from_slice(&rng.bytes(32)))
-            } else {
-                Link::Mem(inline_leaf(&mut rng))
-            };
-            let reference = child.reference().unwrap();
-            let ours = encode(&Node::Extension {
-                path: path.clone().into_boxed_slice(),
-                child,
-            });
-            let alloy =
-                alloy_rlp::encode(ExtensionNode::new(Nibbles::from_nibbles(&path), reference));
-            assert_eq!(ours, alloy);
-
-            // Branch with a random mix of empty, hashed and inline children.
-            let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|_| match rng.below(3) {
-                0 => Link::Empty,
-                1 => Link::Stored(B256::from_slice(&rng.bytes(32))),
-                _ => Link::Mem(inline_leaf(&mut rng)),
-            });
-            let mut mask = TrieMask::default();
-            let mut stack = Vec::new();
-            for (index, child) in children.iter().enumerate() {
-                if let Some(reference) = child.reference() {
-                    mask.set_bit(index as u8);
-                    stack.push(reference);
-                }
-            }
-            let ours = encode(&Node::Branch {
-                children: Box::new(children),
-            });
-            let alloy = alloy_rlp::encode(BranchNode::new(stack, mask));
-            assert_eq!(ours, alloy);
-        }
-    }
-
-    #[test]
-    fn long_paths_extend_the_same_format() {
-        // 176 nibbles (an 88-byte key) is beyond alloy's Nibbles; the layout
-        // is still hex prefix inside an RLP string.
-        let path: Vec<u8> = (0..176).map(|index| (index % 16) as u8).collect();
-        let encoding = encode(&Node::Leaf {
-            path: path.clone().into_boxed_slice(),
-            value: vec![7],
-        });
-        // The path is 1 + 88 = 89 hex-prefix bytes (string header 0xb8 89, flag
-        // 0x20) and the value one byte, so the list payload is 2 + 89 + 1 = 92.
-        assert_eq!(&encoding[..5], &[0xf8, 92, 0xb8, 89, 0x20]);
-        assert_eq!(encoding.len(), 2 + 2 + 89 + 1);
-        assert_eq!(
-            decode_raw(&encoding),
-            Ok(RawNode::Leaf { path, value: &[7] })
-        );
-    }
-
-    #[test]
-    fn decoding_round_trips_canonical_nodes() {
-        let mut rng = Rng(5);
-        for _ in 0..300 {
-            let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|index| {
-                if index < 2 || rng.next().is_multiple_of(2) {
-                    Link::Stored(B256::from_slice(&rng.bytes(32)))
-                } else {
-                    Link::Mem(inline_leaf(&mut rng))
-                }
-            });
-            let branch = encode(&Node::Branch {
-                children: Box::new(children),
-            });
-            let id = keccak256(&branch);
-            let decoded = NodeBox::<Vec<u8>>::decode_stored(&id, &branch).unwrap();
-            assert_eq!(decoded.kind(), NodeKind::Branch);
-            assert!(decoded.from_store());
-            let mut again = Vec::new();
-            decoded.encode(&mut again);
-            assert_eq!(again, branch);
-            // Inline children come back as `from_store` memory nodes.
-            let super::Node::Branch { children } = &decoded.node else {
-                panic!("decoded a branch");
-            };
-            for child in children.iter() {
-                if let Link::Mem(child) = child {
-                    assert!(child.from_store());
-                    assert_eq!(child.kind(), NodeKind::Leaf);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn decode_stored_verifies_the_hash() {
-        let leaf = encode(&Node::Leaf {
-            path: vec![1; 40].into_boxed_slice(),
-            value: vec![9; 20],
-        });
-        let id = keccak256(&leaf);
-        assert!(NodeBox::<Vec<u8>>::decode_stored(&id, &leaf).is_ok());
-        let mut flipped = leaf;
-        flipped[10] ^= 1;
-        assert_eq!(
-            NodeBox::<Vec<u8>>::decode_stored(&id, &flipped).unwrap_err(),
-            TrieError::HashMismatch { id }
-        );
-    }
-
-    #[test]
-    fn decoder_rejects_noncanonical_nodes() {
-        let hash = [0xa0].into_iter().chain([0x11; 32]).collect::<Vec<u8>>();
-        let branch_with = |slots: &[&[u8]], value: &[u8]| {
-            let mut payload = Vec::new();
-            for slot in slots {
-                payload.extend_from_slice(slot);
-            }
-            payload.extend_from_slice(value);
-            let mut out = Vec::new();
-            alloy_rlp::Header {
-                list: true,
-                payload_length: payload.len(),
-            }
-            .encode(&mut out);
-            out.extend_from_slice(&payload);
-            out
-        };
-        let empty: &[u8] = &[0x80];
-        let two_children: Vec<&[u8]> = [hash.as_slice(), hash.as_slice()]
-            .into_iter()
-            .chain(std::iter::repeat_n(empty, 14))
-            .collect();
-        let one_child: Vec<&[u8]> = [hash.as_slice()]
-            .into_iter()
-            .chain(std::iter::repeat_n(empty, 15))
-            .collect();
-        let truncated = [0x9f].into_iter().chain([0x11; 31]).collect::<Vec<u8>>();
-        let mut short_hash = two_children.clone();
-        short_hash[3] = &truncated;
-
-        // Leaf and extension forms, built through alloy where it can.
-        let leaf = alloy_rlp::encode(LeafNode::new(Nibbles::from_nibbles([1, 2]), vec![5]));
-        let empty_value = alloy_rlp::encode(LeafNode::new(Nibbles::from_nibbles([1, 2]), vec![]));
-        let mut trailing = leaf.clone();
-        trailing.push(0);
-        // [0xc4, 0x82, 0x20, 0x12, 0x05]: set the even path's low nibble.
-        let mut junk_padding = leaf.clone();
-        junk_padding[2] = 0x21;
-        // An inline child must be shorter than 32 bytes.
-        let big_leaf = alloy_rlp::encode(LeafNode::new(Nibbles::from_nibbles([1]), vec![3; 40]));
-        let big_inline_child = {
-            let mut payload = vec![0x11];
-            payload.extend_from_slice(&big_leaf);
-            let mut out = Vec::new();
-            alloy_rlp::Header {
-                list: true,
-                payload_length: payload.len(),
-            }
-            .encode(&mut out);
-            out.extend_from_slice(&payload);
-            out
-        };
-
-        assert!(decode_raw(&branch_with(&two_children, &[0x80])).is_ok());
-        assert!(decode_raw(&leaf).is_ok());
-        let rejected: [(&str, Vec<u8>, &str); 12] = [
-            (
-                "branch value",
-                branch_with(&two_children, &[0x01]),
-                "branch node carries a value",
-            ),
-            (
-                "one-child branch",
-                branch_with(&one_child, &[0x80]),
-                "branch node with fewer than two children",
-            ),
-            (
-                "short child hash",
-                branch_with(&short_hash, &[0x80]),
-                "invalid child reference",
-            ),
-            ("empty leaf value", empty_value, "empty leaf value"),
-            ("trailing byte", trailing, "bytes after the node"),
-            (
-                "junk path padding",
-                junk_padding,
-                "nonzero padding nibble in an even node path",
-            ),
-            (
-                "empty extension",
-                vec![0xc2, 0x00, 0x80],
-                "empty extension path",
-            ),
-            (
-                "extension without a child",
-                vec![0xc2, 0x11, 0x80],
-                "extension without a child",
-            ),
-            (
-                "big inline child",
-                big_inline_child,
-                "inline child of 32 bytes or more",
-            ),
-            // A string is not a node, nor is the empty-root marker.
-            ("empty string", vec![0x80], "node is not an RLP list"),
-            ("no bytes", vec![], "invalid RLP header"),
-            (
-                "empty list",
-                vec![0xc0],
-                "node is neither a 2-item nor a 17-item list",
-            ),
-        ];
-        for (name, bytes, reason) in rejected {
-            assert_eq!(decode_raw(&bytes).err(), Some(reason), "{name}");
-        }
-    }
-
-    #[test]
-    fn decoder_never_panics_and_accepts_only_canonical_bytes() {
-        let mut rng = Rng(99);
-        let seeds: Vec<Vec<u8>> = {
-            let mut seeds = Vec::new();
-            for _ in 0..40 {
-                seeds.push(alloy_rlp::encode(LeafNode::new(
-                    Nibbles::from_nibbles(rng.some_nibbles(0, 20)),
-                    rng.some_bytes(1, 40),
-                )));
-                let stack = vec![RlpNode::word_rlp(&B256::repeat_byte(3)); 3];
-                seeds.push(alloy_rlp::encode(BranchNode::new(
-                    stack,
-                    TrieMask::new(0b1000_0000_0101_0000),
-                )));
-                seeds.push(alloy_rlp::encode(ExtensionNode::new(
-                    Nibbles::from_nibbles(rng.some_nibbles(1, 10)),
-                    RlpNode::word_rlp(&B256::repeat_byte(4)),
-                )));
-            }
-            seeds
-        };
-        for round in 0..20_000 {
-            let mut bytes = seeds[rng.below(seeds.len())].clone();
-            match round % 4 {
-                0 => {
-                    let at = rng.below(bytes.len());
-                    bytes[at] ^= 1 << rng.below(8);
-                }
-                1 => bytes.truncate(rng.below(bytes.len())),
-                2 => {
-                    let at = rng.below(bytes.len());
-                    bytes[at] = rng.next() as u8;
-                    bytes.push(rng.next() as u8);
-                }
-                _ => bytes = rng.some_bytes(0, 80),
-            }
-            if let Ok(raw) = decode_raw(&bytes) {
-                // Whatever decodes must re-encode to the same bytes.
-                assert_eq!(reencode(&raw), bytes, "accepted a noncanonical encoding");
-            }
-        }
-    }
-
-    #[test]
-    fn alloy_node_decoder_panics_on_paths_beyond_32_bytes() {
-        // Evidence for decoding nodes here: alloy's `TrieNode::decode` unpacks
-        // paths into `Nibbles`, which asserts at most 32 path bytes, so an
-        // adversarial (or merely long-keyed) node aborts the decoder instead
-        // of returning an error. Our decoder returns the node.
-        let path: Vec<u8> = vec![0x5; 70];
-        let node = encode(&Node::Leaf {
-            path: path.into_boxed_slice(),
-            value: vec![1],
-        });
-        let outcome = std::panic::catch_unwind(|| {
-            <TrieNode as alloy_rlp::Decodable>::decode(&mut node.as_slice())
-        });
-        assert!(outcome.is_err(), "alloy decoded a 35-byte path");
-        assert!(matches!(decode_raw(&node), Ok(RawNode::Leaf { .. })));
-    }
-
-    /// Re-encodes a raw node, copying child references verbatim.
-    fn reencode(raw: &RawNode<'_>) -> Vec<u8> {
-        fn child(child: &RawChild<'_>, out: &mut Vec<u8>) {
-            match child {
-                RawChild::Empty => out.push(0x80),
-                RawChild::Hash(hash) => out.extend_from_slice(&RlpNode::word_rlp(hash)),
-                RawChild::Inline(bytes) => out.extend_from_slice(bytes),
-            }
-        }
-        let mut payload = Vec::new();
-        match raw {
-            RawNode::Leaf { path, value } => {
-                let mut encoded = Vec::new();
-                crate::nibbles::encode_path(path, true, &mut encoded);
-                encoded.as_slice().encode(&mut payload);
-                value.encode(&mut payload);
-            }
-            RawNode::Extension { path, child: next } => {
-                let mut encoded = Vec::new();
-                crate::nibbles::encode_path(path, false, &mut encoded);
-                encoded.as_slice().encode(&mut payload);
-                child(next, &mut payload);
-            }
-            RawNode::Branch { children } => {
-                for next in children.iter() {
-                    child(next, &mut payload);
-                }
-                payload.push(0x80);
-            }
-        }
-        let mut out = Vec::new();
-        alloy_rlp::Header {
-            list: true,
-            payload_length: payload.len(),
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&payload);
-        out
-    }
-}
+mod tests;

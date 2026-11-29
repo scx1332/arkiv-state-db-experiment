@@ -1,6 +1,6 @@
 //! Complete Eq proofs against independent row and Patricia-trie oracles.
 //! No expected answer is obtained from Engine::query or the proof producer.
-use crate::trie_support::{hash_builder_root, reference};
+use crate::trie_support::reference;
 use arkiv_db::{
     B256, Branch, Budget, Decode, Decoder, Effect, Encoder, Engine, Executed, Limits,
     OperationClass as Op, PriceSchedule, RecordId, Row, Snapshot, StateHeader, Value, decode_exact,
@@ -209,8 +209,7 @@ fn pages_match_independent_scan_and_posting_root_with_changing_sizes() {
                 .iter()
                 .map(|id| (id.ordinal().to_be_bytes().to_vec(), vec![1]))
                 .collect();
-            let posting_root = hash_builder_root(&leaves);
-            assert_eq!(posting_root, reference::root(&leaves));
+            let posting_root = reference::root(&leaves);
             // An independent term key, no layout::TermKey reuse: the name and
             // its 00 terminator, the tag, presence 01, then the value (a
             // `Str` shifted by one and terminated, a scalar as is).
@@ -620,7 +619,6 @@ fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
         posting.insert(n.to_be_bytes().to_vec(), vec![1]);
     }
     let posting_root = reference::root(&posting);
-    assert_eq!(posting_root, hash_builder_root(&posting));
     // `a = true`: name, terminator, Bool (1), presence 01, value 01.
     let term_key = vec![b'a', 0, 1, 1, 1];
     let mut posting_leaf = posting_root.to_vec();

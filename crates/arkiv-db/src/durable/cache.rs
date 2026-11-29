@@ -478,6 +478,75 @@ impl Context {
         }
     }
 
+    /// Loads the committed value object `id` of map `map` in `space`: a
+    /// retained value, or one read, verified and decoded now and then
+    /// retained, like [`load`](Self::load). A value object and a node never
+    /// share an id (an RLP string and an RLP list), so they share the cache.
+    /// `None` if the store has no such object.
+    pub(crate) fn load_value<V: TrieValue + Send + Sync + 'static>(
+        &self,
+        space: SpaceId,
+        map: MapKind,
+        id: &ObjectId,
+    ) -> Result<Option<V>, LoadFailure> {
+        let lifecycle = self.lifecycle()?;
+        self.healthy(&lifecycle)?;
+        let key = (space, map, *id);
+        let shard = self.shard(id);
+        let counters = &self.counters;
+        let retained = self.lock(shard)?.get(&key);
+        if let Some(value) = retained {
+            match value.downcast::<V>() {
+                Ok(value) => {
+                    counters.hits.fetch_add(1, Relaxed);
+                    counters.hits_by_map[map.index()].fetch_add(1, Relaxed);
+                    return Ok(Some(V::clone(&value)));
+                }
+                // A map kind always decodes to one value type.
+                Err(_) => debug_assert!(false, "cached value of another type"),
+            }
+        }
+        counters.misses.fetch_add(1, Relaxed);
+        counters.misses_by_map[map.index()].fetch_add(1, Relaxed);
+        let started = Instant::now();
+        let bytes = self
+            .store
+            .read_object_bounded(space, id, self.max_object_bytes);
+        counters
+            .miss_read_ns
+            .fetch_add(elapsed_ns(started), Relaxed);
+        self.healthy(&lifecycle)?;
+        let Some(bytes) = bytes? else {
+            return Ok(None);
+        };
+        if bytes.len() > self.max_object_bytes {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "object exceeds the read bound",
+            )
+            .into());
+        }
+        // Verifies the hash; corrupt bytes are never retained.
+        let started = Instant::now();
+        let value = arkiv_db_trie::decode_stored_value::<V>(&(*id).into(), &bytes)
+            .map_err(LoadFailure::Decode)?;
+        counters.decode_ns.fetch_add(elapsed_ns(started), Relaxed);
+        let charge =
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<V>() + value.heap_bytes();
+        let erased: Erased = Arc::new(value.clone());
+        match self.lock(shard)?.insert(key, erased, charge, counters) {
+            Inserted::Retained => Ok(Some(value)),
+            Inserted::Oversize => {
+                counters.oversize_rejects.fetch_add(1, Relaxed);
+                Ok(Some(value))
+            }
+            Inserted::Raced(_) => {
+                counters.insert_races.fetch_add(1, Relaxed);
+                Ok(Some(value))
+            }
+        }
+    }
+
     /// Reads the bytes of object `id` through the same health gate, without
     /// the cache.
     pub(crate) fn read_object(

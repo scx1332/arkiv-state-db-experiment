@@ -462,7 +462,7 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// Follow extensions from `route` to the next branch; `None` at a leaf.
+/// Follow extensions from `route` to the next branch; `None` at a bucket.
 fn branch<K: TrieKey, V: TrieValue>(
     map: &MerkleMap<K, V>,
     mut route: Vec<u8>,
@@ -476,7 +476,7 @@ fn branch<K: TrieKey, V: TrieValue>(
         match node.kind {
             NodeKind::Branch => return Ok(Some((route, node))),
             NodeKind::Extension => route.push(16),
-            NodeKind::Leaf => return Ok(None),
+            NodeKind::Bucket => return Ok(None),
         }
     }
 }
@@ -674,7 +674,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        for n in 0..40u8 {
+        // 200 host entries of 78 bytes weigh more than one bucket holds.
+        for n in 0..200u8 {
             builder.add_host([n; 32], vec![n; 40]).unwrap();
         }
         let store = Arc::new(MemoryVersionedStore::new());

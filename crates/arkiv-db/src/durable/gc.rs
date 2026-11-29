@@ -22,13 +22,18 @@ use arkiv_db_storage::{
 };
 use arkiv_db_trie::{EMPTY_ROOT_HASH, MerkleMap, NodeLoader, TrieError, TrieKey, TrieValue};
 
-/// The edges of the engine's objects, version 1:
+/// The edges of the engine's objects. An object is a trie node (an RLP
+/// list) or a value object (an RLP string holding a value of more than 64
+/// bytes); [`arkiv_db_trie::object_references`] tells them apart by their
+/// first byte.
 ///
 /// - the hash children of a branch or extension, in the same space
 ///   (inline children are part of their parent and are searched too);
-/// - for a catalog leaf ([`NamespaceState`]), the roots of its four
-///   non-empty maps, in that namespace's space (strict);
-/// - in a namespace space, every leaf value of 40 bytes that reads as a
+/// - the value objects a bucket references, in the same space (strict);
+/// - for a catalog value ([`NamespaceState`], in a value object or inline),
+///   the roots of its four non-empty maps, in that namespace's space
+///   (strict);
+/// - in a namespace space, every value of 40 bytes that reads as a
 ///   non-empty map handle (`root ‖ len`): a term's posting map. Other
 ///   values of that length (a raw value or a row) cannot be told apart by
 ///   their bytes, so the edge is speculative: it may name nothing, which
@@ -46,11 +51,12 @@ impl ObjectGraph for EngineGraph {
     }
 
     fn edges(&self, space: SpaceId, bytes: &[u8], out: &mut Vec<Edge>) -> Result<(), String> {
-        let mut hashes = Vec::new();
+        let mut nodes = Vec::new();
+        let mut value_objects = Vec::new();
         let mut values = Vec::new();
-        arkiv_db_trie::object_references(bytes, &mut hashes, &mut values)
+        arkiv_db_trie::object_references(bytes, &mut nodes, &mut value_objects, &mut values)
             .map_err(str::to_string)?;
-        out.extend(hashes.into_iter().map(|id| Edge {
+        out.extend(nodes.into_iter().chain(value_objects).map(|id| Edge {
             space,
             id: id.0,
             strict: true,
@@ -244,7 +250,7 @@ fn whole<K: TrieKey, V: TrieValue>(
 ) -> Result<(), Missing> {
     map.walk_stored(
         &Loader { store, space },
-        &mut |_, _| {
+        &mut |_, _, _| {
             *objects += 1;
             true
         },

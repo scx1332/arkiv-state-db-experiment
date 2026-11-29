@@ -1,28 +1,38 @@
 //! `MerkleMap` against independent models: contents from a `BTreeMap`,
-//! roots from `alloy_trie::HashBuilder` (keys ≤ 32 bytes) or the reference
-//! construction in `support` (any length), and hand-derived visit counts
-//! (at most 2·LEN + 1 on a key path, one more for a removal's collapse
-//! sibling). Everything here runs in memory; stored links are covered by
-//! `store.rs`.
+//! roots from the reference construction in `support`, and hand-derived
+//! shapes at the bucket threshold. Visit bounds (with `L` the key length
+//! and `ℓ` the largest entry weight less one, divided by the smallest): a
+//! lookup visits at most `2L + 2` nodes (the path and a value held by hash),
+//! an update at most `2L + 17 + ℓ` (the path, the replaced or removed value
+//! and the siblings a merge loads). Everything here runs in memory; stored
+//! links are covered by `store.rs`.
 
 use std::collections::BTreeMap;
 
-use crate::support::{Rng, byte_model, deep_keys, hash_builder_root, reference};
+use crate::support::{Rng, byte_model, deep_keys, reference};
 use alloy_primitives::B256;
-use arkiv_db_trie::{EMPTY_ROOT_HASH, MemoryOnly, MerkleMap, Probe, TrieError};
+use arkiv_db_trie::{
+    BUCKET_WEIGHT, EMPTY_ROOT_HASH, INLINE_VALUE_MAX, Link, MemoryOnly, MerkleMap, NodeKind, Probe,
+    TrieError,
+};
 
-type Oracle = fn(&BTreeMap<Vec<u8>, Vec<u8>>) -> B256;
+/// `ℓ` for keys of `n` bytes and values of 1 to `max_value` bytes.
+fn spread(n: usize, max_value: usize) -> u64 {
+    let stored = max_value.min(INLINE_VALUE_MAX) as u64;
+    let lightest = n as u64 + 3;
+    let heaviest = n as u64 + stored + 2;
+    (heaviest - 1) / lightest
+}
 
 /// Checks every observable of `map` against `model`.
 fn assert_matches<const N: usize>(
     map: &MerkleMap<[u8; N], Vec<u8>>,
     model: &BTreeMap<[u8; N], Vec<u8>>,
-    oracle: Oracle,
     rng: &mut Rng,
     alphabet: u8,
 ) {
     assert_eq!(map.len(), model.len() as u64);
-    assert_eq!(map.root_hash(), oracle(&byte_model(model)), "root");
+    assert_eq!(map.root_hash(), reference::root(&byte_model(model)), "root");
     let entries: Vec<_> = map
         .iter(&MemoryOnly)
         .collect::<Result<_, TrieError>>()
@@ -32,7 +42,7 @@ fn assert_matches<const N: usize>(
         .map(|(key, value)| (*key, value.clone()))
         .collect();
     assert_eq!(entries, expected, "full iteration");
-    let bound = 2 * N as u64 + 1;
+    let bound = 2 * N as u64 + 2;
     for (key, value) in model {
         let mut probe = Probe::new();
         assert_eq!(
@@ -60,14 +70,16 @@ fn assert_matches<const N: usize>(
 }
 
 /// A random history of inserts, replacements and removals of present and
-/// absent keys, compared with the model after every step (results and
-/// length), every ten steps (root) and every fifty steps (everything);
-/// the fully checked versions are retained and rechecked at the end.
-fn random_history<const N: usize>(seed: u64, steps: usize, alphabet: u8, oracle: Oracle) {
+/// absent keys, with values of 1 to `max_value` bytes (held by hash above
+/// 64), compared with the model after every step (results and length),
+/// every ten steps (root) and every fifty steps (everything); the fully
+/// checked versions are retained and rechecked at the end.
+fn random_history<const N: usize>(seed: u64, steps: usize, alphabet: u8, max_value: usize) {
     let mut rng = Rng(seed);
     let mut map: MerkleMap<[u8; N], Vec<u8>> = MerkleMap::new();
     let mut model = BTreeMap::new();
     let mut retained = Vec::new();
+    let update = 2 * N as u64 + 17 + spread(N, max_value);
     for step in 0..steps {
         let mut probe = Probe::new();
         let key = match model.keys().nth(rng.below(model.len().max(1))) {
@@ -80,29 +92,34 @@ fn random_history<const N: usize>(seed: u64, steps: usize, alphabet: u8, oracle:
             if removed.is_none() {
                 assert!(next.same_root(&map));
             }
-            // The path, plus at most one collapse sibling.
-            assert!(probe.nodes <= 2 * N as u64 + 2);
+            assert!(probe.nodes <= update, "removal visited {}", probe.nodes);
             map = next;
         } else {
-            let value = rng.value(40);
+            let value = rng.value(max_value);
             let (next, replaced) = map
                 .insert(&key, value.clone(), &MemoryOnly, &mut probe)
                 .unwrap();
+            let fresh = replaced.is_none();
             assert_eq!(replaced, model.insert(key, value));
-            assert!(probe.nodes <= 2 * N as u64 + 1);
+            let bound = if fresh { 2 * N as u64 + 2 } else { update };
+            assert!(probe.nodes <= bound, "insert visited {}", probe.nodes);
             map = next;
         }
         assert_eq!(map.len(), model.len() as u64);
         if step % 10 == 0 {
-            assert_eq!(map.root_hash(), oracle(&byte_model(&model)), "step {step}");
+            assert_eq!(
+                map.root_hash(),
+                reference::root(&byte_model(&model)),
+                "step {step}"
+            );
         }
         if step % 50 == 0 || step + 1 == steps {
-            assert_matches(&map, &model, oracle, &mut rng, alphabet);
+            assert_matches(&map, &model, &mut rng, alphabet);
             retained.push((map.clone(), model.clone()));
         }
     }
     for (version, model) in &retained {
-        assert_matches(version, model, oracle, &mut rng, alphabet);
+        assert_matches(version, model, &mut rng, alphabet);
     }
     // Remove everything: back to the empty root.
     for key in model.keys() {
@@ -119,14 +136,14 @@ fn handles_are_shareable_across_threads() {
     assert_send_sync::<MerkleMap<[u8; 8], Vec<u8>>>();
     assert_send_sync::<arkiv_db_trie::NodeBox<Vec<u8>>>();
     let map: MerkleMap<u64, Vec<u8>> = MerkleMap::new()
-        .insert(&1, vec![1], &MemoryOnly, &mut Probe::new())
+        .insert(&1, vec![1; 100], &MemoryOnly, &mut Probe::new())
         .unwrap()
         .0;
     let value = std::thread::spawn(move || map.get(&1, &MemoryOnly, &mut Probe::new()))
         .join()
         .unwrap()
         .unwrap();
-    assert_eq!(value, Some(vec![1]));
+    assert_eq!(value, Some(vec![1; 100]));
 }
 
 #[test]
@@ -141,53 +158,90 @@ fn empty_map() {
     let (same, removed) = map.remove(&[1; 8], &MemoryOnly, &mut probe).unwrap();
     assert_eq!(removed, None);
     assert_eq!(same.root_hash(), EMPTY_ROOT_HASH);
-    assert_eq!(hash_builder_root(&BTreeMap::new()), EMPTY_ROOT_HASH);
+    assert_eq!(reference::root(&BTreeMap::new()), EMPTY_ROOT_HASH);
+}
+
+/// The reference construction is checked against encodings derived by hand
+/// from the proposal before it is trusted as the oracle.
+#[test]
+fn reference_construction_agrees_with_hand_derived_encodings() {
+    use alloy_primitives::keccak256;
+    // One entry: a bucket whose shared path is the whole key.
+    // [hp(abcd, 2), [hp((), 2), 01]] = c7 83 20 ab cd c2 20 01.
+    let one = BTreeMap::from([(vec![0xab, 0xcd], vec![0x01])]);
+    let bytes = [0xc7, 0x83, 0x20, 0xab, 0xcd, 0xc2, 0x20, 0x01];
+    assert_eq!(reference::root(&one), keccak256(bytes));
+    assert_eq!(reference::proof(&one, &[0xab, 0xcd]), vec![bytes.to_vec()]);
+
+    // Two light entries share the nibble 1: one bucket.
+    // [hp(1, 2) = 31, [hp(2, 2) = 32, 05, hp(3, 2) = 33, 06]].
+    let two = BTreeMap::from([(vec![0x12], vec![0x05]), (vec![0x13], vec![0x06])]);
+    let bytes = [0xc6, 0x31, 0xc4, 0x32, 0x05, 0x33, 0x06];
+    assert_eq!(reference::root(&two), keccak256(bytes));
+
+    // A value of 65 bytes: the value object `b8 41 ‖ value` and its hash
+    // under flag 0 in the bucket.
+    let value = vec![0x07; 65];
+    let hashed = BTreeMap::from([(vec![0x12], value.clone())]);
+    let mut object = vec![0xb8, 0x41];
+    object.extend_from_slice(&value);
+    let mut bucket = vec![0xe6, 0x82, 0x20, 0x12, 0xe2, 0x00, 0xa0];
+    bucket.extend_from_slice(keccak256(&object).as_slice());
+    assert_eq!(reference::root(&hashed), keccak256(&bucket));
+    assert_eq!(
+        reference::proof(&hashed, &[0x12]),
+        vec![bucket.clone(), object.clone()]
+    );
+    assert_eq!(reference::proof(&hashed, &[0x13]), vec![bucket.clone()]);
+    assert_eq!(
+        reference::objects(&hashed),
+        [keccak256(&bucket), keccak256(&object)].into()
+    );
+
+    // Two entries of 2,050 bytes each (2,048-byte keys, 1-byte values,
+    // weight 2,051) weigh 4,102 > 4,096: a branch at the first nibble where
+    // the keys differ (the first), carrying the weight 4,102 = 82 10 06,
+    // with a one-entry bucket in slots 0 and 1.
+    let mut low = vec![0u8; 2048];
+    let mut high = vec![0u8; 2048];
+    high[0] = 0x10;
+    low[2047] = 1;
+    high[2047] = 2;
+    let split = BTreeMap::from([(low.clone(), vec![1]), (high.clone(), vec![2])]);
+    let child = |key: &[u8], value: u8| {
+        let shared = reference::compact(&reference::unpack(key)[1..], true);
+        reference::list(&[
+            reference::string(&shared),
+            reference::list(&[reference::string(&[0x20]), reference::string(&[value])]),
+        ])
+    };
+    let mut items = vec![
+        reference::string(keccak256(child(&low, 1)).as_slice()),
+        reference::string(keccak256(child(&high, 2)).as_slice()),
+    ];
+    items.extend(std::iter::repeat_n(vec![0x80], 14));
+    items.push(vec![0x82, 0x10, 0x06]);
+    assert_eq!(reference::root(&split), keccak256(reference::list(&items)));
 }
 
 #[test]
-fn reference_oracle_agrees_with_hash_builder() {
-    // The reference construction is checked against alloy's HashBuilder
-    // wherever alloy can hold the keys, before it is trusted for longer ones.
-    let mut rng = Rng(3);
-    for round in 0..200 {
-        let len = [1, 2, 3, 8, 21, 32][round % 6];
-        let count = rng.below(60);
-        let alphabet = [2u8, 3, 16, 255][rng.below(4)];
-        let mut entries = BTreeMap::new();
-        for _ in 0..count {
-            let key: Vec<u8> = (0..len)
-                .map(|_| (rng.next() % u64::from(alphabet)) as u8)
-                .collect();
-            entries.insert(key, rng.value(50));
-        }
-        assert_eq!(reference::root(&entries), hash_builder_root(&entries));
-        let probe_key: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
-        for key in entries.keys().take(3).chain([&probe_key]) {
-            assert_eq!(
-                reference::proof(&entries, key),
-                crate::support::retainer_proof(&entries, key)
-            );
-        }
-    }
-}
-
-#[test]
-fn random_histories_match_hash_builder() {
-    random_history::<1>(1, 600, 255, hash_builder_root);
-    random_history::<2>(2, 600, 4, hash_builder_root);
-    random_history::<8>(3, 1500, 3, hash_builder_root);
-    random_history::<8>(4, 1500, 255, hash_builder_root);
-    random_history::<21>(5, 1000, 2, hash_builder_root);
-    random_history::<32>(6, 1000, 255, hash_builder_root);
-    random_history::<32>(7, 1000, 2, hash_builder_root);
+fn random_histories_match_the_reference() {
+    random_history::<1>(1, 600, 255, 40);
+    random_history::<2>(2, 600, 4, 90);
+    random_history::<8>(3, 1500, 3, 40);
+    random_history::<8>(4, 1500, 255, 100);
+    random_history::<21>(5, 1000, 2, 70);
+    random_history::<32>(6, 1000, 255, 40);
+    random_history::<32>(7, 1000, 2, 100);
 }
 
 #[test]
 fn random_histories_with_long_keys_match_the_reference() {
-    random_history::<33>(8, 500, 2, reference::root);
-    random_history::<33>(9, 500, 255, reference::root);
-    random_history::<88>(10, 300, 2, reference::root);
-    random_history::<88>(11, 300, 255, reference::root);
+    random_history::<33>(8, 500, 2, 40);
+    random_history::<33>(9, 500, 255, 100);
+    random_history::<88>(10, 300, 2, 70);
+    random_history::<88>(11, 300, 255, 40);
+    random_history::<600>(12, 200, 2, 100);
 }
 
 #[test]
@@ -195,30 +249,39 @@ fn root_depends_only_on_the_key_value_set() {
     let mut rng = Rng(21);
     for round in 0..12 {
         let alphabet = [2u8, 16, 255][round % 3];
-        let entries: BTreeMap<[u8; 8], Vec<u8>> = (0..(1 + rng.below(150)))
-            .map(|_| (rng.key::<8>(alphabet), rng.value(40)))
+        let entries: BTreeMap<[u8; 8], Vec<u8>> = (0..(1 + rng.below(400)))
+            .map(|_| (rng.key::<8>(alphabet), rng.value(90)))
             .collect();
-        let expected = hash_builder_root(&byte_model(&entries));
+        let expected = reference::root(&byte_model(&entries));
         let mut order: Vec<_> = entries.iter().collect();
         let mut roots = Vec::new();
         for _ in 0..4 {
             rng.shuffle(&mut order);
             let mut map: MerkleMap<[u8; 8], Vec<u8>> = MerkleMap::new();
             // Interleave decoys inserted and removed again, and a stale
-            // value later replaced, so the histories differ in more than order.
+            // value (of the other storage class) later replaced, so the
+            // histories differ in more than order and cross split and merge
+            // points in both directions.
             for (key, value) in &order {
                 let decoy = rng.key::<8>(alphabet);
                 let mut probe = Probe::new();
                 if !entries.contains_key(&decoy) {
                     map = map
-                        .insert(&decoy, vec![0xdd], &MemoryOnly, &mut probe)
+                        .insert(
+                            &decoy,
+                            vec![0xdd; 1 + rng.below(80)],
+                            &MemoryOnly,
+                            &mut probe,
+                        )
                         .unwrap()
                         .0;
                 }
-                map = map
-                    .insert(key, vec![0xee], &MemoryOnly, &mut probe)
-                    .unwrap()
-                    .0;
+                let stale = if value.len() > 64 {
+                    vec![0xee]
+                } else {
+                    vec![0xee; 70]
+                };
+                map = map.insert(key, stale, &MemoryOnly, &mut probe).unwrap().0;
                 map = map
                     .insert(key, (*value).clone(), &MemoryOnly, &mut probe)
                     .unwrap()
@@ -239,58 +302,228 @@ fn root_depends_only_on_the_key_value_set() {
     }
 }
 
-fn deep_path<const N: usize>(oracle: Oracle) {
+/// The kind of the root node.
+fn root_kind<K: arkiv_db_trie::TrieKey>(map: &MerkleMap<K, Vec<u8>>) -> Option<NodeKind> {
+    match map.root_link() {
+        Link::Mem(node) => Some(node.kind()),
+        _ => None,
+    }
+}
+
+fn build<const N: usize>(entries: &BTreeMap<[u8; N], Vec<u8>>) -> MerkleMap<[u8; N], Vec<u8>> {
+    entries.iter().fold(MerkleMap::new(), |map, (key, value)| {
+        map.insert(key, value.clone(), &MemoryOnly, &mut Probe::new())
+            .unwrap()
+            .0
+    })
+}
+
+/// Weight `W` exactly is one bucket, `W + 1` splits, and a branch whose
+/// weight drops back to `W` (by a removal or by a replacement with a shorter
+/// value) merges into one bucket again. Every state matches the reference.
+#[test]
+fn split_and_merge_exactly_at_the_threshold() {
+    // 64 keys of 4 bytes, four under each first nibble, with 58-byte values
+    // weigh 64 · (4 + 58 + 2) = 4,096 = W.
+    let keys: Vec<[u8; 4]> = (0..64u8).map(|i| [i * 4, 0, 0, 0]).collect();
+    let at_bound: BTreeMap<[u8; 4], Vec<u8>> = keys.iter().map(|k| (*k, vec![1; 58])).collect();
+    assert_eq!(
+        at_bound
+            .iter()
+            .map(|(k, v)| reference::weight(k, v))
+            .sum::<u64>(),
+        BUCKET_WEIGHT
+    );
+    let map = build(&at_bound);
+    assert_eq!(root_kind(&map), Some(NodeKind::Bucket), "W stays a bucket");
+    assert_eq!(map.root_hash(), reference::root(&byte_model(&at_bound)));
+
+    // One more byte in one value: W + 1, a branch at the first nibble.
+    let mut over = at_bound.clone();
+    over.insert(keys[0], vec![1; 59]);
+    let (grown, _) = map
+        .insert(&keys[0], vec![1; 59], &MemoryOnly, &mut Probe::new())
+        .unwrap();
+    assert_eq!(root_kind(&grown), Some(NodeKind::Branch), "W + 1 splits");
+    assert_eq!(grown.root_hash(), reference::root(&byte_model(&over)));
+    assert_eq!(reference::path_shape(&byte_model(&over), &keys[0]).0, "bk");
+
+    // Back to W by replacing the value: the branch merges, and the bucket is
+    // the one built directly.
+    let (shrunk, _) = grown
+        .insert(&keys[0], vec![1; 58], &MemoryOnly, &mut Probe::new())
+        .unwrap();
+    assert_eq!(root_kind(&shrunk), Some(NodeKind::Bucket));
+    assert_eq!(shrunk.root_hash(), map.root_hash());
+
+    // W + 1 with one more entry, then back to W by removing another entry
+    // of the same weight.
+    let extra = [0x05, 0, 0, 0];
+    let (grown, _) = map
+        .insert(&extra, vec![1; 58], &MemoryOnly, &mut Probe::new())
+        .unwrap();
+    assert_eq!(root_kind(&grown), Some(NodeKind::Branch));
+    let mut probe = Probe::new();
+    let (merged, removed) = grown.remove(&keys[5], &MemoryOnly, &mut probe).unwrap();
+    assert_eq!(removed, Some(vec![1; 58]));
+    let mut model = at_bound.clone();
+    model.insert(extra, vec![1; 58]);
+    model.remove(&keys[5]);
+    assert_eq!(root_kind(&merged), Some(NodeKind::Bucket));
+    assert_eq!(merged.root_hash(), reference::root(&byte_model(&model)));
+    // The removal examined the branch, the bucket of `keys[5]` and the 15
+    // other children of the branch to merge them: 1 + 16.
+    let children = model
+        .keys()
+        .map(|key| key[0] >> 4)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(children, 16);
+    assert_eq!(probe.nodes, 1 + children as u64);
+
+    // A value crossing V changes its stored length from 64 to 32: weight
+    // goes down although the value grew, and the branch merges.
+    let mut model: BTreeMap<[u8; 4], Vec<u8>> = keys.iter().map(|k| (*k, vec![1; 58])).collect();
+    model.insert(keys[1], vec![1; 64]);
+    let map = build(&model);
+    assert_eq!(root_kind(&map), Some(NodeKind::Branch), "W + 6");
+    model.insert(keys[1], vec![2; 65]);
+    let (merged, _) = map
+        .insert(&keys[1], vec![2; 65], &MemoryOnly, &mut Probe::new())
+        .unwrap();
+    assert_eq!(root_kind(&merged), Some(NodeKind::Bucket), "W - 26");
+    assert_eq!(merged.root_hash(), reference::root(&byte_model(&model)));
+}
+
+/// Keys sharing a long prefix: the split of a bucket recurses as long as a
+/// child still weighs more than `W`, and removals merge back level by level.
+#[test]
+fn recursive_splits_and_merges_through_a_long_shared_prefix() {
+    // Three keys of 1,400 bytes sharing 1,399 bytes, plus one key apart:
+    // 4 · 1,403 = 5,612 > W, the three heavy keys alone 4,209 > W.
+    let mut model = BTreeMap::new();
+    let heavy = |last: u8| {
+        let mut key = [0x5a; 1400];
+        key[1399] = last;
+        key
+    };
+    for last in [1, 2, 3] {
+        model.insert(heavy(last), vec![last]);
+    }
+    let mut apart = [0x5a; 1400];
+    apart[0] = 0x6a;
+    model.insert(apart, vec![9]);
+    let mut map = MerkleMap::<[u8; 1400], Vec<u8>>::new();
+    for (key, value) in &model {
+        map = map
+            .insert(key, value.clone(), &MemoryOnly, &mut Probe::new())
+            .unwrap()
+            .0;
+    }
+    let bytes = byte_model(&model);
+    assert_eq!(map.root_hash(), reference::root(&bytes));
+    // Root branch at nibble 0 (5 vs 6), then an extension over the 2,798
+    // nibbles the heavy keys share below it, a branch at their last nibble
+    // and one-entry buckets.
+    assert_eq!(reference::path_shape(&bytes, &heavy(1)).0, "bebk");
+    let mut probe = Probe::new();
+    map.get(&heavy(1), &MemoryOnly, &mut probe).unwrap();
+    assert_eq!(probe.nodes, 4);
+    // Removing heavy keys merges level by level back to one bucket.
+    for last in [3, 2] {
+        map = map
+            .remove(&heavy(last), &MemoryOnly, &mut Probe::new())
+            .unwrap()
+            .0;
+        model.remove(&heavy(last));
+        assert_eq!(map.root_hash(), reference::root(&byte_model(&model)));
+    }
+    assert_eq!(root_kind(&map), Some(NodeKind::Bucket));
+    assert_eq!(map.root_hash(), build(&model).root_hash());
+}
+
+/// Along a key set that parts from the zero key at every nibble, the path
+/// has the reference's shape, a lookup visits exactly its nodes, and a
+/// removal visits its path and the siblings its collapse or merge needs.
+fn deep_path<const N: usize>(value_len: usize) {
     let keys = deep_keys::<N>();
+    let value = vec![1; value_len];
     let mut map: MerkleMap<[u8; N], Vec<u8>> = MerkleMap::new();
     let mut model = BTreeMap::new();
     for key in &keys {
         map = map
-            .insert(key, vec![1], &MemoryOnly, &mut Probe::new())
+            .insert(key, value.clone(), &MemoryOnly, &mut Probe::new())
             .unwrap()
             .0;
-        model.insert(*key, vec![1]);
+        model.insert(*key, value.clone());
     }
-    assert_eq!(map.root_hash(), oracle(&byte_model(&model)));
-    // Hand-derived: the zero key passes a branch at each of its 2·N nibbles
-    // (the zero key and key j part at nibble j) and ends at a leaf with an
-    // empty path, so its lookup visits exactly 2·N + 1 nodes.
-    let mut probe = Probe::new();
-    assert_eq!(
-        map.get(&keys[0], &MemoryOnly, &mut probe).unwrap(),
-        Some(vec![1])
-    );
-    assert_eq!(probe.nodes, 2 * N as u64 + 1);
-    // Key j (at index j + 1) leaves the zero key's path at the branch of
-    // depth j, so it visits the branches of depths 0..=j and its leaf:
-    // j + 2 nodes.
-    for (index, key) in keys.iter().enumerate().skip(1) {
+    let bytes = byte_model(&model);
+    assert_eq!(map.root_hash(), reference::root(&bytes));
+    let hashed = u64::from(value_len > INLINE_VALUE_MAX);
+    for key in &keys {
+        let (shape, _) = reference::path_shape(&bytes, key);
         let mut probe = Probe::new();
         map.get(key, &MemoryOnly, &mut probe).unwrap();
-        assert_eq!(probe.nodes, index as u64 + 1);
+        assert_eq!(probe.nodes, shape.len() as u64 + hashed, "{shape}");
     }
-    // Removing the key that parts at the last nibble walks the full path
-    // (2·N branches and its leaf) and then examines the one sibling left in
-    // the deepest branch (the zero key's leaf), which absorbs the nibble:
-    // 2·N + 2 visits.
-    let mut probe = Probe::new();
-    let (smaller, removed) = map.remove(&keys[2 * N], &MemoryOnly, &mut probe).unwrap();
-    assert_eq!(removed, Some(vec![1]));
-    assert_eq!(probe.nodes, 2 * N as u64 + 2);
-    model.remove(&keys[2 * N]);
-    assert_eq!(smaller.root_hash(), oracle(&byte_model(&model)));
-    let mut probe = Probe::new();
-    smaller.get(&keys[0], &MemoryOnly, &mut probe).unwrap();
-    assert_eq!(probe.nodes, 2 * N as u64);
+}
+
+/// Runs `test` on a thread with a large stack: hashing, staging, dropping
+/// a tree and the reference construction recurse once per node on a path,
+/// and the crafted paths here are hundreds to thousands of nodes deep.
+pub(crate) fn deep(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
-fn depth_bound_is_reached_by_crafted_keys() {
-    deep_path::<1>(hash_builder_root);
-    deep_path::<8>(hash_builder_root);
-    deep_path::<21>(hash_builder_root);
-    deep_path::<32>(hash_builder_root);
-    deep_path::<33>(reference::root);
-    deep_path::<88>(reference::root);
+fn lookups_visit_exactly_the_reference_path() {
+    deep(|| {
+        deep_path::<1>(1);
+        deep_path::<8>(40);
+        deep_path::<33>(70);
+        deep_path::<88>(1);
+        deep_path::<300>(64);
+    });
+}
+
+/// The path bound `2L + 1` is reached: with keys of 2,048 bytes two entries
+/// weigh more than `W`, so the deep key set has a branch at every nibble of
+/// the zero key, whose lookup visits 2L branches and its bucket.
+#[test]
+fn the_path_bound_is_reached_by_keys_longer_than_half_the_weight() {
+    deep(|| {
+        const N: usize = 2048;
+        let keys = deep_keys::<N>();
+        let mut map: MerkleMap<[u8; N], Vec<u8>> = MerkleMap::new();
+        for key in keys.iter().rev() {
+            map = map
+                .insert(key, vec![1], &MemoryOnly, &mut Probe::new())
+                .unwrap()
+                .0;
+        }
+        let mut probe = Probe::new();
+        assert_eq!(
+            map.get(&keys[0], &MemoryOnly, &mut probe).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(probe.nodes, 2 * N as u64 + 1);
+        // Removing the key that parts at the last nibble collapses the
+        // deepest branch into the zero key's bucket: 2L + 1 + 1 visits.
+        let mut probe = Probe::new();
+        let (smaller, _) = map.remove(&keys[2 * N], &MemoryOnly, &mut probe).unwrap();
+        assert_eq!(probe.nodes, 2 * N as u64 + 2);
+        let mut probe = Probe::new();
+        smaller.get(&keys[0], &MemoryOnly, &mut probe).unwrap();
+        assert_eq!(probe.nodes, 2 * N as u64);
+        let model: BTreeMap<Vec<u8>, Vec<u8>> =
+            keys.iter().map(|key| (key.to_vec(), vec![1])).collect();
+        assert_eq!(map.root_hash(), reference::root(&model));
+    });
 }
 
 #[test]
@@ -333,27 +566,25 @@ fn an_empty_value_is_rejected_by_insert() {
 }
 
 #[test]
-fn single_entries_and_inline_nodes() {
+fn single_entries_and_the_whole_map_in_one_bucket() {
     let mut probe = Probe::new();
-    // One short entry: the root is a leaf shorter than 32 bytes, hashed
+    // One short entry: the root is a bucket shorter than 32 bytes, hashed
     // anyway because a root is always referenced by hash.
     let map: MerkleMap<[u8; 2], Vec<u8>> = MerkleMap::new()
         .insert(&[0xab, 0xcd], vec![1], &MemoryOnly, &mut probe)
         .unwrap()
         .0;
     let model = BTreeMap::from([(vec![0xab, 0xcd], vec![1])]);
-    assert_eq!(map.root_hash(), hash_builder_root(&model));
-    // Leaf [0x20, 0xab, 0xcd] with value 0x01: c5 83 20 ab cd 01, 6 bytes.
+    assert_eq!(map.root_hash(), reference::root(&model));
     let mut encoding = Vec::new();
     match map.root_link() {
-        arkiv_db_trie::Link::Mem(node) => node.encode(&mut encoding),
+        Link::Mem(node) => node.encode(&mut encoding),
         other => panic!("unexpected root {other:?}"),
     }
-    assert_eq!(encoding, [0xc5, 0x83, 0x20, 0xab, 0xcd, 0x01]);
+    assert_eq!(encoding, [0xc7, 0x83, 0x20, 0xab, 0xcd, 0xc2, 0x20, 0x01]);
     assert_eq!(map.root_hash(), alloy_primitives::keccak256(&encoding));
 
-    // One-byte keys with one-byte values: every leaf is inline in the root
-    // branch, and each lookup visits the branch and one inline leaf.
+    // Small maps are one bucket: every lookup visits the root alone.
     let mut map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new();
     let mut model = BTreeMap::new();
     for key in [0x01u8, 0x02, 0x13, 0xf0] {
@@ -363,16 +594,13 @@ fn single_entries_and_inline_nodes() {
             .0;
         model.insert(vec![key], vec![key]);
     }
-    assert_eq!(map.root_hash(), hash_builder_root(&model));
-    for key in [0x01u8, 0x02] {
+    assert_eq!(map.root_hash(), reference::root(&model));
+    assert_eq!(root_kind(&map), Some(NodeKind::Bucket));
+    for key in [0x01u8, 0x02, 0x13, 0xf0, 0x55] {
         let mut probe = Probe::new();
         map.get(&[key], &MemoryOnly, &mut probe).unwrap();
-        // Root branch (nibble 0), inner branch (nibble 1 or 2), leaf.
-        assert_eq!(probe.nodes, 3);
+        assert_eq!(probe.nodes, 1);
     }
-    let mut probe = Probe::new();
-    map.get(&[0x13], &MemoryOnly, &mut probe).unwrap();
-    assert_eq!(probe.nodes, 2, "root branch and its leaf");
 }
 
 #[test]

@@ -1448,18 +1448,17 @@ async fn range_inspection_exposes_only_complete_authenticated_branching_witnesse
         &interval["lowerKey"].as_str().unwrap()[2..]
     );
     let nodes = interval["nodes"].as_array().unwrap();
-    // The excluded endpoint 20 is never included; with whole-key exclusive
-    // endpoints (state layout 2) its leaf is not even opened.
-    assert!(
-        !nodes
-            .iter()
-            .any(|node| node["leaf"]["value"] == "20" && node["leaf"]["included"] == true)
-    );
-    assert!(
-        !nodes
-            .iter()
-            .any(|node| node["leaf"]["value"] == "9" || node["leaf"]["value"] == "21")
-    );
+    // The excluded endpoint 20 and the terms outside the interval are never
+    // included. Buckets are supplied whole, so their entries may be visited.
+    let entries: Vec<&Value> = nodes
+        .iter()
+        .flat_map(|node| node["entries"].as_array().unwrap())
+        .collect();
+    assert!(entries.iter().any(|entry| entry["included"] == true));
+    assert!(!entries.iter().any(|entry| {
+        ["20", "9", "21"].contains(&entry["value"].as_str().unwrap_or(""))
+            && entry["included"] == true
+    }));
     for (index, node) in nodes.iter().enumerate() {
         assert_eq!(node["index"], index);
         for child in node["children"].as_array().unwrap() {
@@ -1585,6 +1584,13 @@ async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
                 pending.push((c["path"].clone(), Some(c["hash"].clone())));
             }
         }
+        // A bucket explored without a selected entry: select each entry by
+        // its path (the same bucket answers, with the entry decoded).
+        if n["kind"] == "bucket" && n["key"].is_null() {
+            for e in n["entries"].as_array().unwrap() {
+                pending.push((e["path"].clone(), Some(n["hash"].clone())));
+            }
+        }
     }
     let term = term.unwrap();
     let mut pending = vec![(json!([]), term["decoded"]["postingRoot"].clone())];
@@ -1607,6 +1613,11 @@ async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
         for c in n["children"].as_array().unwrap() {
             if c["kind"] != "empty" {
                 pending.push((c["path"].clone(), c["hash"].clone()));
+            }
+        }
+        if n["kind"] == "bucket" && n["key"].is_null() {
+            for e in n["entries"].as_array().unwrap() {
+                pending.push((e["path"].clone(), n["hash"].clone()));
             }
         }
     }

@@ -2,14 +2,18 @@
 
 ## Status and scope
 
-The standalone crate `crates/arkiv-db-trie` is a persistent
-Merkle Patricia map (`MerkleMap`) with in-memory and stored nodes, lazy
-fallible loading, a staging walk for atomic commits, point-proof
-generation and a strict proof verifier (`walk`), plus the order-preserving
-key encoders the engine's maps use. It depends only on the vendored
-`alloy-trie`, `alloy-primitives` and `alloy-rlp`; it has no dependency on
-`arkiv-db` or on the storage contract, and it defines its own loader and
-error types for the engine to map onto its own.
+The standalone crate `crates/arkiv-db-trie` is a persistent Merkle
+Patricia map (`MerkleMap`) in state layout 3: the bottom of every map is a
+**bucket**, one node holding every entry of a subtree whose entries weigh at
+most 4,096 bytes, and values of more than 64 bytes are objects of their own
+that a bucket references by hash. It has in-memory and stored nodes, lazy
+fallible loading, a staging walk for atomic commits, a streaming builder
+from sorted input, point- and interval-proof generation with strict
+verifiers (`walk`, `walk_interval`), plus the order-preserving key encoders
+the engine's maps use. It depends only on the vendored `alloy-trie` (for
+`RlpNode` and the empty root), `alloy-primitives` and `alloy-rlp`; it has no
+dependency on `arkiv-db` or on the storage contract, and it defines its own
+loader and error types for the engine to map onto its own.
 
 The engine is built on it: every engine map is a `MerkleMap`
 with the key encodings below, and every engine state has a state root (see
@@ -21,65 +25,172 @@ ranges. General point-read APIs are not implemented (see
 backed by the tests listed in [Evidence](#evidence); the engine integration
 section cites its own tests.
 
+The design is `docs/proposals/2026-11-29-state-layout-3.md` ("Leaf
+buckets"); the posting containers of that proposal are not part of the
+crate. The two parameters of the layout are the constants
+`BUCKET_WEIGHT` (`W` = 4,096) and `INLINE_VALUE_MAX` (`V` = 64) in
+`node.rs`.
+
 ## Node encoding
 
-A node encodes exactly as `alloy_trie::nodes` encodes it (the Ethereum MPT
-encoding):
+Nodes are RLP. `hp(path, f)` is the hex-prefix path encoding of the yellow
+paper (appendix C): the first nibble is the flag `f`, plus one when the path
+has an odd number of nibbles, which then carries the path's first nibble in
+the low half of that byte; an even path leaves the low half zero. Flags 0
+and 2 are the only ones used.
 
 | Node | Encoding |
 | --- | --- |
-| Leaf | RLP list `[hex_prefix(path, leaf), value]` |
-| Extension | RLP list `[hex_prefix(path, extension), child reference]` |
-| Branch | RLP list of 16 child references (`0x80` for an empty slot) and an empty value `0x80` |
+| Bucket | `[hp(shared, 2), [hp(rest_1, f_1), v_1, …, hp(rest_n, f_n), v_n]]` |
+| Extension | `[hp(path, 0), child reference]` |
+| Branch | 16 child references (`0x80` for an empty slot), then the weight of the subtree as an RLP integer (big-endian, no leading zero byte) |
 
-A child reference is the child's own encoding when that is shorter than 32
-bytes (an *inline* child) and `0xa0 ‖ keccak256(encoding)` otherwise. The
-hex-prefix path encoding is the yellow paper's (appendix C): flag nibble
-`0`/`1` for an extension, `2`/`3` for a leaf, the odd flag carrying the
-first nibble. A node's object id is `keccak256(encoding)`, the same 32
-bytes its parent embeds, so the store is content-addressed.
+- **Buckets.** Entries are in ascending key order. `shared` is the longest
+  common prefix of the keys below the bucket's position (for a bucket of
+  one entry, its whole remaining key, so that entry's `rest` is empty);
+  `rest_i` is what remains of key `i`. A value whose encoding has at most
+  64 bytes is `v_i` itself, an RLP string, under `f_i = 2` ("inline"). A
+  longer value is a **value object** of its own and `v_i` is the RLP string
+  of its 32-byte keccak256 under `f_i = 0` ("by hash"). A bucket of one
+  entry plays the part of an Ethereum leaf.
+- **Value objects** are the value's encoding as an RLP string (`b8 41 ‖ 65
+  bytes`, …), and their id is keccak256 of those bytes. Nodes are RLP lists,
+  so the first byte of a stored object tells a node (`c0`–`ff`) from a value
+  object (`80`–`bf`); garbage collection relies on that.
+- **Branches** carry the weight of every entry below them in the 17th item,
+  which is always more than `W`.
+- A **child reference** is the child's own encoding when that is shorter
+  than 32 bytes (an *inline* child) and `0xa0 ‖ keccak256(encoding)`
+  otherwise. A node's object id is `keccak256(encoding)`, the same 32 bytes
+  its parent embeds, so the store is content-addressed.
 
-The crate uses its own node types rather than `alloy_trie`'s `LeafNode` and
-`ExtensionNode`, because those hold paths in `nybbles::Nibbles`, which is
-capped at 64 nibbles (32-byte keys), while engine maps need keys up to 548 bytes
-keys. Its paths are unpacked nibbles of any length; the byte layout is the
-same format continued to longer paths. Evidence: `node.rs` unit tests
-compare every encoding with alloy's encoders byte for byte wherever alloy
-can represent the node, and `alloy_node_decoder_panics_on_paths_beyond_32_bytes`
-shows `alloy_trie::nodes::TrieNode::decode` panicking on a 35-byte path,
-which is also why the crate decodes nodes itself.
+Examples (`tests/it/map.rs`, `src/node/tests.rs`): the map `{ab cd: 01}` is
+the bucket `c7 83 20abcd c2 20 01`; `{12: 05, 13: 06}` is `c6 31 c4 32 05 33
+06` (shared nibble 1, rests 2 and 3); `{12: 07×65}` is `e6 82 2012 e2 00 a0
+‖ keccak256(b8 41 ‖ 07×65)`; a branch over two hashed children with weight
+5,000 ends in `82 13 88`.
 
-Decoding is strict and total: it never panics, accepts only canonical RLP
-and hex-prefix encodings (so `encode(decode(bytes)) == bytes` for every
-accepted input, checked on 20,000 mutated inputs), and rejects shapes a
-canonical map never contains: branch values, branches with fewer than two
-children, empty extension paths, extensions without a branch child, empty
-leaf values, and inline children of 32 bytes or more.
+The crate uses its own node types and decoder: paths are unpacked nibbles of
+any length (engine keys reach 548 bytes, beyond `alloy_trie`'s 32-byte
+`Nibbles`), and `alloy_trie::nodes::TrieNode::decode` panics on paths of
+more than 32 bytes (`alloy_node_decoder_panics_on_paths_beyond_32_bytes`).
+Extensions encode exactly as alloy's `ExtensionNode` does.
+
+### Weight and the shape rule
+
+The weight of an entry is its whole key's length in bytes, plus its stored
+value length, plus two; the stored value length is the value's length when
+it is at most 64 bytes and 32 otherwise. The weight of a set of entries is
+the sum, so it depends on the entries alone, never on where they sit. The
+node at a position (a nibble path) holds the entries whose keys start with
+it:
+
+1. no entries: an empty slot;
+2. one entry, or entries whose weight is at most `W`: a bucket;
+3. otherwise a branch at the first nibble where the keys differ, below an
+   extension over the nibbles they share beyond the position.
+
+The root is the node at the empty position: a map whose entries weigh at
+most `W` (or that has one entry) is one bucket. The root is always
+referenced by hash, whatever its size; the root hash is
+`keccak256(root encoding)`, and `EMPTY_ROOT_HASH` for the empty map. The
+root therefore depends only on the key/value set.
+
+### Strict decoding
+
+Decoding is strict and total: it never panics, accepts only the encoding
+the encoder produces for some node (`encode(decode(bytes)) == bytes`,
+checked on 20,000 mutated inputs), and refuses, from the bytes alone:
+
+- a bucket without entries, an entry without a value, entries that are not
+  an RLP list;
+- entries out of order, an entry repeated, a key that is a prefix of
+  another;
+- a shared path that is not the longest: for several entries, rests whose
+  first nibbles agree (sorted and prefix-free, the first and the last
+  rest's first nibble decide); for one entry, a nonempty rest;
+- an empty value, an inline value of more than 64 bytes, a value reference
+  that is not 32 bytes;
+- a bucket of several entries whose weight is over `W` even if it sat at
+  the root (each key at least as long as its nibbles below the position);
+- a branch with fewer than two children, a branch weight at or under `W`,
+  one that is not a canonical integer (empty, a leading zero, more than
+  eight bytes);
+- an empty extension path, an extension without a child, an inline child
+  of 32 bytes or more, bytes after the node, any non-canonical RLP or
+  hex-prefix.
+
+A value object is refused unless it is a canonical RLP string of more than
+64 bytes occupying the whole object; a value of 64 bytes or less held by
+hash is therefore refused wherever its object is read (by `get`, the
+iterator, the proof generators and both verifiers).
+
+What a node's depth decides is checked wherever the depth is known (every
+map operation, `walk`, `walk_interval`): every key of a bucket ends on a
+byte boundary and within the key type's `MAX_LEN`; a bucket of several
+entries weighs at most `W` at its depth; an extension's child is a branch.
+The verifiers also refuse a node that weighs as much as or more than the
+branch above it (a branch's weight is the sum of its children's, each at
+least four). A branch's weight is checked against its children where all
+of them are read: a merge refuses a branch whose children's weights do not
+add up to it, a collapse one whose remaining child weighs otherwise. A
+wrong weight that keeps a branch over `W` is not detectable from one path;
+such a trie hashes to a root an honest map never has.
 
 ## Canonical shape and the root
 
-Every map has exactly one shape for its key/value set: branches have at
-least two children and no value; extensions precede only branches and have
-nonempty paths; each leaf holds the rest of its key. Inserts split a leaf or
-an extension at the first differing nibble (keeping the old extension's
-child link as it was, unloaded); removals collapse a branch left with one
-child into its parent's path, merging leaf and extension paths, which may
-require loading that remaining sibling from the store. The root hash is
-`keccak256(root encoding)` (the root is always referenced by hash, even
-when its encoding is shorter than 32 bytes) and `EMPTY_ROOT_HASH` for the
-empty map.
+Every update restores the shape rule, which [Weight and the shape
+rule](#weight-and-the-shape-rule) states. An update walks down iteratively
+to the bucket the key belongs to (or to where the key leaves the trie),
+decides the node there, and rebuilds the path bottom-up:
 
-The root therefore depends only on the key/value set. Evidence: after
-random insert/replace/remove histories (key lengths 1, 2, 8, 21, 32, 33 and
-88 bytes, dense and sparse key alphabets) the root equals
-`alloy_trie::HashBuilder` over the sorted leaves (keys ≤ 32 bytes) or the
-independent reference construction in `tests/support` (any length, itself
-checked against `HashBuilder` up to 32 bytes); permuted insertion orders with
-decoy inserts, removals and overwritten values give one root.
+- **At a bucket**, the key is inserted, replaced or removed among its
+  entries, and the node for the new entries is built by the shape rule
+  (`map::build`): a bucket over their longest common prefix, or, when they
+  weigh more than `W` and are several, a **split**: a branch at the first
+  differing nibble (below an extension over shared nibbles) whose children
+  are decided the same way, recursively while a child still weighs more
+  than `W`.
+- **Leaving an extension** inside its path (an insert), the key gets a new
+  branch there holding the rest of the extension (over the old branch,
+  whose stored link is kept) and a bucket of the new entry. The new
+  branch's weight is the old branch's plus the entry's, so the old branch
+  is examined (loaded if stored).
+- **On the way up**, each branch's weight changes by what the subtree below
+  it changed (`after = weight − child before + child after`; a branch whose
+  weight is not above its child's is `Inconsistent`). A branch left with
+  one child **collapses** into it (the slot's nibble goes in front: a bucket
+  or an extension absorbs it, a branch gets an extension over it); a branch
+  left with several children whose weight is at or under `W` **merges**:
+  every child is loaded (they are all buckets, else `Inconsistent`) and
+  their entries become one bucket. A merge can repeat higher up, since every
+  ancestor's weight drops by the same amount. An extension puts its path in
+  front of the node below it (so an extension over a merged bucket becomes
+  one bucket).
+
+There is no hysteresis: entries added and removed at the threshold split
+and merge each time.
+
+The update's stack is the path (a `Vec`), not the call stack. Hashing a
+new tree (`NodeBox::reference`), staging, preflight, dropping a tree, and
+the test oracle recurse once per node on a path; the crafted paths of
+thousands of nodes in the tests run on threads with large stacks.
 
 Root hashing never reads the store: a stored link's hash is its id, and only
-nodes built in memory are encoded and hashed (once; the reference is cached
-in the node). `MerkleMap::root_hash` is therefore infallible.
+nodes and value objects built in memory are encoded and hashed (once; the
+reference or id is cached). `MerkleMap::root_hash` is therefore infallible.
+
+Evidence: after random insert/replace/remove histories (key lengths 1, 2,
+8, 21, 32, 33, 88 and 600 bytes, dense and sparse key alphabets, values of
+1 to 100 bytes, so both kinds of value and every split and merge) the root
+equals the independent reference construction in `tests/support`, which is
+itself checked against encodings derived by hand; permuted insertion orders
+with decoys, removed again, and stale values of the other kind replaced
+give one root; retained versions are unchanged; the threshold is exact (a
+set of weight `W` is a bucket, `W + 1` splits, back to `W` by a replacement,
+a removal or a value crossing 64 bytes merges); recursive splits through a
+long shared prefix and their merges match the reference
+(`tests/it/map.rs`).
 
 ## Keys and their encodings
 
@@ -90,13 +201,14 @@ prefix first), so iteration is in encoded order. Keys may have any length up
 to `MAX_LEN`. The contract (see `codec.rs`): encodings are injective and
 canonical (`decode` rejects every byte string `encode` does not produce),
 order-preserving and **prefix-free**: no encoding is a strict prefix of
-another. Branches carry no value (the node encoding, proof shapes and
-hashing are unchanged from the fixed-length trie), so a key that is a strict
-prefix of a stored key cannot be represented; `insert` rejects one with the
-caller error `TrieError::KeyNotPrefixFree` before changing anything, while
-`get`, `remove` and proofs simply answer absence for it. `MAX_LEN` is a
-safety bound, used to reject stored leaves whose key exceeds it or ends
-inside a byte (`TrieError::Inconsistent`), never to preallocate. Fixed-width
+another. Branches carry no value, so a key that is a strict prefix of a
+stored key cannot be represented once the subtree holding both is a branch;
+buckets refuse such pairs as well, so that the shape stays a function of
+the entries. `insert` rejects one with the caller error
+`TrieError::KeyNotPrefixFree` before changing anything, while `get`,
+`remove` and proofs simply answer absence for it. `MAX_LEN` is a
+safety bound, used to reject stored buckets holding a key that exceeds it
+or ends inside a byte (`TrieError::Inconsistent`), never to preallocate. Fixed-width
 keys (`u64` big-endian, `[u8; N]`, the engine's ids) are trivially
 prefix-free and keep their exact widths in their own decoders;
 `order::ByteKey<MAX>` is a bounded variable-length byte-string key (the
@@ -142,72 +254,93 @@ an empty value, and a map keyed by it iterates in tuple order.
 The engine key encodings (implemented in
 `crates/arkiv-db/src/layout.rs`) and the resulting bounds (see
 [Depth bound](#depth-bound) and
-[Nodes an update creates](#nodes-an-update-creates)):
+[Nodes an update creates](#nodes-an-update-creates)). `L` is the longest
+key and `ℓ` the largest entry weight less one, divided by the smallest
+(0 when every entry of the map weighs the same):
 
-State layout 2 (`docs/experimental-prekucki-v1.md`); `L` is the longest
-key, and bounds use it:
+| Map | Key encoding | Bytes (L) | Entry weights | ℓ | Nodes on a path (≤ 2·L + 1) | New nodes per update (≤ 2·L + 16 + ℓ) |
+| --- | --- | --- | --- | --- | --- | --- |
+| catalog | `NamespaceId` big-endian | 8 | 42 (values by hash) | 0 | 17 | 32 |
+| host | raw `[u8; 32]` | 32 | 38–98 | 2 | 65 | 82 |
+| records (raw) | `bytes⁰(key)` (escaped, `00`-terminated) | 1–41 | 7–107 | 15 | 83 | 113 |
+| keys | RecordKey `len ‖ bytes` | 2–33 | 12–43 | 3 | 67 | 85 |
+| rows | `RecordId` big-endian | 8 | 16–74 | 4 | 17 | 36 |
+| postings | `RecordId` big-endian | 8 | 11 | 0 | 17 | 32 |
+| terms | `bytes⁰(name) ‖ tag ‖ presence ‖ value` (`text⁺` for `Str`, fixed-width term bytes otherwise) | 4–164 under the default limits (548 at the ceiling) | 46–206 (590) | 4 (12) | 329 (1,097) | 348 (1,124) |
 
-| Map | Key encoding | Bytes (L) | Nodes on a path (≤ 2·L + 1) | New nodes per insert (≤ 2·L + 2) |
-| --- | --- | --- | --- | --- |
-| catalog | `NamespaceId` big-endian | 8 | 17 | 18 |
-| host | raw `[u8; 32]` | 32 | 65 | 66 |
-| records (raw) | `bytes⁰(key)` (escaped, `00`-terminated) | 1–41 | 83 | 84 |
-| keys | RecordKey `len ‖ bytes` | 2–33 | 67 | 68 |
-| rows, postings | `RecordId` big-endian | 8 | 17 | 18 |
-| terms | `bytes⁰(name) ‖ tag ‖ presence ‖ value` (`text⁺` for `Str`, fixed-width term bytes otherwise) | 4–164 under the default limits (548 at the ceiling) | 329 (1,097) | 330 (1,098) |
+Every update also creates the value object of its value when that is held
+by hash. These are bounds from the shape rule; for the engine's key sets
+the paths are far shorter, since a branch exists only where the entries
+below weigh more than 4,096 bytes.
 
 ## Depth bound
 
 A key of `L` bytes has `2L` nibbles. Every branch on its path consumes one
 nibble, every extension at least one and is followed by a branch, and the
-path ends at one leaf (possibly with an empty path) or earlier, so a path
-has at most `2L + 1` nodes. A lookup, an insert or a proof visits at most
-that many; a removal visits at most one more (the collapse sibling). The
-bound is reached: the crafted set of `2L + 1` keys that are zero except for
-one nibble each (`deep_keys` in `tests/map.rs`) forces a branch at every
-nibble of the zero key, whose lookup visits exactly `2L + 1` nodes and
-whose deepest neighbor's removal visits exactly `2L + 2`, for
-L = 1, 8, 21, 32, 33 and 88. Random histories assert the bound on every
-operation.
+path ends at one bucket, so a path has at most `2L + 1` nodes. A lookup
+visits at most `2L + 2` (the path, and the value object of a value held by
+hash). A branch exists only where the entries below weigh more than `W`, so
+the bound is reached only by keys longer than about `W / 2`: with keys of
+2,048 bytes, two entries weigh more than `W`, the key set parting from the
+zero key at every nibble (`deep_keys`) has a branch at every nibble of the
+zero key, and its lookup visits exactly `2L + 1 = 4,097` nodes
+(`the_path_bound_is_reached_by_keys_longer_than_half_the_weight`). For
+shorter keys every lookup visits exactly the reference's path
+(`lookups_visit_exactly_the_reference_path`, key lengths 1 to 300).
 
 ### Nodes an update creates
 
 The nodes an update creates are the ones the next root computation
 encodes (and, at 32 bytes or more, hashes) and the next staging walk may
 emit, so they, not the visits, bound the rehashing work of one entry
-write. They can exceed the path bound by one:
+write. Let `ℓ` be the largest entry weight less one, divided by the
+smallest (`ℓ = 0` when every entry weighs the same):
 
-- An insert of a new key creates the new key's whole path: the rebuilt
-  nodes above the point where it leaves the existing trie, a new branch
-  there (with an extension above it when the keys share more nibbles) and
-  its leaf, at most `2L + 1` nodes. When it leaves the trie inside a leaf,
-  or inside an extension more than one nibble before its end, it also
-  re-creates that node below the new branch with a shorter path. At most
-  `2L + 2`.
-- A replacement of an existing key's value rebuilds its path: at most
-  `2L + 1`.
-- A removal rebuilds the at most `2L` nodes above the removed leaf. A
-  branch left with one child becomes one node (the child with the nibble
-  prepended, or an extension over it), which an extension above absorbs;
-  both replace nodes on the path rather than add to them. At most `2L`.
+- **An insert** rebuilds the nodes above its bucket (at most as many as
+  nibbles above it) and replaces the bucket by a bucket or by the subtree a
+  split makes. In that subtree at most one child of a branch weighs more
+  than `W` (the bucket weighed at most `W`, so two would need the new entry
+  in both), so its branches form a chain; every branch of the chain but
+  the last has a light bucket beside the heavy child, and those light
+  buckets weigh less than the new entry in all, so there are at most `ℓ` of
+  them; the last branch has at most sixteen buckets. Nibbles bound the
+  ancestors, branches and extensions together by `2L`: **at most
+  `2L + 16 + ℓ` nodes**, and the new value's object when it is held by
+  hash. A replacement that makes its entry heavier is bound the same way.
+- **A removal** (or a replacement that makes its entry lighter) rebuilds
+  the nodes above the point where the shape ends: a bucket, a collapse or a
+  merge replaces nodes rather than adding to them. **At most `2L` nodes.**
 
-Evidence (`update_creation_bounds_are_reached` in `tests/store.rs`, for
-L = 1, 8, 21, 33 and 88, with 40-byte values so every node is an object of
-its own): with the deep-path key set committed except the key that parts
-at the last nibble, inserting that key stages exactly `2L + 2` objects,
-which are exactly the objects of the new trie that the old one lacks
-according to the reference construction; removing it again stages exactly
-`2L`. Random histories on reopened maps stage no more than `2L + 2`
-objects per update in total. A per-entry-write bound for the engine's
-metering (`RootUpdate`) has to use `2L + 2`, not the path bound `2L + 1`,
-when it counts rehashed nodes; the engine is measured against it
-(see [Engine integration](#engine-integration)).
+Visits: a lookup and an insert of a new key visit at most `2L + 2`; a
+removal or a replacement visits its path (`2L + 1`), the removed or
+replaced value when held by hash (1), the siblings of the first merging
+branch (15), or of a collapse (1), and the siblings of the branches a merge
+repeats in, which weigh less than the removed entry in all (`ℓ`): **at most
+`2L + 17 + ℓ`**.
+
+The uniform-weight bounds are reached exactly
+(`update_creation_bounds_are_reached` in `tests/it/store.rs`, keys of 200
+bytes with 62-byte values and of 230 bytes with 65-byte values, so that
+every entry weighs 264: fifteen are one bucket, sixteen a branch): with
+side keys parting from the zero key at each of its first `2L − 1` nibbles
+and fifteen keys differing only in the last nibble committed, inserting the
+sixteenth stages exactly `2L + 16` nodes (and its value object), which are
+exactly the objects of the new trie that the old one lacks according to
+the reference construction; removing it again visits exactly `2L + 16`
+nodes (`2L + 17` with the value by hash) and stages exactly `2L`, all
+already stored. Random histories on reopened maps stage no more than
+`2L + 17 + ℓ` objects per update. Values of the engine maps are in the table
+above. A per-entry-write bound for the engine's metering (`RootUpdate`)
+uses these, not the path bound, when it counts rehashed nodes.
 
 ## Links, handles, loading and errors
 
 ```text
 Link<V>    = Empty | Mem(Arc<NodeBox<V>>) | Stored(ObjectId)
 NodeBox<V> = { node, rlp: OnceLock<RlpNode>, from_store: bool }
+Node<V>    = Bucket { shared, entries: [Entry { rest, value: Held<V> }] }
+           | Extension { path, child: Link<V> } | Branch { children: [Link<V>; 16], weight }
+Held<V>    = Inline { value, len } | Object(Arc<{ value, id: OnceLock }>) | Stored(ObjectId)
 MerkleMap<K, V> = { root: Link<V>, len: u64 }         // O(1) clone
 ```
 
@@ -215,129 +348,184 @@ A handle is a root link plus the entry count; the count is kept in the
 handle and must be committed by whoever stores the root
 (`MerkleMap::from_root(root, len)` accepts `(EMPTY_ROOT_HASH, 0)` as the
 empty map and rejects every other pairing of the empty root or a zero
-length). Updates copy one key path and share everything else, so older
-handles stay valid. The object space is not part of the handle: the host
-chooses the loader (and so the space) for each operation.
+length). Updates copy one key path (and the buckets a split or a merge
+rebuilds) and share everything else, so older handles stay valid. A bucket
+decoded from the store holds its values by hash as `Held::Stored` ids; an
+update that rebuilds the bucket keeps them as ids without reading them.
+The object space is not part of the handle: the host chooses the loader
+(and so the space) for each operation.
 
 Handles and nodes hold no store, loader, context or cache reference. Every
-operation that can reach a stored link takes a loader by reference:
+operation that can reach a stored link or value object takes a loader by
+reference:
 
 ```rust
 pub trait NodeLoader<V: TrieValue> {
     type Error: From<TrieError>;
     fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, Self::Error>;
     fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<V>>, Self::Error>; // default: read + decode_stored
+    fn load_value(&self, id: &ObjectId) -> Result<V, Self::Error>;       // default: read + check + decode
 }
 ```
 
 `NodeBox::decode_stored(id, bytes)` checks `keccak256(bytes) == id`,
 decodes strictly, turns inline children into `Mem` nodes and marks every
-node it produces `from_store`. Shapes that hash correctly but are not
-canonical are errors, not answers: inside one object they are
-`TrieError::Malformed`; across objects (a stored non-root node shorter than
-32 bytes, an extension whose stored child is not a branch, a leaf whose key
-ends inside a byte or exceeds the key type's `MAX_LEN`) they are
+node it produces `from_store`. `load_value` checks `keccak256(bytes) ==
+id`, the value object's form and the value's codec. Shapes that hash
+correctly but are not canonical are errors, not answers: inside one object
+they are `TrieError::Malformed`; across objects or at a depth (a stored
+non-root node shorter than 32 bytes, an extension whose stored child is not
+a branch, a bucket key ending inside a byte or beyond the key type's
+`MAX_LEN`, a bucket of several entries over `W` at its depth, branch
+weights that disagree with their children) they are
 `TrieError::Inconsistent`. The bound comes from the key type, never from a
-requested key, so an unrelated leaf is not judged by a query's length.
+requested key, so an unrelated bucket is not judged by a query's length.
 A host with its own storage error type implements `read` with that type and
 gets it back unchanged from every operation (trie failures arrive through
 `From<TrieError>`: `Missing` maps to "object missing", `EmptyValue` to a
-caller error, everything else to "corrupt"). A host with a bounded decoded-node cache keyed by (database id,
-space, map kind, object id) overrides `load`; decoded nodes own nothing that
-points back at the cache, so the cache never creates reference cycles and
-can be dropped at any time. The map kind belongs in the key because the
-decoded node type depends on the value type.
+caller error, everything else to "corrupt"). A host with a bounded
+decoded-node cache keyed by (database id, space, map kind, object id)
+overrides `load`; decoded nodes own nothing that points back at the cache,
+so the cache never creates reference cycles and can be dropped at any time.
+The map kind belongs in the key because the decoded node type depends on
+the value type. Such a host may also override `load_value` to retain
+decoded values, calling `decode_stored_value` on a miss; the engine's
+cache does, under the same keys (a node and a value object never share an
+id, since one is an RLP list and the other an RLP string).
 
-Reading a missing, corrupt or unreadable object is an error from `get`,
-`insert`, `remove`, iteration (the error is yielded, then the iterator
-ends) and proof generation; it is never reported as an absent key.
+Reading a missing, corrupt or unreadable object (node or value object) is
+an error from `get`, `insert`, `remove`, iteration (the error is yielded,
+then the iterator ends) and proof generation; it is never reported as an
+absent key. `insert` and `remove` return the value they replaced or
+removed, so they read it when it is held by hash.
 
 ### Visit counting
 
 Every operation reports a `Probe { nodes, loads }`. `nodes` follows the
-trie visit semantics of the engine's `PhysicalTrace`: every
-node an operation examines counts once, whether it was in memory, served by
-a cache or loaded, inline children included; a lookup and an insert count
-the key's path, a removal also the collapse sibling, an iterator its seek
-path and every node it steps into. Nodes an update creates are not visits.
-`loads` counts stored links followed through the loader and is physical
-instrumentation. Evidence: a map reopened from the store reports the same
-`nodes` as the in-memory original for each of 300 lookups per key length
-and for a full iteration, while `loads` differ, and a caching loader leaves
-both unchanged on a warm read while making no store read.
+trie visit semantics of the engine's `PhysicalTrace`: every node an
+operation examines counts once, whether it was in memory, served by a cache
+or loaded, inline children included, and so does every value held by hash
+the operation reads (from a value object or from memory alike). A lookup
+counts the key's path and its value when held by hash; an insert the path,
+the branch below an extension the key leaves, and a replaced value held by
+hash; a removal the path, the removed value held by hash, and the siblings
+a collapse or a merge examines; an iterator its seek path, every node it
+steps into and every value held by hash it yields. Nodes an update creates
+are not visits. `loads` counts stored links and value objects followed
+through the loader and is physical instrumentation. Evidence: a map
+reopened from the store reports the same `nodes` as the in-memory original
+for each of 300 lookups per key length and for a full iteration, while
+`loads` differ, and a caching loader leaves both unchanged on a warm read
+while making no store read.
 
 ## Values and nested maps
 
-`TrieValue` values encode canonically and never to the empty string:
-`MerkleMap::insert` rejects a value whose encoding is empty with
-`TrieError::EmptyValue` before it visits or reads anything (it asks
-`TrieValue::encodes_empty`, which by default encodes the value once; a
-type whose encoding can never be empty answers `false` without encoding,
-which keeps inserting a value that holds nested maps from hashing them),
-and the decoder rejects stored empty values. The
-crate's own `Vec<u8>` value can be empty, so this is a caller error, not
-a panic; the map still panics if an encoding it hashes is empty, which
-only a nondeterministic `encode` can cause. A value may hold nested maps (a
-posting map in a term entry): it encodes the nested root and length, which
-is the hashing hook, and implements `stage_nested` to stage the nested map's
-new nodes, which is the staging hook.
+`TrieValue` values encode canonically and never to the empty string, and
+report their encoded length: `TrieValue::encoded_len` (by default the
+length of `encode`) is what `MerkleMap::insert` asks, before it visits or
+reads anything, to reject an empty value with `TrieError::EmptyValue`, to
+place the value inside the bucket (at most 64 bytes) or as a value object,
+and for the entry's weight. A type that knows its length without encoding
+overrides it, which keeps inserting a value that holds nested maps from
+hashing them. The crate's own `Vec<u8>` value can be empty, so this is a
+caller error, not a panic; the map panics if an encoding it hashes is empty
+or disagrees with `encoded_len`, which only an inconsistent implementation
+can cause. A value object's id is computed when the bucket holding it is
+first encoded, not at insert. A value may hold nested maps (a posting map
+in a term entry): it encodes the nested root and length, which is the
+hashing hook, and implements `stage_nested` to stage the nested map's new
+nodes, which is the staging hook.
 
 ## Staging and commits
 
-`MerkleMap::stage(sink)` walks from the root and records `(id, encoding)`
-for every node built in memory that must be an object: the root, whatever
-its size, and every other node of 32 bytes or more. Inline nodes are never
-recorded (they are part of their parent's bytes). The walk stops at stored
-links and at `from_store` nodes. Its invariant: a `from_store` node's bytes
-are committed in the map's space, as an object or inside an ancestor's
-object, and updates never place a loaded node into a new version except as
-the unchanged inline child of a rebuilt node or through its original stored
-link. For each leaf of a new node the walk calls `TrieValue::stage_nested`
-(same space); `stage_with` hands the values to a closure instead, for nested
-maps in another space. The host gives each space its own sink, and a sink
-keeps each id once. Staging hashes whatever is not hashed yet and reads
-nothing.
+`MerkleMap::stage(sink)` walks from the root and records `(id, bytes)` for
+every node built in memory that must be an object (the root, whatever its
+size, and every other node of 32 bytes or more) and for every value object
+built in memory. Inline nodes are never recorded (they are part of their
+parent's bytes). The walk stops at stored links and at `from_store` nodes,
+and skips values held by the id of a committed object. Its invariant: a
+`from_store` node's bytes are committed in the map's space, as an object or
+inside an ancestor's object, and updates never place a loaded node into a
+new version except as the unchanged inline child of a rebuilt node or
+through its original stored link. For each value of a new bucket (inline or
+in a new value object) the walk calls `TrieValue::stage_nested` (same
+space); `stage_with` hands the values to a closure instead, for nested maps
+in another space. The host gives each space its own sink, and a sink keeps
+each id once. Staging hashes whatever is not hashed yet and reads nothing.
 
 The walk does **not** stop at a new node whose id the sink already holds.
-Maps with different value types share a space (the planned raw, keys,
-rows, postings and terms maps of a namespace all do), and a leaf of one
-can be byte-identical to a leaf of another whose value names a nested map:
-the same bytes are a plain value in one map and a posting root and length
-in the other. An equal id therefore does not mean that the nested maps
-below were staged, and skipping the subtree could commit a leaf whose
-nested map is missing. So the walk visits every new node reachable from
-the root and every new leaf value, whatever the sink has seen; the sink
-deduplicates only what it keeps. Its work is the number of new nodes
-reachable from the root, which the updates since the last commit created.
+Maps with different value types share a space (the raw, keys, rows,
+postings and terms maps of a namespace all do), and a bucket of one can be
+byte-identical to a bucket of another whose values name nested maps: the
+same bytes are plain values in one map and posting roots and lengths in the
+other. An equal id therefore does not mean that the nested maps below were
+staged, and skipping the subtree could commit a bucket whose nested maps
+are missing. So the walk visits every new node reachable from the root and
+every value of a new bucket, whatever the sink has seen; the sink
+deduplicates only what it keeps. Its work is the number of new objects
+reachable from the root, which the updates since the last commit created,
+plus the entries of the new buckets.
+
+`preflight_with` checks the size bound of every new node and new value
+object against the object ceiling before anything is encoded or hashed,
+and `try_stage_with` stops at the first sink, budget or nested failure; new
+nodes and new value objects both spend the `StageBudget`.
 
 After the staged objects are committed, `to_stored()` gives a handle whose
 root is a `Stored` link, so the in-memory nodes can be dropped and later
 staging starts empty.
 
-Evidence (`tests/store.rs`): the staged ids of a map equal the set of
-objects the independent reference construction derives (root plus nodes of
-at least 32 bytes), each once; after updates on a map reopened from its root,
-the staged ids are a subset of the new trie's objects and include every one
-the store lacks, at most `2L + 2` per update; a removal whose remaining
-sibling is a branch reuses its stored link (one object staged); nested
-posting maps are staged through the hook, identical posting maps once, and
-through `stage_with` into a second sink; a plain map and a terms map whose
-single leaves are byte-identical, staged into one sink in either order,
-stage the posting map and read back in full
-(`a_shared_sink_stages_nested_maps_whatever_was_staged_first`, which fails
-if the walk skips known ids); everything reopens and reads lazily; the old
+Evidence (`tests/it/store.rs`, `tests/it/bounded_stage.rs`): the staged
+objects of a map equal, byte for byte, the objects the reference
+construction derives (root, nodes of at least 32 bytes and value objects),
+each once; after updates on a map reopened from its root, the staged ids
+are a subset of the new trie's objects and include every one the store
+lacks; a collapse over a stored branch keeps its link (one object staged)
+and a merge loads its stored siblings; nested posting maps are staged
+through the hook, identical posting maps once, and through `stage_with`
+into a second sink; a plain map and a terms map whose single buckets are
+byte-identical, staged into one sink in either order, stage the posting
+map and read back in full; everything reopens and reads lazily; the old
 root stays readable.
+
+## Building from sorted input
+
+`SortedTrieBuilder` emits the same objects as the persistent map from
+strictly increasing, prefix-free encoded keys and nonempty encoded values,
+with bounded memory. It emits a value object when its entry is pushed, and
+a node once its shape is decided: when the entries below its position are
+complete (the next key leaves the position), or, for a bucket below a
+branch, once that branch is known to weigh more than `W` counting its open
+part (then nothing can merge it again). Until then it holds the entries of
+subtrees that may still become one bucket: at most `W` bytes of weight,
+plus the last entry. Beyond them it keeps the previous key, a reusable
+encoding buffer and the branches on the rightmost path (sixteen sealed
+references or held subtrees each). A completed branch whose entries weigh
+at most `W` becomes one bucket of its children's entries, positioned
+wherever its parent puts it. Invalid input is rejected before the builder
+or the sink changes; a sink failure poisons the builder.
+
+Evidence (`tests/it/sorted.rs`, `src/sorted.rs` unit tests): for random
+streams (keys up to 80 escaped bytes, values of 1 to 200 bytes, repeated
+values), RLP boundary sizes, long shared prefixes around the threshold and
+inline roots, branches and buckets, the builder's root and objects equal
+both the persistent map's staging and the reference construction, byte for
+byte, and the result reopens, iterates and proves; over 100,000 `u64` keys
+the builder never holds more than `W` plus one entry of weight and retains
+under 48 KiB.
 
 ## Proofs
 
 A proof for key `k` in one map is the root node followed by every
-hash-referenced node on `k`'s path, in path order. Inline nodes travel inside
-their parent. The same form proves inclusion (the path ends at `k`'s leaf)
-and absence (it ends at a leaf or extension diverging from `k`, or at a
-branch whose slot for `k` is empty). The empty map's proof is empty.
-`MerkleMap::proof` yields the nodes lazily, one per `next`, so a host can
-charge each node before it is produced and stop without further work
-(the engine's proof generators charge `ProofNode` and `ProofByte` per node;
+hash-referenced node on `k`'s path, in path order, and, when `k` is present
+with a value held by hash, its value object as the last item. Inline nodes
+travel inside their parent. The path ends at the bucket `k` belongs to
+(inclusion when one of its entries is `k`, absence when none is), at an
+extension diverging from `k`, at a branch whose slot for `k` is empty, or
+at a branch `k` ends at. The empty map's proof is empty.
+`MerkleMap::proof` yields the items lazily, one per `next`, so a host can
+charge each item before it is produced and stop without further work
+(the engine's proof generators charge `ProofNode` and `ProofByte` per item;
 see [proof charges](eq-proof-charges.md)).
 
 ### The strict verifier
@@ -345,108 +533,138 @@ see [proof charges](eq-proof-charges.md)).
 `walk(root, key, nodes) -> Result<Option<Vec<u8>>, ProofError>` returns the
 value the proof establishes; it never takes a claimed value. It enforces:
 
-1. empty map ⇔ `root == EMPTY_ROOT_HASH` and no nodes (nodes with the empty
+1. empty map ⇔ `root == EMPTY_ROOT_HASH` and no items (items with the empty
    root are rejected, although `keccak256(0x80)` is the empty root);
 2. `keccak256(nodes[0]) == root`, whatever the node's length;
 3. every later node is at least 32 bytes and hashes to the 33-byte reference
    the walk reached along the key's nibbles; inline children are decoded in
    place;
-4. the terminal is a leaf whose path equals the remaining key (inclusion), a
-   leaf or extension diverging from it (including a path the key ends
-   inside, or a leaf path the key extends), an empty branch slot, or a
-   branch the key ends at (`KeyEndsAtBranch`) (absence); nothing may follow
-   it (`TrailingNodes`);
-5. a hash reference reached with key nibbles left and no next node is
-   `Incomplete`, never absence;
-6. every node decodes strictly; an extension's child must be a branch; a
-   leaf's key must end on a byte boundary.
+4. the terminal is a bucket (inclusion when an entry's key is the key,
+   else absence), an extension diverging from the key (including a path the
+   key ends inside), an empty branch slot, or a branch the key ends at
+   (`KeyEndsAtBranch`) (absence); nothing may follow it (`TrailingNodes`),
+   except, for an included value held by hash, exactly one value object
+   that hashes to the bucket's reference and is an RLP string of more than
+   64 bytes;
+5. a hash reference reached with key nibbles left, or an included value
+   held by hash, with no next item is `Incomplete`, never absence, and the
+   bucket's hash of the value is never returned as the value;
+6. every node decodes strictly ([Strict decoding](#strict-decoding)); an
+   extension's child must be a branch; every key of the terminal bucket
+   ends on a byte boundary, the bucket weighs at most `W` at its depth when
+   it has several entries, and every node weighs less than the branch above
+   it.
 
-Missing, extra, duplicated, reordered and separately supplied inline nodes
+Missing, extra, duplicated, reordered and separately supplied inline items
 therefore all fail. The walk is iterative, allocates in proportion to its
-input and never panics.
+input and never panics. `inspect_path` runs the same walk and returns its
+trace (`PathNode`: kind, source, depth, path, children, a branch's weight,
+a bucket's entries).
 
 Any byte string can be queried. Branches hold no values, so a key that is
 prefix-related to a stored key (it ends inside a path or at a branch, or
-extends a leaf's key) is proven absent, which is the truth; it can never be
+extends a stored key) is proven absent, which is the truth; it can never be
 proven included. A verifier composing proofs encodes the key itself, with
 the map's `TrieKey`, before calling `walk`. Evidence:
-`prefix_related_keys_are_proven_absent_never_included` in `tests/proofs.rs`
-and `tests/variable_keys.rs`.
+`prefix_related_keys_are_proven_absent_never_included` in `tests/it/proofs.rs`
+and `tests/it/variable_keys.rs`.
 
 ### Complete intervals
 
 `MerkleMap::interval_proof(&KeyRange)` emits a complete witness for an
 interval of raw encoded byte strings, each end `Included`, `Excluded` or
-`Unbounded` (`KeyRange::prefix(p)` is `[p, prefix_successor(p))`).
-`walk_interval(root, &range, nodes, IntervalLimits { max_entries,
-max_key_len })` verifies it and returns every entry in the interval. Both
-open exactly the children for which `KeyRange::may_hold(prefix)` holds: a
-subtree whose keys all extend the nibble path `prefix` is skipped only when
-`prefix` differs from the lower endpoint at a nibble where it is smaller, or
-its smallest completion (`prefix`, plus a zero nibble when it ends inside a
-byte) is above the upper endpoint (or equal to an excluded one). No
-fixed-width zero/`ff` completion is used. An empty interval (`lower >
-upper`, or equal endpoints with either excluded) has an empty witness. A
-missing intersecting child, an extra node, more than `max_entries` entries,
-or a key/path beyond `max_key_len` fails the whole walk; a limit never
-yields a truncated successful result. For the fixed-width closed intervals
-the engine used before, this rule opens exactly the children the old
-prefix comparison opened, so those witnesses are byte-identical.
+`Unbounded` (`KeyRange::prefix(p)` is `[p, prefix_successor(p))`): every
+node that can hold a key of the interval, in depth-first key order, buckets
+whole, each bucket followed by the value objects of its entries in the
+interval whose values are held by hash, in key order (entries outside the
+interval need none). `walk_interval(root, &range, nodes, IntervalLimits {
+max_entries, max_key_len })` verifies it and returns every entry in the
+interval. Both open exactly the children for which
+`KeyRange::may_hold(prefix)` holds: a subtree whose keys all extend the
+nibble path `prefix` is skipped only when `prefix` differs from the lower
+endpoint at a nibble where it is smaller, or its smallest completion
+(`prefix`, plus a zero nibble when it ends inside a byte) is above the upper
+endpoint (or equal to an excluded one). An empty interval (`lower > upper`,
+or equal endpoints with either excluded) has an empty witness. A missing
+intersecting child or value object, an extra item, more than `max_entries`
+entries, or a key/path beyond `max_key_len` fails the whole walk; a limit
+never yields a truncated successful result. Every node is checked as `walk`
+checks the nodes of a path. `inspect_interval` returns the trace: every
+visited node, its child decisions and every entry of every visited bucket
+(key, inline value or value read from its object, whether it is in the
+interval); the trace's nodes and entries together are limited to
+`MAX_INTERVAL_TRACE_NODES`.
 
 ### Why `alloy_trie::proof::verify_proof` is not the verifier
 
-`verify_proof(root, key, expected, proof)` compares a caller-claimed value
-with what it read at the end of the proof, and treats "the proof ended
-before the key's path did" as a value of `None`. The tests run alloy's own
-verifier to show three forgeries it accepts, each rejected by `walk`:
-
-| Forgery | alloy `verify_proof` | `walk` |
-| --- | --- | --- |
-| An inclusion proof truncated after any node, claimed as absence | `Ok(())` for every cut of 40 proofs | `Incomplete` |
-| A node `F` appended after the leaf whose stored value is `0xa0 ‖ keccak256(F)` (or `F` itself, if under 32 bytes), with `F` a leaf carrying a forged value | `Ok(())` for the forged value | `TrailingNodes` |
-| A proof cut after the last branch, claiming the leaf's hash reference as the value | `Ok(())` | `Incomplete` |
-
-It also rejects honest proofs whose root node is shorter than 32 bytes
-(single-entry maps), and cannot take keys longer than 32 bytes. It is used
-only as a cross-check on honest proofs whose root node is at least 32 bytes
-and whose keys are at most 32 bytes, where it agrees with `walk`.
+`alloy_trie`'s verifier walks Ethereum tries and reads no bucket, so it
+cannot verify these proofs at all. Its rules are also lenient in ways this
+crate's verifier must not be: it compares a caller-claimed value with what
+it read, treats "the proof ended before the key's path did" as a value of
+`None`, and accepts a node supplied after a leaf whose value is that node's
+reference. The corresponding forgeries are cases `walk` rejects
+(`tests/it/proofs.rs`): every truncation of an inclusion proof, including
+the one that drops only the value object, is `Incomplete`; an item after
+the terminal (a node whose reference is the stored value, or a value object
+for an inline value) is `TrailingNodes`; another value object in place of
+the right one is `HashMismatch`.
 
 ## Evidence
 
 Run `cargo test -p arkiv-db-trie --offline` (all tests below also run in
-`cargo test --workspace --offline`). Oracles are independent of the crate:
-`BTreeMap` models, `alloy_trie::HashBuilder`/`ProofRetainer` (keys ≤ 32
-bytes; retained nodes under 32 bytes other than the root are dropped
-because they are inline), and the reference construction in
-`tests/support/mod.rs`, written from the yellow paper with its own RLP and
-hex-prefix code and cross-checked against `HashBuilder`. Visit counts are
-hand-derived literals from the crafted key sets.
+`cargo test --workspace --offline`). The oracles are independent of the
+crate: `BTreeMap` models, and the reference construction in
+`tests/support/mod.rs`, written from the proposal's text with its own RLP,
+hex-prefix, weight and shape code (it reads only `W` and `V` from the
+crate) and checked against encodings derived by hand. Visit counts are
+hand-derived literals from crafted key sets.
 
 | File | Establishes |
 | --- | --- |
-| `src/node.rs` (unit) | Byte equality with alloy's leaf, extension and branch encoders; long paths; strict decoding round trips; hash check on load; `from_store` inline children; rejection of noncanonical forms; 20,000 mutated inputs never panic and only canonical bytes decode; alloy's decoder panics on a 35-byte path |
+| `src/node/tests.rs` (unit) | Bucket, branch and value-object encodings by hand; extensions equal alloy's; strict decoding round trips; one test case per refusal of the decoder and of value objects; hash check on load; `object_references` tells nodes from value objects; 20,000 mutated inputs never panic and only canonical bytes decode; alloy's decoder panics on a 35-byte path |
 | `src/nibbles.rs`, `src/order.rs` (unit) | Hex-prefix vectors and rejections; escaped and shifted field vectors, `prefix_successor` |
-| `tests/map.rs` | Random histories against `BTreeMap` and the root oracles for key lengths 1–88; history independence; retained versions unchanged; depth bound reached exactly (`2L + 1`, removal `2L + 2`); empty and single-entry maps; handle validation; empty values rejected by `insert` before any visit or read |
-| `tests/proofs.rs` | Proofs equal `ProofRetainer` (≤ 32 bytes) and the reference (33, 88 bytes); `walk` gives the model's answer; alloy cross-check where valid; the three alloy forgeries; randomized mutations (bit flips, truncations, reordering, duplication, extra and inline nodes, wrong roots, other keys and versions) are rejected or give the honest answer; self-consistent adversarial tries and garbage never panic; old proofs verify against old roots; lazy, counted generation; prefix-related keys proven absent, never included |
-| `tests/variable_keys.rs` | Variable-length prefix-free `ByteKey`s (`00`/`01`/`ff`-heavy, the empty key, maximum length) against a byte-ordered `BTreeMap`: insert/overwrite/remove histories, lookups, typed and raw seeks, retained handles, roots equal to `HashBuilder` and the reference, insertion-order independence, point proofs equal to the reference, complete interval proofs over random inclusive/exclusive/unbounded raw endpoints and prefix runs (omissions, extras, entry and key-length limits rejected), stored reopen/walk/prove; a non-prefix-free codec rejected by `insert` without change |
-| `tests/store.rs` | Staging equals the reference object set; reopened maps read lazily with residency-independent visit counts; lazy updates load only touched paths; restaging is complete, minimal and bounded; the per-update creation bounds (`2L + 2` for an insert, `2L` for a removal) reached exactly; history readable; missing and corrupt objects and host loader errors surface as errors; caching loader; nested maps through the hook and `stage_with`, also when another value type staged a byte-identical leaf into the same sink first; hash-valid noncanonical tries rejected by the map and by `walk` |
-| `tests/encoding.rs` | Order preservation, prefix-freeness and uniqueness of the escaped, shifted and composite encodings |
+| `src/reach.rs`, `src/sorted.rs`, `src/map.rs` (unit) | The reachability walk reports every node and value object once with its kind; references followed from the root reach exactly the staged objects; the sorted builder's memory stays bounded by `W`; staged handles release their dirty nodes |
+| `tests/it/map.rs` | Random histories against `BTreeMap` and the reference for key lengths 1–600 with values held both ways; history independence; retained versions; split and merge exactly at the threshold; recursive splits; lookups visit exactly the reference's path; the path bound `2L + 1` reached with 2,048-byte keys; empty and one-bucket maps; handle validation; empty values rejected by `insert` before any visit or read |
+| `tests/it/proofs.rs` | Proofs equal the reference for key lengths 1–88; `walk` gives the model's answer; truncations, trailing items and swapped value objects rejected; randomized mutations (bit flips, truncations, reordering, duplication, extra and inline nodes, wrong roots, other keys and versions) rejected or give the honest answer; forged buckets (entries reordered, repeated, removed or added, a wrong shared path, an inline value over 64 bytes, a short value object under a matching hash) rejected under the trusted root and, where non-canonical, under the forger's root, and in interval witnesses; self-consistent adversarial tries and garbage never panic; old proofs verify against old roots; lazy, counted generation; traces of inline and hashed nodes and every terminal; prefix-related keys proven absent, never included |
+| `tests/it/variable_keys.rs` | Variable-length prefix-free `ByteKey`s (`00`/`01`/`ff`-heavy, the empty key, maximum length) against a byte-ordered `BTreeMap`: histories, lookups, typed and raw seeks, retained handles, roots and point proofs equal to the reference, complete interval proofs over random endpoints and prefix runs (omissions, extras, entry and key-length limits rejected), stored reopen/walk/prove; a non-prefix-free codec rejected by `insert` without change |
+| `tests/it/store.rs` | Staging equals the reference's objects byte for byte; reopened maps read lazily with residency-independent visit counts; lazy updates load only touched paths; restaging is complete, minimal and bounded; the per-update bounds reached exactly; collapses and merges load stored siblings; walks reach exactly the objects of their version; missing and corrupt nodes and value objects and host loader errors surface as errors; caching loader; nested maps through the hook and `stage_with`, also when another value type staged a byte-identical bucket first; hash-valid non-canonical tries (shape, depth-dependent weight, forged branch weights) rejected by the map and by `walk`; node sizes within `max_node_len` |
+| `tests/it/sorted.rs` | The streaming builder equals the persistent map and the reference, byte for byte; input errors change nothing; sink failures poison it |
+| `tests/it/interval_*.rs`, `tests/it/adversarial_bounds.rs` | Intervals against a sorted model over single buckets and branches, with inline and hashed values; traces of open, outside and empty slots, inline nodes and their supplied ancestor, extension edges, buckets with excluded entries and value-object indexes; the trace limit; hand-built malformed witnesses; `may_hold` never prunes an intersecting prefix |
+| `tests/it/bounded_stage.rs` | Preflight rejects oversized nodes and value objects and exhausted budgets before encoding; staging spends exactly the preflight's visits and stops at the first failure |
+| `tests/it/encoding.rs` | Order preservation, prefix-freeness and uniqueness of the escaped, shifted and composite encodings |
+| `tests/it/explore.rs` | The explorer reaches exactly the root-reachable nodes, selects every bucket entry by its route and reads values held by hash |
 
 ## Engine integration
 
 The engine (`crates/arkiv-db`) keeps every map in a `MerkleMap`: the
 catalog, the host map, and per namespace the raw records, key bindings,
-rows and terms, with a posting map nested in every term leaf. The key
-encodings are the table above; leaf values are canonical-codec bytes (raw
-and host values `u32 len ‖ bytes`, key bindings a `u64` record id, rows
-`RecordKey ‖ cells sorted by name`, postings `01`, term leaves `posting root
-‖ posting len`, catalog leaves `descriptor ‖ next_record ‖` four `root ‖
-len` handles). The state root is `digest("arkiv/state/v1",
+rows and terms, with a posting map nested in every term entry. The key
+encodings are the table above; values are canonical-codec bytes (raw and
+host values `u32 len ‖ bytes`, key bindings a `u64` record id, rows
+`RecordKey ‖ cells sorted by name`, postings `01`, term entries `posting
+root ‖ posting len`, catalog entries `descriptor ‖ next_record ‖` four
+`root ‖ len` handles). Catalog entries are always longer than 64 bytes and
+so are value objects; rows and raw or host values are value objects when
+they are longer than 64 bytes; key bindings, postings and term entries are
+always in their buckets. `Posting` and `NamespaceState` answer
+`encoded_len` without encoding, so an insert does not hash the maps they
+hold. The state root is `digest("arkiv/state/v1",
 encode(StateHeader { format 1, catalog root and length, next_namespace,
 pricing, host root and length }))`. The layouts are specified in
 `docs/architecture.md`; `layout.rs` unit tests show the raw and term key
 orders equal the orders the engine used before (bytewise, and
 `(name, type, existence first, value bytes)`).
+
+Garbage collection counts the edges of every object from its space and
+bytes alone (`durable/gc.rs`): an RLP list is a node (its hash children
+and the value objects it references are strict edges, its inline values
+are searched for map handles), an RLP string is a value object (its value
+is searched the same way: a catalog value names the four roots of its
+namespace). The reachability report and the GC check walk the typed maps
+with `walk_stored`, which reports nodes and value objects with their kind.
+The proof verifier bounds every node of a metadata path by
+`max_node_len(TermKey::MAX_LEN)` and allows one more item on a path for the
+value object of a value held by hash.
 
 Every map operation takes a loader naming the map's object space and kind:
 the crate's `MemoryOnly` loader for a memory engine, or an
@@ -460,9 +678,8 @@ Evidence in `crates/arkiv-db/tests`:
 - `roots.rs`: over a seeded 40-block history, every map root and the state
   root equal an independent construction over leaves built by hand from a
   model: the reference construction of this crate's `tests/support`
-  (included by path), cross-checked with `HashBuilder` for every map whose
-  keys have at most 32 bytes, and a hand-encoded `StateHeader` digested
-  with keccak256. Identical content reached by different histories has one
+  (included by path) and a hand-encoded `StateHeader` digested with
+  keccak256. Identical content reached by different histories has one
   root; old snapshots keep their roots; every logical field (owner,
   pricing, record allocator, host entry, cell value, raw value) changes the
   root.
@@ -474,40 +691,18 @@ Evidence in `crates/arkiv-db/tests`:
 - `rehash.rs`: per map, the nodes a block builds that carry a hash (every
   new map root and every new node of 32 bytes or more; computing the state
   root hashes each once, plus one state-header digest), against the
-  `RootUpdate`-charged entry writes times `2L + 2`, and the distinct objects
-  the block stages, which a commit writes. The two differ when writes of
-  one block build identical nodes, such as the one-entry posting maps of a
-  new record's terms: each is hashed, but stored once. Measured on
-  2026-09-24 (`cargo test -p arkiv-db --offline --test it rehash:: --
-  --nocapture`):
-
-  | Block | Hashed nodes | Staged objects | Allowed by the entry writes |
-  | --- | --- | --- | --- |
-  | 200 record creations in two namespaces | 510 (710 in layout 1) | 450 (650) | 438,436 |
-  | 20 mixed blocks of 2–30 operations | 26–199 | 25–192 | 866–22,206 |
-  | One key inserted on a crafted 67-node key path | 66 key-map (71 in all) | 66 key-map (71 in all) | 68 key-map (104 in all) |
-  | One key removed there, collapsing the deepest branch | 65 key-map | 65 key-map | 68 |
-  | One record added to a crafted 175-node term path | 176 term (187 in all) | 176 term (187 in all) | 660 term (800 in all) |
-
-  The crafted fixtures reach the bounds as closely as valid data allows: 66
-  record keys branch at every nibble a 33-byte key encoding can branch on
-  (the length's low nibble cannot: 0x21–0x2f exceed 32), so the spine's
-  path is 67 = `2·33 + 1` nodes and one more key rehashes 66 of them (its
-  new leaf is inline). In state layout 2 the spine term (name `a`×20, value
-  `a`×62 ‖ NUL) has an 87-byte key; 218 terms branch at 172 of its nibbles
-  (only the name terminator's low nibble and the presence byte's high nibble
-  cannot differ while the bytes before them agree), so its path is 175 nodes
-  (172 branches, two extensions and a leaf with an empty path). Adding a
-  record to the spine term rewrites its 175-node path and its existence
-  term's leaf, which hangs directly off the presence branch: 176. These are
-  logical counts; hashing time was not measured.
+  `RootUpdate`-charged entry writes times a per-update bound, and the
+  distinct objects the block stages, which a commit writes. Its fixtures
+  and figures are those of state layout 2 (crafted 67- and 175-node paths,
+  the bound `2L + 2`); they are not yet rebuilt for buckets, which the
+  chunked postings of the proposal's step 3 change again.
 
 ## Durable integration and remaining work
 
 - `DurableEngine` supplies a gated store context,
   bounded decoded-node cache, manifests, durable head and lazy historical
-  snapshots over redb. `preflight_with` checks new node/value bounds before
-  encoding/hashing; `try_stage_with` stops on work/sink failures and visits
+  snapshots over redb. `preflight_with` checks new node and value-object
+  bounds before encoding/hashing; `try_stage_with` stops on work/sink failures and visits
   nested maps synchronously. Physical batch deduplication does not skip
   nested maps of another type. Weak-reference tests establish dirty-node
   release and that stored handles retain no decoded trees after reads.
@@ -520,5 +715,5 @@ Evidence in `crates/arkiv-db/tests`:
   10,000 publications, lazy opens, cache sizes, isolation and incremental
   writes. Paths are stored unpacked (one byte per nibble) for simplicity;
   nodes are not size-optimized.
-- The reference oracle for keys over 32 bytes lives in the crate's tests;
-  the engine's tests include it by path.
+- The reference oracle lives in the crate's tests; the engine's tests
+  include it by path.

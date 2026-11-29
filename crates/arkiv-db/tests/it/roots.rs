@@ -2,17 +2,15 @@
 //!
 //! Expected roots come from a Merkle Patricia construction over leaves built
 //! by hand in this file from a `BTreeMap` model of the state (the reference
-//! of `arkiv-db-trie`'s tests, cross-checked against
-//! `alloy_trie::HashBuilder` for keys of at most 32 bytes) and a
-//! `StateHeader` encoded by hand. Nothing on the expected side calls the
-//! engine's codec, layouts or digest.
+//! of `arkiv-db-trie`'s tests) and a `StateHeader` encoded by hand. Nothing
+//! on the expected side calls the engine's codec, layouts or digest.
 //!
 //! What it does not establish: roots of states read from storage (see
 //! `storage_faults.rs`) or proofs (see `eq_proofs.rs`, `range_proofs.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::trie_support::{Rng, hash_builder_root, reference};
+use crate::trie_support::{Rng, reference};
 use alloy_primitives::{B256, keccak256};
 use arkiv_db::{
     Branch, Cell, CellName, Effect, Engine, NamespaceRoots, OwnerId, PriceSchedule,
@@ -202,18 +200,9 @@ fn term_key(name: &str, tag: u8, value: Option<&[u8]>) -> Vec<u8> {
     key
 }
 
-/// The root of a map, from the reference construction; for keys of at most
-/// 32 bytes also checked against `HashBuilder`.
+/// The root of a map, from the reference construction.
 fn root(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> B256 {
-    let expected = reference::root(entries);
-    if entries.keys().all(|key| key.len() <= 32) {
-        assert_eq!(
-            hash_builder_root(entries),
-            expected,
-            "reference vs HashBuilder"
-        );
-    }
-    expected
+    reference::root(entries)
 }
 
 /// `root ‖ len u64`.

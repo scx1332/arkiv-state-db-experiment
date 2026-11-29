@@ -1,21 +1,24 @@
-//! Streaming construction from an already sorted sequence of encoded leaves.
+//! Streaming construction from an already sorted sequence of encoded entries.
 
 use std::{fmt, marker::PhantomData};
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{B256, keccak256};
 use alloy_trie::nodes::RlpNode;
 
 use crate::{
     EMPTY_ROOT_HASH, ObjectId, TrieKey, TryObjectSink, nibbles,
-    node::{encode_branch, encode_extension, encode_leaf},
+    node::{
+        BUCKET_WEIGHT, INLINE_VALUE_MAX, RawValue, encode_branch, encode_bucket, encode_entry,
+        encode_extension, encode_value_object, entry_weight, stored_len,
+    },
 };
 
-/// An invalid sorted input, or a failure while emitting a completed node.
+/// An invalid sorted input, or a failure while emitting a completed object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortedTrieError<E> {
     /// The supplied key exceeds the key type's encoded-length bound.
     KeyTooLong { len: usize, max: usize },
-    /// Leaf values must have nonempty encodings.
+    /// Values must have nonempty encodings.
     EmptyValue,
     /// Keys must increase strictly; duplicates are rejected as well.
     OutOfOrder,
@@ -54,39 +57,90 @@ impl<E: std::error::Error + 'static> std::error::Error for SortedTrieError<E> {
     }
 }
 
-/// A partially completed branch on the rightmost key's path. Its children
-/// contain only inline encodings or hashes, never retained subtrees.
+/// An entry the builder still holds: its whole key in nibbles, its value
+/// (inline, or the id of its value object, already emitted) and its weight.
+#[derive(Debug)]
+struct Held {
+    key: Vec<u8>,
+    value: Value,
+    weight: u64,
+}
+
+#[derive(Debug)]
+enum Value {
+    Inline(Vec<u8>),
+    Hash(B256),
+}
+
+impl Value {
+    fn raw(&self) -> RawValue<'_> {
+        match self {
+            Self::Inline(bytes) => RawValue::Inline(bytes),
+            Self::Hash(id) => RawValue::Hash(*id),
+        }
+    }
+}
+
+/// A complete subtree: its entries, while they may still end up in a bucket
+/// (the subtree weighs at most `W` or is one entry), or the reference to the
+/// node it was sealed into.
+#[derive(Debug)]
+enum Sealed {
+    Entries(Vec<Held>),
+    Node(RlpNode),
+}
+
+#[derive(Debug)]
+struct Child {
+    sealed: Sealed,
+    weight: u64,
+}
+
+/// A partially completed branch on the rightmost key's path: the depth of
+/// its nibble, its completed children, their weight, and whether its whole
+/// subtree (the open part included) is known to weigh more than `W`, which
+/// makes it a branch for good.
 #[derive(Debug)]
 struct Branch {
     depth: usize,
-    children: [Option<RlpNode>; 16],
+    children: [Option<Child>; 16],
+    weight: u64,
+    heavy: bool,
 }
 
-/// Builds the same canonical trie as [`crate::MerkleMap`] from sorted leaves.
+/// Builds the same canonical trie as [`crate::MerkleMap`] from sorted entries.
 ///
 /// Input consists of encoded, strictly increasing, prefix-free keys of at most
 /// `K::MAX_LEN` bytes and nonempty encoded values. This builder does not invoke
 /// either codec's decoder or stage maps referenced by encoded values: callers
 /// validate their encodings and emit nested maps separately.
 ///
-/// Completed subtrees are emitted immediately through a [`TryObjectSink`].
-/// Only a previous key/value, a reusable node encoding buffer, and the branches
-/// on the rightmost path remain in memory. Each branch holds at most sixteen
-/// child references of at most 33 bytes. Memory therefore depends on the
-/// longest allowed key and largest leaf, not the number of entries. No
-/// recursion or whole-trie node set is used. The sink owns deduplication and
-/// any storage buffering.
+/// Completed objects are emitted through a [`TryObjectSink`] as soon as their
+/// shape is decided: a value of more than
+/// [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX) bytes when it is pushed (as
+/// its value object), and a node once the entries below its position are
+/// complete, or, for a bucket below a branch, once that branch is known to
+/// weigh more than [`BUCKET_WEIGHT`](crate::BUCKET_WEIGHT). Until then the
+/// builder holds the entries of subtrees that may still become one bucket;
+/// they weigh at most `W` in all, plus the last entry. Beyond them only the
+/// previous key, a reusable encoding buffer, and the branches on the
+/// rightmost path (sixteen child references or held subtrees each) remain in
+/// memory. Memory therefore depends on `W`, the longest allowed key and the
+/// largest value, not the number of entries. No recursion or whole-trie node
+/// set is used. The sink owns deduplication and any storage buffering.
 ///
-/// All objects of at least 32 bytes are emitted, and [`finish`](Self::finish)
-/// also emits an inline root as its own object. Invalid input is rejected
-/// before changing the builder or sink. A sink failure stops immediately and
-/// poisons the builder; previously emitted objects may remain unreferenced.
-/// Publishing the returned root belongs to the caller's atomic storage
-/// protocol, after `finish` succeeds.
+/// All objects of at least 32 bytes and all value objects are emitted, and
+/// [`finish`](Self::finish) also emits an inline root as its own object.
+/// Invalid input is rejected before changing the builder or sink. A sink
+/// failure stops immediately and poisons the builder; previously emitted
+/// objects may remain unreferenced. Publishing the returned root belongs to
+/// the caller's atomic storage protocol, after `finish` succeeds.
 #[derive(Debug)]
 pub struct SortedTrieBuilder<K> {
+    /// The nibbles of the last accepted key.
     previous: Vec<u8>,
-    value: Vec<u8>,
+    /// The last accepted entry, not yet in a branch.
+    pending: Option<Held>,
     branches: Vec<Branch>,
     encoding: Vec<u8>,
     len: u64,
@@ -105,7 +159,7 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
     pub const fn new() -> Self {
         Self {
             previous: Vec::new(),
-            value: Vec::new(),
+            pending: None,
             branches: Vec::new(),
             encoding: Vec::new(),
             len: 0,
@@ -114,17 +168,18 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         }
     }
 
-    /// Number of successfully accepted leaves.
+    /// Number of successfully accepted entries.
     pub const fn len(&self) -> u64 {
         self.len
     }
 
-    /// Whether no leaves have been accepted.
+    /// Whether no entries have been accepted.
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Accepts the next encoded leaf, emitting subtrees it completes.
+    /// Accepts the next encoded entry, emitting its value object (when the
+    /// value is held by hash) and the objects it completes.
     ///
     /// The sink must address the same object space on every call, including
     /// `finish`. Changing a sink's transaction/buffer is fine provided earlier
@@ -152,39 +207,59 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
             .checked_add(1)
             .ok_or(SortedTrieError::LengthOverflow)?;
         let next = nibbles::unpack(encoded_key);
+        let mut common = None;
         if self.len != 0 {
-            let common = nibbles::common_prefix(&self.previous, &next);
-            if common == self.previous.len().min(next.len()) {
+            let shared = nibbles::common_prefix(&self.previous, &next);
+            if shared == self.previous.len().min(next.len()) {
                 return Err(if self.previous.len() == next.len() {
                     SortedTrieError::OutOfOrder
                 } else {
                     SortedTrieError::KeyNotPrefixFree
                 });
             }
-            if next[common] < self.previous[common] {
+            if next[shared] < self.previous[shared] {
                 return Err(SortedTrieError::OutOfOrder);
             }
+            common = Some(shared);
+        }
 
-            // The next key seals the previous leaf and every deeper branch.
-            // Set the poison flag before mutating the frontier or sink.
-            self.failed = true;
+        // Set the poison flag before mutating the frontier or sink.
+        self.failed = true;
+        if let Some(common) = common {
+            // The next key completes the previous entry's subtree below the
+            // nibble where the two keys part.
             let child = self.seal_down_to(common + 1, sink)?;
             if self.branches.last().is_none_or(|b| b.depth < common) {
                 self.branches.push(Branch {
                     depth: common,
                     children: std::array::from_fn(|_| None),
+                    weight: 0,
+                    heavy: false,
                 });
             }
-            let branch = self.branches.last_mut().expect("common branch exists");
-            let slot = &mut branch.children[self.previous[common] as usize];
-            debug_assert!(slot.is_none());
-            *slot = Some(child);
-            self.failed = false;
+            let slot = usize::from(self.previous[common]);
+            self.attach(slot, child, sink)?;
         }
+        let value = if encoded_value.len() > INLINE_VALUE_MAX {
+            self.encoding.clear();
+            encode_value_object(encoded_value, &mut self.encoding);
+            let id = keccak256(&self.encoding);
+            sink.record(id, &self.encoding)
+                .map_err(SortedTrieError::Sink)?;
+            Value::Hash(id)
+        } else {
+            Value::Inline(encoded_value.to_vec())
+        };
+        let weight = entry_weight(next.len(), stored_len(encoded_value.len()));
+        self.pending = Some(Held {
+            key: next.clone(),
+            value,
+            weight,
+        });
         self.previous = next;
-        self.value.clear();
-        self.value.extend_from_slice(encoded_value);
+        self.mark_heavy(sink)?;
         self.len = len;
+        self.failed = false;
         Ok(())
     }
 
@@ -201,11 +276,12 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
             return Ok((EMPTY_ROOT_HASH, 0));
         }
         let child = self.seal_down_to(0, sink)?;
-        let root = match child.as_hash() {
+        let root = self.seal(child, 0, sink)?;
+        let root = match root.as_hash() {
             Some(id) => id, // Already emitted by `emit`.
             None => {
-                let id = keccak256(child.as_ref());
-                sink.record(id, child.as_ref())
+                let id = keccak256(root.as_ref());
+                sink.record(id, root.as_ref())
                     .map_err(SortedTrieError::Sink)?;
                 id
             }
@@ -213,64 +289,181 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         Ok((root, self.len))
     }
 
-    /// Seals the previous leaf and every branch at depth `floor` or below
-    /// it, returning the reference to the topmost sealed node.
+    /// Completes the subtree of the pending entry and of every branch at
+    /// depth `floor` or below, returning the topmost of them, positioned at
+    /// `floor` or at the depth below the branch that will hold it.
     fn seal_down_to<S: TryObjectSink + ?Sized>(
         &mut self,
         floor: usize,
         sink: &mut S,
-    ) -> Result<RlpNode, SortedTrieError<S::Error>> {
-        let start = |branches: &[Branch]| {
-            branches
-                .last()
-                .map_or(floor, |branch| (branch.depth + 1).max(floor))
+    ) -> Result<Child, SortedTrieError<S::Error>> {
+        let pending = self
+            .pending
+            .take()
+            .expect("an entry is pending after the first push");
+        let mut child = Child {
+            weight: pending.weight,
+            sealed: Sealed::Entries(vec![pending]),
         };
-        let mut child = self.seal_leaf(start(&self.branches), sink)?;
-        while let Some(branch) = self.branches.pop_if(|branch| branch.depth >= floor) {
-            let depth = branch.depth;
-            child = self.seal_branch(branch, child, sink)?;
-            child = self.seal_extension(start(&self.branches), depth, child, sink)?;
+        while let Some(mut branch) = self.branches.pop_if(|branch| branch.depth >= floor) {
+            let start = self
+                .branches
+                .last()
+                .map_or(floor, |above| (above.depth + 1).max(floor));
+            let slot = usize::from(self.previous[branch.depth]);
+            debug_assert!(branch.children[slot].is_none());
+            branch.weight += child.weight;
+            branch.children[slot] = Some(child);
+            child = self.seal_branch(branch, start, sink)?;
         }
         Ok(child)
     }
 
-    fn seal_leaf<S: TryObjectSink + ?Sized>(
+    /// Adds a completed child to the deepest branch, sealing it into a node
+    /// at once when that branch is known to be a branch for good.
+    fn attach<S: TryObjectSink + ?Sized>(
         &mut self,
-        start: usize,
+        slot: usize,
+        child: Child,
         sink: &mut S,
-    ) -> Result<RlpNode, SortedTrieError<S::Error>> {
-        self.encoding.clear();
-        encode_leaf(&self.previous[start..], &self.value, &mut self.encoding);
-        self.emit(sink)
+    ) -> Result<(), SortedTrieError<S::Error>> {
+        let (depth, heavy) = {
+            let branch = self.branches.last_mut().expect("the common branch exists");
+            debug_assert!(branch.children[slot].is_none());
+            branch.weight += child.weight;
+            (branch.depth, branch.heavy)
+        };
+        let child = if heavy {
+            self.sealed(child, depth + 1, sink)?
+        } else {
+            child
+        };
+        self.branches
+            .last_mut()
+            .expect("the common branch exists")
+            .children[slot] = Some(child);
+        Ok(())
     }
 
+    /// Marks every branch whose subtree, its open part counted, now weighs
+    /// more than `W` (a branch for good), and seals the subtrees it holds as
+    /// entries into buckets. Such branches form the top of the stack, so the
+    /// walk up stops at the first branch already marked.
+    fn mark_heavy<S: TryObjectSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), SortedTrieError<S::Error>> {
+        let mut weight = self.pending.as_ref().map_or(0, |pending| pending.weight);
+        for index in (0..self.branches.len()).rev() {
+            weight += self.branches[index].weight;
+            if weight <= BUCKET_WEIGHT {
+                continue;
+            }
+            if self.branches[index].heavy {
+                break;
+            }
+            self.branches[index].heavy = true;
+            let depth = self.branches[index].depth;
+            for slot in 0..16 {
+                if let Some(child) = self.branches[index].children[slot].take() {
+                    let child = self.sealed(child, depth + 1, sink)?;
+                    self.branches[index].children[slot] = Some(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seals a completed branch whose subtree starts at nibble `start`: one
+    /// bucket of all its entries when they weigh at most `W` (its children
+    /// then weigh less and are all still held); otherwise the branch, its
+    /// children sealed into nodes, below an extension over the nibbles from
+    /// `start` to the branch's own.
     fn seal_branch<S: TryObjectSink + ?Sized>(
         &mut self,
-        mut branch: Branch,
-        child: RlpNode,
+        branch: Branch,
+        start: usize,
         sink: &mut S,
-    ) -> Result<RlpNode, SortedTrieError<S::Error>> {
-        let slot = &mut branch.children[self.previous[branch.depth] as usize];
-        debug_assert!(slot.is_none());
-        *slot = Some(child);
-        debug_assert!(branch.children.iter().flatten().count() >= 2);
+    ) -> Result<Child, SortedTrieError<S::Error>> {
+        let Branch {
+            depth,
+            children,
+            weight,
+            ..
+        } = branch;
+        let held = children.iter().flatten().all(|child| match child.sealed {
+            Sealed::Entries(_) => true,
+            Sealed::Node(_) => false,
+        });
+        debug_assert!(weight > BUCKET_WEIGHT || held);
+        if weight <= BUCKET_WEIGHT && held {
+            let mut entries = Vec::new();
+            for child in children.into_iter().flatten() {
+                if let Sealed::Entries(child) = child.sealed {
+                    entries.extend(child);
+                }
+            }
+            return Ok(Child {
+                sealed: Sealed::Entries(entries),
+                weight,
+            });
+        }
+        let mut references: [Option<RlpNode>; 16] = std::array::from_fn(|_| None);
+        for (slot, child) in children.into_iter().enumerate() {
+            if let Some(child) = child {
+                references[slot] = Some(self.seal(child, depth + 1, sink)?);
+            }
+        }
+        debug_assert!(references.iter().flatten().count() >= 2);
         self.encoding.clear();
-        encode_branch(&branch.children, &mut self.encoding);
-        self.emit(sink)
+        encode_branch(&references, weight, &mut self.encoding);
+        let mut reference = self.emit(sink)?;
+        if start < depth {
+            self.encoding.clear();
+            encode_extension(&self.previous[start..depth], &reference, &mut self.encoding);
+            reference = self.emit(sink)?;
+        }
+        Ok(Child {
+            sealed: Sealed::Node(reference),
+            weight,
+        })
     }
 
-    fn seal_extension<S: TryObjectSink + ?Sized>(
+    /// `child`, with held entries sealed into a bucket at nibble `depth`.
+    fn sealed<S: TryObjectSink + ?Sized>(
         &mut self,
-        start: usize,
-        end: usize,
-        child: RlpNode,
+        child: Child,
+        depth: usize,
+        sink: &mut S,
+    ) -> Result<Child, SortedTrieError<S::Error>> {
+        let weight = child.weight;
+        Ok(Child {
+            sealed: Sealed::Node(self.seal(child, depth, sink)?),
+            weight,
+        })
+    }
+
+    /// Seals a completed subtree positioned at nibble `depth` into a node:
+    /// held entries become one bucket over their longest common prefix; a
+    /// sealed node is returned as is.
+    fn seal<S: TryObjectSink + ?Sized>(
+        &mut self,
+        child: Child,
+        depth: usize,
         sink: &mut S,
     ) -> Result<RlpNode, SortedTrieError<S::Error>> {
-        if start == end {
-            return Ok(child);
+        let entries = match child.sealed {
+            Sealed::Node(reference) => return Ok(reference),
+            Sealed::Entries(entries) => entries,
+        };
+        let (first, last) = (&entries[0].key, &entries[entries.len() - 1].key);
+        let at = depth + nibbles::common_prefix(&first[depth..], &last[depth..]);
+        let mut payload = Vec::new();
+        for entry in &entries {
+            encode_entry(&entry.key[at..], entry.value.raw(), &mut payload);
         }
         self.encoding.clear();
-        encode_extension(&self.previous[start..end], &child, &mut self.encoding);
+        encode_bucket(&first[depth..at], &payload, &mut self.encoding);
         self.emit(sink)
     }
 
@@ -289,8 +482,8 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Branch, SortedTrieBuilder, SortedTrieError};
-    use crate::{ObjectId, StageError, TryObjectSink};
+    use super::{Branch, Held, Sealed, SortedTrieBuilder, SortedTrieError, Value};
+    use crate::{BUCKET_WEIGHT, ObjectId, StageError, TryObjectSink};
 
     #[derive(Default)]
     struct Discard {
@@ -306,15 +499,40 @@ mod tests {
         }
     }
 
-    fn retained<K>(builder: &SortedTrieBuilder<K>) -> usize {
-        builder.previous.capacity()
-            + builder.value.capacity()
+    fn held_bytes(held: &Held) -> usize {
+        std::mem::size_of::<Held>()
+            + held.key.capacity()
+            + match &held.value {
+                Value::Inline(bytes) => bytes.capacity(),
+                Value::Hash(_) => 0,
+            }
+    }
+
+    /// Heap and frame bytes the builder retains, held entries included, and
+    /// the weight of the entries it holds.
+    fn retained<K>(builder: &SortedTrieBuilder<K>) -> (usize, u64) {
+        let mut bytes = builder.previous.capacity()
             + builder.encoding.capacity()
-            + builder.branches.capacity() * std::mem::size_of::<Branch>()
+            + builder.branches.capacity() * std::mem::size_of::<Branch>();
+        let mut weight = 0;
+        let mut held: Vec<&Held> = builder.pending.iter().collect();
+        for branch in &builder.branches {
+            for child in branch.children.iter().flatten() {
+                if let Sealed::Entries(entries) = &child.sealed {
+                    bytes += entries.capacity() * std::mem::size_of::<Held>();
+                    held.extend(entries);
+                }
+            }
+        }
+        for entry in held {
+            bytes += held_bytes(entry);
+            weight += entry.weight;
+        }
+        (bytes, weight)
     }
 
     #[test]
-    fn long_stream_retains_only_a_key_bounded_frontier() {
+    fn long_stream_retains_only_a_key_and_weight_bounded_frontier() {
         let mut builder = SortedTrieBuilder::<u64>::new();
         let mut sink = Discard::default();
         let mut maximum = 0;
@@ -323,13 +541,18 @@ mod tests {
                 .push(&index.to_be_bytes(), &[0x55; 64], &mut sink)
                 .unwrap();
             assert!(builder.branches.len() <= 16);
-            maximum = maximum.max(retained(&builder));
+            let (bytes, weight) = retained(&builder);
+            // The held entries weigh at most `W` plus the pending entry.
+            assert!(weight <= BUCKET_WEIGHT + 74, "holds {weight}");
+            maximum = maximum.max(bytes);
         }
-        // Fewer than 20 KiB, independent of the 100,000 leaves already emitted.
-        assert!(maximum < 20 * 1024, "retained {maximum} bytes");
+        // Independent of the 100,000 entries already emitted: the held
+        // entries (at most 56 of 74 bytes of weight), sixteen frames, and
+        // a bucket's encoding buffer.
+        assert!(maximum < 48 * 1024, "retained {maximum} bytes");
         assert!(
-            sink.calls >= 99_999,
-            "completed leaves must stream before finish"
+            sink.calls >= 100_000 / 56,
+            "completed buckets must stream before finish"
         );
         assert_eq!(builder.finish(&mut sink).unwrap().1, 100_000);
     }
@@ -344,8 +567,12 @@ mod tests {
             key[depth / 2] |= if depth % 2 == 0 { 0x10 } else { 0x01 };
             builder.push(&key, &[0x55; 64], &mut sink).unwrap();
             assert_eq!(builder.branches.len(), depth + 1);
+            let (_, weight) = retained(&builder);
+            // An entry weighs 128 + 64 + 2 = 194 bytes.
+            assert!(weight <= BUCKET_WEIGHT + 194, "holds {weight}");
         }
-        assert!(retained(&builder) < 256 * std::mem::size_of::<Branch>() + 2048);
+        let (bytes, _) = retained(&builder);
+        assert!(bytes < 256 * std::mem::size_of::<Branch>() + 24 * 1024);
         assert_eq!(builder.finish(&mut sink).unwrap().1, 257);
     }
 

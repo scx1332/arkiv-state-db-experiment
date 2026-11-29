@@ -44,19 +44,22 @@ pub(crate) fn join(prefix: &[u8], suffix: &[u8]) -> Box<[u8]> {
     path.into_boxed_slice()
 }
 
-/// Flag nibble of an extension path (`0x0`, or `0x1` when odd).
-const EXTENSION_FLAG: u8 = 0x00;
-/// Flag nibble of a leaf path (`0x2`, or `0x3` when odd).
-const LEAF_FLAG: u8 = 0x20;
+/// Flag nibble 0 (`0x1` when odd): an extension's path, or a bucket entry
+/// whose value is held by hash.
+const FLAG_ZERO: u8 = 0x00;
+/// Flag nibble 2 (`0x3` when odd): a bucket's shared path, or a bucket entry
+/// whose value is inline.
+const FLAG_TWO: u8 = 0x20;
 /// Added to the flag when the path has an odd number of nibbles.
 const ODD_FLAG: u8 = 0x10;
 
-/// Appends the hex-prefix (compact) encoding of `path`.
+/// Appends the hex-prefix (compact) encoding of `path` under flag 2 (`two`)
+/// or flag 0.
 ///
-/// The first byte carries the node type and parity; an odd path stores its
+/// The first byte carries the flag and parity; an odd path stores its
 /// first nibble in the low half of that byte, an even path leaves it zero.
-pub(crate) fn encode_path(path: &[u8], leaf: bool, out: &mut Vec<u8>) {
-    let flag = if leaf { LEAF_FLAG } else { EXTENSION_FLAG };
+pub(crate) fn encode_path(path: &[u8], two: bool, out: &mut Vec<u8>) {
+    let flag = if two { FLAG_TWO } else { FLAG_ZERO };
     let rest = match path.split_first() {
         Some((first, rest)) if path.len() % 2 == 1 => {
             out.push(flag | ODD_FLAG | first);
@@ -75,14 +78,15 @@ pub(crate) const fn encoded_path_len(nibbles: usize) -> usize {
     nibbles / 2 + 1
 }
 
-/// Decodes a hex-prefix encoding into its nibbles and leaf flag.
+/// Decodes a hex-prefix encoding into its nibbles and whether its flag is
+/// 2 (else 0).
 ///
 /// Rejects an empty encoding, an unknown flag and a nonzero low nibble in
 /// the first byte of an even path, so every accepted encoding is the only
 /// encoding of its path.
 pub(crate) fn decode_path(bytes: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
     let (&first, rest) = bytes.split_first().ok_or("empty node path")?;
-    let leaf = match first >> 4 {
+    let two = match first >> 4 {
         0x0 | 0x1 => false,
         0x2 | 0x3 => true,
         _ => return Err("unknown node path flag"),
@@ -94,7 +98,7 @@ pub(crate) fn decode_path(bytes: &[u8]) -> Result<(Vec<u8>, bool), &'static str>
         return Err("nonzero padding nibble in an even node path");
     }
     path.extend(unpack(rest));
-    Ok((path, leaf))
+    Ok((path, two))
 }
 
 #[cfg(test)]
@@ -121,12 +125,12 @@ mod tests {
             (&[], true, &[0x20]),
             (&[0x7], false, &[0x17]),
         ];
-        for (path, leaf, expected) in cases {
+        for (path, two, expected) in cases {
             let mut out = Vec::new();
-            encode_path(path, leaf, &mut out);
+            encode_path(path, two, &mut out);
             assert_eq!(out, expected);
             assert_eq!(out.len(), encoded_path_len(path.len()));
-            assert_eq!(decode_path(expected), Ok((path.to_vec(), leaf)));
+            assert_eq!(decode_path(expected), Ok((path.to_vec(), two)));
         }
     }
 

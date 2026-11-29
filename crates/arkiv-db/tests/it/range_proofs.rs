@@ -551,7 +551,10 @@ fn inspected_range_connects_exact_boundary_nodes_postings_and_rows() {
     assert_eq!(leaves.iter().filter(|l| l.included).count(), 2);
     assert_eq!(inspection.posting_sets.len(), 2);
     for (term, expected) in inspection.posting_sets.iter().zip([2, 3]) {
-        let leaf = interval.leaves[term.term_node_index].as_ref().unwrap();
+        let leaf = interval.leaves[term.term_node_index]
+            .iter()
+            .find(|leaf| leaf.key == term.term_key)
+            .unwrap();
         assert_eq!(leaf.value.as_ref(), Some(&term.value));
         assert_eq!(leaf.key, term.term_key);
         assert_eq!(Some(leaf.posting_root), term.posting.authenticated_root);

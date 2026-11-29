@@ -3,13 +3,13 @@
 //! Keys are [`ByteKey`]s (escaped, `00`-terminated byte strings, the empty
 //! string included) drawn from an alphabet rich in `00`, `01` and `ff`, so
 //! many keys are prefix-related as raw strings while their encodings stay
-//! prefix-free. Roots and point proofs are checked against both oracles in
-//! `support`, interval proofs against the model over arbitrary
-//! inclusive/exclusive/unbounded raw endpoints and prefix runs.
+//! prefix-free. Roots and point proofs are checked against the reference
+//! construction in `support`, interval proofs against the model over
+//! arbitrary inclusive/exclusive/unbounded raw endpoints and prefix runs.
 
 use std::{collections::BTreeMap, ops::Bound};
 
-use crate::support::{Rng, hash_builder_root, reference};
+use crate::support::{Rng, reference};
 use arkiv_db_trie::{
     IntervalLimits, KeyRange, MemoryNodeStore, MemoryOnly, MerkleMap, Probe, ProofError, Staged,
     TrieError, TrieKey, is_prefix_free,
@@ -40,8 +40,9 @@ fn random_raw(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn random_value(rng: &mut Rng) -> Vec<u8> {
-    // Short values keep nodes inline; long ones force hashed nodes.
-    let len = if rng.below(2) == 0 { 1 } else { 33 };
+    // Short values keep nodes inline; longer ones force hashed nodes, and
+    // values over 64 bytes are objects of their own.
+    let len = [1, 33, 70][rng.below(3)];
     vec![rng.below(256) as u8; len]
 }
 
@@ -65,11 +66,6 @@ fn check(map: &Map, model: &Model, rng: &mut Rng) {
         reference::root(&encoded_model),
         "reference root"
     );
-    assert_eq!(
-        map.root_hash(),
-        hash_builder_root(&encoded_model),
-        "HashBuilder root"
-    );
     let all: Vec<_> = map
         .iter(&MemoryOnly)
         .map(|entry| entry.map(|(key, value)| (key.0, value)))
@@ -84,7 +80,7 @@ fn check(map: &Map, model: &Model, rng: &mut Rng) {
                 .unwrap(),
             model.get(&raw).cloned()
         );
-        assert!(probe.nodes <= 2 * Key::MAX_LEN as u64 + 1);
+        assert!(probe.nodes <= 2 * Key::MAX_LEN as u64 + 2);
         // Typed seek.
         let from: Vec<_> = map
             .range_from(&ByteKey(raw.clone()), &MemoryOnly)
@@ -420,7 +416,7 @@ fn stored_maps_reopen_walk_and_prove_identically() {
     assert_eq!(all, model.clone().into_iter().collect::<Vec<_>>());
     let mut leaves = 0;
     reopened
-        .walk_stored::<_, TrieError>(&store, &mut |_, _| true, &mut |_| {
+        .walk_stored::<_, TrieError>(&store, &mut |_, _, _| true, &mut |_| {
             leaves += 1;
             Ok(())
         })

@@ -349,8 +349,9 @@ mod tests {
             prepare_objects: 2,
             ..Options::default()
         };
-        let (first, first_objects) = posting(1, 256);
-        let (second, second_objects) = posting(257, 256);
+        // 1,024 ids weigh 11 bytes each, more than one bucket holds.
+        let (first, first_objects) = posting(1, 1024);
+        let (second, second_objects) = posting(1025, 1024);
         stage(&source, 1, &first_objects);
         stage(&source, 1, &second_objects);
         // One slot forces distinct roots to evict each other.
@@ -452,7 +453,8 @@ mod tests {
         let source = MemoryVersionedStore::new();
         let target = MemoryVersionedStore::new();
         let options = Options::default();
-        let (map, mut objects) = posting(1, 256);
+        // 1,024 ids weigh 11 bytes each: a branch over buckets.
+        let (map, mut objects) = posting(1, 1024);
         let missing = objects
             .iter()
             .position(|(id, _)| *id != map.root_hash().0)

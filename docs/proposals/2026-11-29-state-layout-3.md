@@ -1,13 +1,23 @@
 # Proposal: state layout 3, leaf buckets and chunked postings
 
-Status: proposed 2026-11-29. Nothing is implemented. Decided by the user on
-2026-11-29: the two changes are made together, as one new state layout, and
-the mirror chain is rebuilt once on a new version. This reverses "no bitmap
-postings for now" (2026-11-27,
-[load benchmark](../golem-db-load-benchmark.md#decisions)). The numbers
-below come from a model of the layouts, not from engine code; the
-[plan](#plan) says where they get checked. The remaining choices are under
-[Open decisions](#open-decisions).
+Status: accepted 2026-11-29 and being built. Decided by the user on
+2026-11-29: the two changes are made together, as one new state layout;
+both chains (the mirror and its follower) start again from scratch on a
+new version, and compatibility with layout 2 is not needed. This reverses
+"no bitmap postings for now" (2026-11-27,
+[load benchmark](../golem-db-load-benchmark.md#decisions)).
+
+- **Built:** leaf buckets in the trie crate, with their proofs (plan steps
+  1 and 2). `docs/state-trie.md` describes them as they are.
+- **Not built yet:** chunked postings, the proof service on top of them,
+  the version bump, the measurements (steps 3 to 6).
+- The text below is the proposal as accepted, corrected where building it
+  showed it wrong; [Changes made while building](#changes-made-while-building)
+  lists the corrections.
+
+The numbers below come from a model of the layouts, not from engine code;
+the [plan](#plan) says where they get checked. The remaining choices are
+under [Open decisions](#open-decisions).
 
 ## Problem
 
@@ -47,15 +57,15 @@ map is cut into nodes and how a term holds its record ids.
 | Bottom of every map | One leaf node per entry | One **bucket** node for a subtree whose entries weigh at most 4,096 bytes |
 | Large values (rows) | Inside the leaf | An object of their own; the bucket holds the hash |
 | A term's record ids | A map of its own, one entry per id | **Containers** of 16,384 ids (a sorted list or a bitmap) under a directory |
-| Short postings | A map with its own root object | Inside the term's entry (up to about 20 ids) |
+| Short postings | A map with its own root object | Inside the term's entry (up to 7 ids) |
 | Range and equality proofs | Yes | Yes, with larger nodes at the end of each path |
 
 Expected from the model, for the load-benchmark block of 17 creates:
 
 | Records | Layout 2 objects | Layout 3 objects | Layout 2 bytes | Layout 3 bytes |
 | ---: | ---: | ---: | ---: | ---: |
-| 136,000 | 666 | 310 | 147 KiB | 188 KiB |
-| 1,000,000 | 694 | 335 | 183 KiB | 245 KiB |
+| 136,000 | 666 | 312 | 147 KiB | 182 KiB |
+| 1,000,000 | 694 | 334 | 183 KiB | 243 KiB |
 
 That is about half the objects for a quarter to a third more bytes. My
 estimate before the model was a third of the objects; it was too
@@ -88,17 +98,19 @@ for `u64` terms and 10 KiB buckets for long strings.
 
 | Node | Encoding | Change |
 | --- | --- | --- |
-| Bucket | RLP list `[hex_prefix(shared path, bucket), [rest_1, value_1, …, rest_n, value_n]]` | New; replaces the leaf |
+| Bucket | RLP list `[hex_prefix(shared path, 2), [hex_prefix(rest_1, f_1), value_1, …, hex_prefix(rest_n, f_n), value_n]]` | New; replaces the leaf |
 | Extension | `[hex_prefix(path, extension), child reference]` | None |
 | Branch | 16 child references and the subtree's weight | The 17th item, always empty in layout 2, carries the weight |
 
 - A bucket's entries are in ascending key order. The shared path is the
   longest nibble prefix its keys share below the position; `rest_i` is
   what remains of key `i`, hex-prefix encoded. A leaf is a bucket of one.
-- A value of at most 64 bytes is stored in the bucket. A larger one is an
-  object of its own, and the bucket stores its keccak256. A flag in
-  `rest_i` says which. Rows, raw records and catalog leaves are larger than
-  64 bytes; key bindings and term leaves are not.
+- A value of at most 64 bytes is stored in the bucket (`f_i` = 2). A larger
+  one is an object of its own, the value as an RLP string, and the bucket
+  stores that object's keccak256 (`f_i` = 0). Nodes are RLP lists, so the
+  first byte of a stored object tells a node from a value. Rows, raw
+  records and catalog leaves are larger than 64 bytes; key bindings and
+  term leaves are not.
 - Child references are unchanged: a node shorter than 32 bytes is inline in
   its parent, otherwise the parent holds its hash, and the object id is the
   hash.
@@ -124,7 +136,10 @@ rebuilt as today. Then, from the bottom:
 
 There is no hysteresis, because the shape may depend on the content only.
 A subtree at the threshold therefore splits and merges as entries come and
-go: at most 17 nodes each time.
+go. A split creates up to 18 nodes (an extension, a branch and 16 buckets)
+and a merge loads up to 15 siblings; with entries of unequal weight a split
+can recurse and a merge can repeat one level up. `docs/state-trie.md` has
+the bounds per update.
 
 ### Proofs
 
@@ -161,11 +176,16 @@ The directory is a layout-3 map, so the bucket rule does the rest:
 - A sparse term is one bucket: a few bytes per id, whatever chunks the ids
   fall in.
 
-A term leaf's value is `entry count (u64) ‖ 00 ‖ directory root hash`, or
-`entry count ‖ 01 ‖ directory root node` when that node is at most 55
-bytes. The second form keeps a short posting (one id is 16 bytes; 20 ids
-in one chunk fit) inside the term's entry, with no object of its own.
-The entry count stays where the planner reads it today.
+A term entry's value starts with the entry count (`u64`), where the planner
+reads it today:
+
+- **Up to 7 ids:** `entry count ‖ id_1 ‖ … ‖ id_n`, 8 bytes per id,
+  ascending. That is at most 64 bytes, so the posting is part of the term's
+  bucket: no directory and no object of its own, and the term entry is the
+  whole proof of the posting.
+- **8 ids or more:** `entry count ‖ directory root hash` (40 bytes).
+
+The count decides the form, so a set of ids still has one encoding.
 
 Equal postings are still stored once, since objects are addressed by
 content: the existence terms of attributes that every record has share
@@ -227,15 +247,16 @@ Objects per block, with the bytes in brackets:
 | Buckets alone, `W` 4,096 | 395 (190 KiB) | 458 (197 KiB) |
 | Chunked postings alone, 16,384 ids | 530 (168 KiB) | 605 (171 KiB) |
 | Both, `W` 2,048 | 320 (185 KiB) | 426 (179 KiB) |
-| **Both, `W` 4,096** | **310 (188 KiB)** | **335 (245 KiB)** |
+| Both, `W` 4,096, short postings as an embedded directory node | 310 (188 KiB) | 335 (245 KiB) |
+| **Both, `W` 4,096, short postings as up to 7 ids (adopted)** | **312 (182 KiB)** | **334 (243 KiB)** |
 | Both, `W` 8,192 | 301 (197 KiB) | 324 (279 KiB) |
 
 Layout 3 per map at 136,000 records (`W` 4,096, chunks of 16,384 ids):
 
 | Map | Layout 2 | Layout 3 |
 | --- | ---: | ---: |
-| Terms | 330 (55 KiB) | 161 (60 KiB) |
-| Postings | 234 (20 KiB) | 80 (41 KiB) |
+| Terms | 330 (55 KiB) | 160 (55 KiB) |
+| Postings | 234 (20 KiB) | 82 (41 KiB) |
 | Key bindings | 79 (25 KiB) | 45 (38 KiB) |
 | Rows | 24 (48 KiB) | 24 (49 KiB) |
 
@@ -271,13 +292,34 @@ What the model does not give:
 
 ### What is left
 
-Of the 310 objects of a layout-3 block, about 100 are branches above the
+Of the 312 objects of a layout-3 block, about 100 are branches above the
 buckets of the terms map, on the paths of values that fall at random places
 (`ref`, `owner`, `expiresAt`). A 16-way branch holds 16 hashes, so a wide
 tree needs several levels whatever the bottom looks like. Storing two or
 three levels of branches as one object removes most of these. That is a
 change to the store alone: the tree, the state root and the proofs stay as
 they are, so it can follow later without another rebuild.
+
+## Changes made while building
+
+- **Short postings hold their ids, not a directory node.** The proposal
+  put the directory's root node into the term entry when it was at most 55
+  bytes (about 20 ids of one chunk, or 3 to 4 ids of different chunks).
+  Up to 7 ids directly give the same object count in the model (312
+  against 310 per block, 334 against 335 at a million records) and need no
+  node embedded in a value, no collection edges out of term entries, and
+  no proof beyond the term entry.
+- **Value objects are RLP strings**, not the raw value, so a stored object
+  is a node or a value by its first byte and a value a user chose can
+  never be read as a node by collection.
+- **A hashed value weighs 32**, and the shared path of a one-entry bucket
+  is its whole remaining key (the model used 33 and an empty shared path;
+  neither changes its counts by more than a few objects).
+- **"At most 17 nodes" per split or merge was wrong**; see
+  [Updates](#updates).
+- **A second implementation checks the shape.**
+  `scripts/state-layout-3-vectors.py` computes roots from
+  `docs/state-trie.md` in Python, and the trie crate's tests pin them.
 
 ## What changes in the code
 

@@ -164,6 +164,33 @@ page writes (14.8 MiB) with collection off, 8,934 (36.0 MiB) with it on.
 - The table at commit 10,000: 2.1 million objects with collection on
   (1.56 GiB stored, 2.53 GiB of pages), 7.1 million without.
 
+### Which maps the objects belong to
+
+Measured 2026-11-29 on the memory engine with records of the same shape
+(eight indexed attributes, a payload field), 20 blocks of 17 creates at
+each size (`the_maps_a_load_benchmark_block_writes_to` in
+`crates/arkiv-db/tests/it/rehash.rs`, ignored by default). Objects a block
+stages, per map:
+
+| Records | All | Terms | Postings | Key bindings | Rows |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 477 | 278 (58%) | 120 (25%) | 56 (12%) | 22 (5%) |
+| 10,000 | 567 | 296 (52%) | 177 (31%) | 69 (12%) | 23 (4%) |
+| 50,000 | 593 | 308 (52%) | 182 (31%) | 80 (13%) | 23 (4%) |
+| 136,000 | 652 | 310 (48%) | 229 (35%) | 87 (13%) | 24 (4%) |
+| 170,000 | 657 | 309 (47%) | 237 (36%) | 86 (13%) | 24 (4%) |
+
+- The total at 136,000 records agrees with the store's counter in the
+  benchmark (636 at 4 GiB).
+- **The index is 83% of the objects**: a record's 16 term entries (a value
+  term and an existence term per attribute) and their postings.
+- **Key order decides the cost per entry.** Rows are keyed by the record
+  id, which grows by one, so 17 new rows share one path: 1.4 objects per
+  record. Key bindings are keyed by the record key, which is random: 5
+  objects per record.
+- In bytes the rows are the largest part (50 KiB of 149 KiB with the 1 to
+  4 KiB payloads used here), in one object per record.
+
 ## Two settings of our engine
 
 Measured with collection off. The same scenario on our engine with one

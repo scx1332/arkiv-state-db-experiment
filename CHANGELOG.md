@@ -14,6 +14,9 @@
   64 and large caches (redb 4 GiB, objects 1 GiB): the caches do not
   change the fill (392 s against 398 s; golem-db 168 s) and make range
   queries 5 to 8 times faster, to 1.4 to 1.8 times golem-db's time.
+- Which maps the tree nodes of a load-benchmark block belong to: 83% are
+  index (terms 48%, postings 35%), key bindings 13%, rows 4%
+  ([load benchmark](docs/golem-db-load-benchmark.md#which-maps-the-objects-belong-to)).
 - `golem-api`: `ArkivOptions::redb_durable_every`
   (`ARKIV_REDB_DURABLE_EVERY`), default 1. A measurement switch: the
   adapter has nothing to redo commits from after a crash.

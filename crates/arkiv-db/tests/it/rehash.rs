@@ -593,3 +593,111 @@ fn a_deep_term_path_rehashes_its_whole_path() {
     assert_eq!(measurement.allowed(MapKind::Terms), 2 * 330);
     report("a record added to the 175-node term path", &measurement);
 }
+
+/// Zipf-distributed rank below `cardinality` (weight `1 / (rank + 1)`).
+fn zipf(rng: &mut Rng, cumulative: &[f64]) -> usize {
+    let pick = (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * cumulative[cumulative.len() - 1];
+    cumulative
+        .partition_point(|sum| *sum < pick)
+        .min(cumulative.len() - 1)
+}
+
+fn zipf_table(cardinality: usize) -> Vec<f64> {
+    let mut sum = 0.0;
+    (0..cardinality)
+        .map(|rank| {
+            sum += 1.0 / (rank as f64 + 1.0);
+            sum
+        })
+        .collect()
+}
+
+/// A diagnostic, not a requirement: which maps the nodes of a block of 17
+/// creates belong to, for records shaped like golem-db's `arkiv.toml` load
+/// scenario (eight indexed attributes and a payload), at growing state
+/// sizes. Run with
+/// `cargo test -p arkiv-db --release --test it rehash::the_maps -- --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic: prints the nodes per map of a load-benchmark block"]
+fn the_maps_a_load_benchmark_block_writes_to() {
+    let mut chain = Chain::new();
+    chain.block(&[write(create_namespace("alpha"))]);
+    let mut rng = Rng(6);
+    let (project, wide) = (zipf_table(50), zipf_table(10_000));
+    let mut next = 0u64;
+    let mut record = |rng: &mut Rng| {
+        next += 1;
+        let text = |prefix: &str, rank: usize, len: usize| {
+            Value::str(&format!(
+                "{prefix}{rank:0width$}",
+                width = len - prefix.len()
+            ))
+        };
+        let payload = rng.some_bytes(1024, 3072);
+        create(
+            1,
+            &rng.bytes(32),
+            vec![
+                ("project", attr(text("p", zipf(rng, &project), 16))),
+                ("entityType", attr(text("t", rng.below(10), 12))),
+                ("id", attr(text("i", next as usize, 36))),
+                ("created", attr(Value::U64(1_700_000_000_000 + next))),
+                ("status", attr(text("s", rng.below(4), 8))),
+                ("ref", attr(text("r", zipf(rng, &wide), 64))),
+                ("owner", attr(text("o", zipf(rng, &wide), 40))),
+                ("expiresAt", attr(Value::U64(rng.below(1_000_000) as u64))),
+                ("payload", field(Value::bytes(&payload))),
+            ],
+        )
+    };
+    let mut records = 0u64;
+    for target in [1_000u64, 10_000, 50_000, 136_000, 170_000] {
+        while records < target {
+            let batch = (target - records).min(2_000);
+            let steps: Vec<BlockStep> = (0..batch).map(|_| record(&mut rng)).collect();
+            chain.block(&steps);
+            records += batch;
+        }
+        let mut objects: BTreeMap<MapKind, (u64, u64)> = BTreeMap::new();
+        const BLOCKS: u64 = 20;
+        for _ in 0..BLOCKS {
+            let steps: Vec<BlockStep> = (0..17).map(|_| record(&mut rng)).collect();
+            let mut branch = begin(&chain.engine, None);
+            for step in &steps {
+                let BlockStep::Write(actor, op) = step else {
+                    unreachable!()
+                };
+                branch
+                    .execute(*actor, op.clone(), Budget::unlimited())
+                    .unwrap();
+            }
+            let sealed = branch.seal();
+            for object in sealed.staged_objects() {
+                let entry = objects.entry(object.map).or_default();
+                entry.0 += 1;
+                entry.1 += object.bytes.len() as u64;
+            }
+            chain.commit(&sealed);
+            records += 17;
+        }
+        let total: u64 = objects.values().map(|(count, _)| count).sum();
+        let bytes: u64 = objects.values().map(|(_, bytes)| bytes).sum();
+        let per_map: Vec<String> = objects
+            .iter()
+            .map(|(map, (count, bytes))| {
+                format!(
+                    "{map:?} {:.1} objects ({:.0}%), {:.1} KiB",
+                    *count as f64 / BLOCKS as f64,
+                    100.0 * *count as f64 / total as f64,
+                    *bytes as f64 / BLOCKS as f64 / 1024.0
+                )
+            })
+            .collect();
+        println!(
+            "at {target} records, per block of 17 creates: {:.1} objects, {:.1} KiB; {}",
+            total as f64 / BLOCKS as f64,
+            bytes as f64 / BLOCKS as f64 / 1024.0,
+            per_map.join("; ")
+        );
+    }
+}

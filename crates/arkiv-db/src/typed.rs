@@ -24,10 +24,10 @@ use std::{
 };
 
 use arkiv_db_storage::versioned::StorageError;
-use arkiv_db_trie::{Probe, Range};
+use arkiv_db_trie::{Probe, Range, TrieValue};
 
 use crate::{
-    layout::{Keys, Member, Posting, PostingMap, Rows, StoredRecord, TermKey, Terms},
+    layout::{Keys, Posting, Rows, StoredRecord, TermKey, Terms},
     meter::{Budget, Meter, OperationClass, Rejection},
     nodes::{Fault, Loader, NamespaceLoaders, corrupt},
     query::{CellSelect, Literal, Projection, Query, QueryFault, Term},
@@ -126,12 +126,17 @@ impl TypedState {
             let Some((want_term, want_ids)) = wanted.next() else {
                 return Ok(false);
             };
-            if term != *want_term || posting.0.len() != units(want_ids.len()) {
+            if term != *want_term || posting.len() != units(want_ids.len()) {
+                return Ok(false);
+            }
+            // The posting's form must be the one its ids imply.
+            let ids: Vec<RecordId> = want_ids.iter().copied().collect();
+            if Posting::from_sorted(&ids).map(|p| p.encode()) != Some(posting.encode()) {
                 return Ok(false);
             }
             let mut ids = want_ids.iter();
-            for member in posting.0.iter(&loaders.postings) {
-                let (id, Member) = member?;
+            for member in posting.iter(&loaders.postings) {
+                let id = member?;
                 if ids.next() != Some(&id) {
                     return Ok(false);
                 }
@@ -338,7 +343,8 @@ fn terms_of(name: &CellName, cell: &Cell) -> Vec<TermKey> {
 /// Adds `id` to `term`'s posting, creating the term when it did not exist.
 /// The lookup precedes the charge because it decides whether creation is
 /// charged; the insert follows the charge. `RootUpdate` 2 covers the two
-/// logical entry writes: the posting entry and the term leaf.
+/// logical entry writes: the posting entry (an id in the term entry, or a
+/// container of the posting's directory) and the term entry.
 fn insert_membership(
     terms: &mut Terms,
     loaders: &NamespaceLoaders<'_>,
@@ -357,10 +363,11 @@ fn insert_membership(
         (OperationClass::RootUpdate, 2),
     ])?;
     let mut probe = Probe::new();
-    let posting = existing.map_or_else(PostingMap::new, |posting| posting.0);
-    let inserted = posting
-        .insert(&id, Member, &loaders.postings, &mut probe)
-        .and_then(|(posting, _)| terms.insert(&term, Posting(posting), &loaders.terms, &mut probe));
+    let inserted = match existing {
+        None => Ok(Posting::single(id)),
+        Some(posting) => posting.insert(id, &loaders.postings, &mut probe),
+    }
+    .and_then(|posting| terms.put(&term, posting, &loaders.terms, &mut probe));
     meter.note_index_nodes(probe.nodes);
     let (updated, _) = inserted?;
     *terms = updated;
@@ -368,7 +375,7 @@ fn insert_membership(
 }
 
 /// Removes `id` from `term`'s posting, dropping the term when it empties.
-/// `RootUpdate` 2 covers the posting entry and the term leaf.
+/// `RootUpdate` 2 covers the posting entry and the term entry.
 fn remove_membership(
     terms: &mut Terms,
     loaders: &NamespaceLoaders<'_>,
@@ -397,14 +404,10 @@ fn remove_member(
     let posting = terms
         .get(term, &loaders.terms, probe)?
         .ok_or_else(|| corrupt(format!("a held term is missing from the index: {term:?}")))?;
-    let (posting, removed) = posting.0.remove(&id, &loaders.postings, probe)?;
-    if removed.is_none() {
-        return Err(corrupt(format!("{id} is missing from the posting of {term:?}")).into());
-    }
-    let (updated, _) = if posting.is_empty() {
-        terms.remove(term, &loaders.terms, probe)?
-    } else {
-        terms.insert(term, Posting(posting), &loaders.terms, probe)?
+    // An id missing from the posting is corrupt: `remove` refuses it.
+    let (updated, _) = match posting.remove(id, &loaders.postings, probe)? {
+        None => terms.delete(term, &loaders.terms, probe)?,
+        Some(posting) => terms.put(term, posting, &loaders.terms, probe)?,
     };
     Ok(updated)
 }
@@ -584,7 +587,7 @@ pub(crate) fn patch(
         key: row.key.clone(),
         cells: Arc::from(cells),
     };
-    let inserted = state.rows.insert(&id, patched, &loaders.rows, &mut probe);
+    let inserted = state.rows.put(&id, patched, &loaders.rows, &mut probe);
     meter.note_record_nodes(probe.nodes);
     let (rows, _) = inserted?;
     Ok((
@@ -625,7 +628,7 @@ pub(crate) fn delete(
         .keys
         .remove(key, &loaders.keys, &mut probe)
         .and_then(|(keys, _)| {
-            let (rows, _) = state.rows.remove(&id, &loaders.rows, &mut probe)?;
+            let (rows, _) = state.rows.delete(&id, &loaders.rows, &mut probe)?;
             Ok((keys, rows))
         });
     meter.note_record_nodes(probe.nodes);
@@ -807,8 +810,8 @@ fn literal_matches(literal: &Literal, cells: &[(CellName, Cell)]) -> bool {
 /// the rows, the row itself.
 type Candidate = (RecordId, Option<StoredRecord>);
 
-/// An owned, lazy iterator over one posting map.
-type PostingRange<'a> = Range<'a, RecordId, Member, Loader<'a>>;
+/// An owned, lazy iterator over one posting.
+type PostingRange<'a> = crate::posting::PostingRange<'a, Loader<'a>>;
 
 /// A lazy, id-ordered candidate source of one AND-group's first literal,
 /// positioned after the cursor. Every entry is charged after the node step
@@ -839,7 +842,7 @@ impl Source<'_> {
                 let Some(entry) = range.next() else {
                     return Ok(None);
                 };
-                let (id, Member) = entry?;
+                let id = entry?;
                 meter.charge(OperationClass::PostingEntry, 1)?;
                 Ok(Some((id, None)))
             }
@@ -849,7 +852,7 @@ impl Source<'_> {
                 };
                 meter.charge(OperationClass::PostingEntry, 1)?;
                 if let Some(entry) = postings[index].next() {
-                    let (next, Member) = entry?;
+                    let next = entry?;
                     heads.push(Reverse((next, index)));
                 }
                 Ok(Some((id, None)))
@@ -913,7 +916,7 @@ fn term_bound(bound: &Bound<Value>) -> Bound<Vec<u8>> {
 }
 
 /// One term of a run: its value bytes and posting.
-type RunTerm = (Arc<[u8]>, PostingMap);
+type RunTerm = (Arc<[u8]>, Posting);
 
 /// The contiguous run of value terms of one `(name, tag)` that satisfy a
 /// range or prefix predicate, in key order. Opening it charges the seek;
@@ -997,7 +1000,7 @@ impl<'a> ValueRun<'a> {
                 RunEnd::Upper(Bound::Excluded(bound)) => value.as_ref() < bound.as_slice(),
                 RunEnd::Prefix(prefix) => value.starts_with(prefix.as_bytes()),
             };
-            return Ok(inside.then_some((value, posting.0)));
+            return Ok(inside.then_some((value, posting)));
         }
     }
 
@@ -1018,7 +1021,7 @@ fn prime<'a>(
     let index = postings.len();
     postings.push(entries);
     if let Some(entry) = first {
-        let (id, Member) = entry?;
+        let id = entry?;
         heads.push(Reverse((id, index)));
     }
     Ok(())
@@ -1042,7 +1045,7 @@ fn open_run<'a>(
     let mut open = || -> Result<(), Fault> {
         while let Some((_, posting)) = run.next()? {
             meter.charge(OperationClass::TermVisit, 1)?;
-            let entries = posting.range_from(&from, &loaders.postings);
+            let entries = posting.range_from(from, &loaders.postings);
             prime(&mut heads, &mut postings, entries)?;
         }
         Ok(())
@@ -1056,18 +1059,18 @@ fn open_run<'a>(
     outcome.map(|()| source)
 }
 
-/// Reads one term leaf (`TermSeek` 1): its posting, if the term exists.
+/// Reads one term entry (`TermSeek` 1): its posting, if the term exists.
 fn lookup(
     state: &TypedState,
     loaders: &NamespaceLoaders<'_>,
     term: &TermKey,
     meter: &mut Meter<'_>,
-) -> Result<Option<PostingMap>, Fault> {
+) -> Result<Option<Posting>, Fault> {
     meter.charge(OperationClass::TermSeek, 1)?;
     let mut probe = Probe::new();
     let posting = state.terms.get(term, &loaders.terms, &mut probe);
     meter.note_index_nodes(probe.nodes);
-    Ok(posting?.map(|posting| posting.0))
+    Ok(posting?)
 }
 
 /// Opens one posting positioned at `from`; a missing term is an empty
@@ -1081,7 +1084,7 @@ fn open_posting<'a>(
 ) -> Result<Source<'a>, Fault> {
     Ok(
         lookup(state, loaders, term, meter)?.map_or(Source::Empty, |posting| {
-            Source::Posting(posting.range_from(&from, &loaders.postings))
+            Source::Posting(posting.range_from(from, &loaders.postings))
         }),
     )
 }
@@ -1096,7 +1099,7 @@ struct GroupStream<'a, 'q> {
     /// Planned groups only: postings a match must not be in (negated
     /// `Eq`/`Exists`, the value term of a `NotEq`), probed by id. Written
     /// groups have none.
-    absent: Vec<PostingMap>,
+    absent: Vec<Posting>,
     /// Literals probed against every candidate's row, in order. Written: the
     /// first literal itself when its source is only a domain (NotEq,
     /// negation), then the rest of the group. Planned: only the literals no

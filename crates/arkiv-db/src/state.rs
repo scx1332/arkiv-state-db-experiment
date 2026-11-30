@@ -4,7 +4,8 @@
 //! of Merkle Patricia tries (see `docs/state-trie.md`): the namespace
 //! catalog, whose leaves carry each namespace's descriptor, record
 //! allocator and the roots of its raw record, key-binding, row and term
-//! maps (term leaves carry their posting roots), and the host-state map.
+//! maps (term entries carry their postings: the ids, or a directory root),
+//! and the host-state map.
 //! The [`StateHeader`] gathers the global part: the catalog and host roots
 //! with their entry counts, the namespace allocator and the committed
 //! pricing schedule. The state root is
@@ -90,6 +91,7 @@ impl Decode for StateHeader {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "StateHeader",
                 version: format,
+                expected: STATE_FORMAT,
             });
         }
         let header = Self {
@@ -154,7 +156,8 @@ pub enum MapKind {
     Rows,
     /// A namespace's term map.
     Terms,
-    /// A namespace's posting maps, nested in its term leaves.
+    /// A namespace's posting directories, nested in its term entries'
+    /// chunked postings.
     Postings,
 }
 

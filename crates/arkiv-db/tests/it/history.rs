@@ -181,16 +181,18 @@ fn admin_schedule(n: u32, id: u32) -> (PriceSchedule, Weights) {
 }
 
 /// Directory nodes a read may visit, whatever the namespace count. The
-/// directory is a Merkle Patricia trie keyed by 8-byte big-endian ids, so a
-/// key has 16 nibbles; every branch on a lookup path consumes one nibble,
-/// every extension at least one and is followed by a branch, and the path
-/// ends at most at one leaf: at most `2·8 + 1` = 17 nodes.
-const DIRECTORY_READ_BOUND: u64 = 2 * 8 + 1;
+/// directory is a bucket trie keyed by 8-byte big-endian ids, so a key has
+/// 16 nibbles; every branch on a lookup path consumes one nibble, every
+/// extension at least one and is followed by a branch, and the path ends
+/// at one bucket: at most `2·8 + 1` = 17 nodes, and the namespace's leaf,
+/// over 64 bytes, in its value object: 18 visits.
+const DIRECTORY_READ_BOUND: u64 = 2 * 8 + 2;
 
-/// Directory nodes a write may visit: the lookup path and then the insert
-/// path of the updated catalog leaf, each at most 17 nodes (a namespace
-/// creation walks only the insert path).
-const DIRECTORY_WRITE_BOUND: u64 = 2 * DIRECTORY_READ_BOUND;
+/// Directory nodes a write may visit: the lookup and then the path of the
+/// updated catalog leaf, at most 17 nodes (the replaced leaf is not read
+/// again, and every leaf weighs the same, so the shape stays). A namespace
+/// creation walks only the insert path, at most 18.
+const DIRECTORY_WRITE_BOUND: u64 = DIRECTORY_READ_BOUND + 2 * 8 + 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mutation {

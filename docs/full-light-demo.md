@@ -259,9 +259,9 @@ The response contains one of these tags, never a mixture:
 ```text
 NamespaceAbsent(1) = StateHeader | catalog:ProofPath
 EqPage(2) = StateHeader | catalog:ProofPath | term:ProofPath
-            | posting_ids:Vec<u64> | page_rows:Vec<RowWitness>
+            | directory:ProofPath | page_rows:Vec<RowWitness>
             | next:Option<CursorV1>
-ProofResponseV1 = u32(1) | SnapshotRefV1 | query_digest | tagged evidence
+ProofResponseV1 = u32(3) | SnapshotRefV1 | query_digest | tagged evidence
 ```
 
 No separate unverified data array is needed: the verifier returns decoded
@@ -285,25 +285,29 @@ Verification proceeds as follows, under the caller's resource limits:
    truncated path is a verification error, not absence.
 3. Derive the value-term key from the caller's attribute and
    typed value using `layout.rs` rules (presence byte 1); prove it against
-   the authenticated namespace term root. A proven absent term requires
-   empty ids, empty rows and no next cursor: it proves an empty Eq result
-   in this existing namespace. A present leaf is the canonical posting
-   root plus nonzero u64 count.
-4. Require nonzero, strictly increasing, unique `posting_ids`, with exactly
-   the authenticated posting count. Reconstruct a canonical trie from
-   **all** these ids: key = 8-byte big-endian id, value = byte `01`
-   (`Member`), using the existing trie encoding. Require the reconstructed
-   root to equal the authenticated posting root. Count alone, or unrelated
-   membership proofs for whichever rows the server returns, is insufficient.
-   Removing, duplicating, inserting or replacing an id changes the checked
-   set. No scan of another namespace is involved.
+   the authenticated namespace term root. A proven absent term requires an
+   empty directory witness, empty rows and no next cursor: it proves an
+   empty Eq result in this existing namespace. A present entry is the
+   posting: a nonzero u64 count, then the ids (eight bytes each, strictly
+   ascending) when the count is at most seven, else the root of the
+   posting's directory, decoded strictly.
+4. A direct posting is its own evidence: require an empty directory
+   witness. For a chunked posting, walk the directory witness as a complete
+   interval (every chunk number) under the authenticated directory root;
+   decode every container strictly (a list of fewer than 1,024 ascending
+   `u16` low parts, or a 2,048-byte bitmap of at least 1,024), join each
+   chunk number with its low parts and require the ids to add up to exactly
+   the authenticated count. Count alone, or unrelated membership proofs for
+   whichever rows the server returns, is insufficient. Removing, duplicating,
+   inserting or replacing an id changes the authenticated bytes. No scan of
+   another namespace is involved.
 5. For page one take the first `limit` ids; for a continuation validated
    against the previous page, take the first `limit` ids strictly greater
    than its last id. Require the cursor id itself to belong to the complete
-   authenticated `posting_ids`, and require the prior verified page to have
+   authenticated posting, and require the prior verified page to have
    been nonterminal. The selected page ids are exactly the ids `page_rows`
    must contain, once each in order.
-   Determine whether more ids remain from the complete reconstructed set;
+   Determine whether more ids remain from the complete proven set;
    check `next` is present exactly then and equals the locally derived
    cursor. No server-supplied offset or claimed terminal page is trusted.
 6. For each expected id, verify the row path under the authenticated row
@@ -327,7 +331,7 @@ the fixed full-row projection makes that cost and disclosure explicit.
 The v1 demo defaults below are local policy, not newly asserted consensus
 limits. Genesis still supplies block admission and execution limits. Reject
 oversized HTTP bodies before decoding; enforce semantic caps and checked
-arithmetic before loops, vector reservation or root reconstruction.
+arithmetic before loops, vector reservation or a directory walk.
 
 | Resource | Default cap |
 | --- | --- |
@@ -349,14 +353,16 @@ publish an unservable height. Batch responses include only whole blocks
 and at least one when the requested next block exists. Tests cover the
 largest admitted block and an over-cap candidate leaving head unchanged.
 
-The structural path bounds are catalog 17, term `2L + 1` (329 under the default limits), row 17 and key
-binding 67 visited nodes; inline nodes count toward traversal work, while
-wire nodes are only the root and hash-referenced descendants. Bound row
+The structural path bounds are catalog 18, term `2L + 1` (329 under the default limits), row 18 and key
+binding 67 visited nodes (a catalog entry or row over 64 bytes adds its
+value object), and a directory witness at most `4 · count` items; inline
+nodes count toward traversal work, while wire nodes are only the root and
+hash-referenced descendants. Bound row
 decoding by the selected genesis's cell/value limits (at most 64 cells).
 Count actual received bytes even for chunked HTTP; cap decoded hex bytes
 and declared sequence counts against the remaining payload before reserving
-vectors. An advertised count over the posting cap fails before constructing
-the posting trie. Verifiers
+vectors. An advertised count over the posting cap fails before any
+directory witness is read. Verifiers
 also cap hash/decode work and allocated bytes; raw byte limits alone are
 not an allocation strategy. Repeated reads must not grow retained result
 cache memory without bound.
@@ -369,8 +375,8 @@ complete posting evidence. Reserve conservative work/byte capacity before
 materializing the next trie node or full row, then account for actual
 emitted bytes without performing unbudgeted work. Proof generation needs
 its own full-posting iteration charges; do not price it as the ordinary
-lazy Eq page. A separate caller-side verification work budget covers root
-reconstruction, hashes and row decoding. Read receipts are advisory service
+lazy Eq page. A separate caller-side verification work budget covers path
+and directory walks, hashes and row decoding. Read receipts are advisory service
 accounting, not consensus receipts or claims established by the query proof.
 If new counting classes/rules are needed, version them explicitly; do not
 change model-3 write receipt vectors as a side effect.

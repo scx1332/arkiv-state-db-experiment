@@ -643,7 +643,7 @@ fn proof_limits() -> ProofLimits {
 fn proof_error(error: arkiv_db::proof::ProofError) -> DemoError {
     use arkiv_db::proof::ProofError as E;
     match error {
-        E::UnsupportedVersion => DemoError::UnsupportedVersion,
+        E::UnsupportedVersion { .. } => DemoError::UnsupportedVersion,
         E::UnsupportedProof => DemoError::UnsupportedProof,
         E::InvalidRequest => DemoError::InvalidRequest,
         E::CursorMismatch => DemoError::CursorMismatch,

@@ -270,11 +270,12 @@ leaves in the canonical codec (see `docs/architecture.md` for the layouts):
 
 ```text
 state_root = digest("arkiv/state/v1", encode(StateHeader))
-StateHeader { format 2, catalog_root, catalog_len, next_namespace (directory
+StateHeader { format 3, catalog_root, catalog_len, next_namespace (directory
               allocation state), pricing, host_root, host_len }
 catalog (directory) trie: NamespaceId -> descriptor (id, name, owner, revision),
     next_record (local allocator), and root ‖ len of the namespace's
-    raw records, key bindings, rows and terms (term leaves: posting root ‖ len)
+    raw records, key bindings, rows and terms (term entries: the posting,
+    len ‖ ids for at most seven ids, else len ‖ directory root)
 ```
 
 The record key, cell name, value and term encodings are frozen and are the

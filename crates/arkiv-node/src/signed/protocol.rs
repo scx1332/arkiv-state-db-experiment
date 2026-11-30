@@ -59,6 +59,7 @@ fn version(decoder: &mut Decoder<'_>, kind: &'static str) -> std::result::Result
         return Err(DecodeError::UnsupportedVersion {
             kind,
             version: found,
+            expected: VERSION,
         });
     }
     Ok(())
@@ -503,6 +504,7 @@ impl Decode for SignedTx {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "SignedTx",
                 version: wire,
+                expected: VERSION,
             });
         }
         let value = Self {

@@ -73,6 +73,7 @@ mod layout;
 pub mod meter;
 pub mod namespace;
 mod nodes;
+mod posting;
 pub mod proof;
 pub mod query;
 pub mod record;
@@ -99,6 +100,9 @@ pub use meter::{
     PriceSchedule, QueryLimits, Receipt, ReceiptKind, Rejection,
 };
 pub use namespace::{NamespaceDescriptor, NamespaceId, NamespaceName, OwnerId, Revision};
+pub use posting::{
+    BITMAP_BYTES, BITMAP_MIN_IDS, CHUNK_IDS, POSTING_CHUNK_BITS, POSTING_DIRECT_MAX,
+};
 pub use query::{CellSelect, Cursor, Literal, Projection, Query, QueryFault, QueryPage, Term};
 pub use record::{
     ArgumentFault, Cell, CellKind, CellName, Float32, Float64, Limits, NameFault, RecordId,
@@ -107,7 +111,10 @@ pub use record::{
 pub use state::{MapKind, NamespaceRoots, STATE_FORMAT, StagedObject, StateHeader};
 
 /// Version of the logical trie layout and of the state and proof formats
-/// built on it. Version 2 stores term, record and raw keys unpadded
-/// (prefix-free variable-length keys); a store, genesis or proof of
-/// version 1 is rejected before interpretation.
-pub const LAYOUT_VERSION: u32 = 2;
+/// built on it. Version 3 stores maps as weighted bucket tries (entries
+/// grouped in buckets of at most 4,096 bytes, values over 64 bytes in value
+/// objects of their own) and postings as direct ids or chunked directories
+/// (see `docs/state-trie.md`); a store, genesis, snapshot or proof of an
+/// earlier version is rejected before interpretation, with an error naming
+/// both versions.
+pub const LAYOUT_VERSION: u32 = 3;

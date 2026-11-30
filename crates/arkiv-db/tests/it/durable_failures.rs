@@ -432,6 +432,23 @@ fn expected_identity_and_unknown_complete_versions_are_incompatible() {
 }
 
 #[test]
+fn a_store_of_an_earlier_layout_is_refused_naming_both_versions() {
+    let (store, _) = corruptible();
+    let mut envelope = genesis().envelope();
+    // The layout version follows the eight-byte profile magic; a layout-2
+    // store is refused before anything of it is interpreted.
+    envelope[8..12].copy_from_slice(&2u32.to_be_bytes());
+    store.override_record(Table::Meta, b"engine/genesis", Some(envelope));
+    let error = DurableEngine::open(store, genesis(), Options::default()).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(storage_kind(error), StorageErrorKind::Incompatible);
+    assert!(
+        message.contains("unsupported engine profile version 2: this build reads version 3"),
+        "{message}"
+    );
+}
+
+#[test]
 fn missing_corrupt_and_oversized_objects_are_never_absence_answers() {
     for corruption in [None, Some(vec![0; 20]), Some(vec![0; 1024 * 1024 + 1])] {
         let (store, engine) = corruptible();
@@ -923,40 +940,70 @@ fn content_addressed_but_malformed_host_row_and_posting_values_are_corruption() 
         StorageErrorKind::Corrupt
     );
 
-    let postings = raw_map(&1_u64, vec![2]); // A posting member must be exactly 01.
     // The term key of `kind = 1u64`: name ‖ 00 ‖ tag ‖ presence ‖ value.
     let mut term_key = b"kind\0".to_vec();
     term_key.extend([Value::U64(1).tag().id(), 1]);
     term_key.extend(1_u64.to_be_bytes());
     let term_key: [u8; 15] = term_key.try_into().unwrap();
-    let mut handle = postings.root_hash().to_vec();
-    handle.extend(1_u64.to_be_bytes());
-    let terms = raw_map(&term_key, handle);
-    let directory = catalog([
-        (EMPTY_ROOT_HASH, 0),
-        (EMPTY_ROOT_HASH, 0),
-        (EMPTY_ROOT_HASH, 0),
-        (terms.root_hash(), 1),
-    ]);
-    let mut header = genesis().initial_header();
-    header.catalog_root = directory.root_hash();
-    header.catalog_len = 1;
-    header.next_namespace = 2;
-    let mut all = objects(&directory, SpaceId::Catalog);
-    all.extend(objects(&terms, SpaceId::Namespace(1)));
-    all.extend(objects(&postings, SpaceId::Namespace(1)));
-    let snapshot = crafted_snapshot(header, all);
-    let query = Query::all(vec![arkiv_db::Literal::of(Term::eq(
-        name("kind"),
-        Value::U64(1),
-    ))]);
-    assert_eq!(
-        snapshot
-            .try_count(ns(1), &query, Budget::unlimited())
-            .unwrap_err()
-            .kind,
-        StorageErrorKind::Corrupt
-    );
+    // A direct posting whose ids are out of order, and chunked postings
+    // whose directory holds a container of odd length, a bitmap of fewer
+    // than 1,024 ids, or a chunk no record id has: all content-addressed,
+    // all malformed.
+    let ids =
+        |ordinals: &[u64]| -> Vec<u8> { ordinals.iter().flat_map(|n| n.to_be_bytes()).collect() };
+    let mut few = vec![0u8; 2_048];
+    few[0] = 0x7f;
+    // (what, a direct posting's bytes, or a directory for a chunked one)
+    type Case = (&'static str, Vec<u8>, Option<MerkleMap<u64, Vec<u8>>>);
+    let cases: Vec<Case> = vec![
+        ("direct ids out of order", ids(&[2, 5, 3]), None),
+        (
+            "odd container",
+            Vec::new(),
+            Some(raw_map(&0_u64, vec![0, 1, 2])),
+        ),
+        ("sparse bitmap", Vec::new(), Some(raw_map(&0_u64, few))),
+        (
+            "chunk without ids",
+            Vec::new(),
+            Some(raw_map(&(1_u64 << 50), vec![0, 1])),
+        ),
+    ];
+    for (what, direct, directory) in cases {
+        let value = match &directory {
+            None => direct,
+            Some(directory) => [&8u64.to_be_bytes()[..], directory.root_hash().as_slice()].concat(),
+        };
+        let terms = raw_map(&term_key, value);
+        let catalog = catalog([
+            (EMPTY_ROOT_HASH, 0),
+            (EMPTY_ROOT_HASH, 0),
+            (EMPTY_ROOT_HASH, 0),
+            (terms.root_hash(), 1),
+        ]);
+        let mut header = genesis().initial_header();
+        header.catalog_root = catalog.root_hash();
+        header.catalog_len = 1;
+        header.next_namespace = 2;
+        let mut all = objects(&catalog, SpaceId::Catalog);
+        all.extend(objects(&terms, SpaceId::Namespace(1)));
+        if let Some(directory) = &directory {
+            all.extend(objects(directory, SpaceId::Namespace(1)));
+        }
+        let snapshot = crafted_snapshot(header, all);
+        let query = Query::all(vec![arkiv_db::Literal::of(Term::eq(
+            name("kind"),
+            Value::U64(1),
+        ))]);
+        assert_eq!(
+            snapshot
+                .try_count(ns(1), &query, Budget::unlimited())
+                .unwrap_err()
+                .kind,
+            StorageErrorKind::Corrupt,
+            "{what}"
+        );
+    }
 }
 
 #[test]
@@ -1168,15 +1215,22 @@ fn recovery_waits_for_an_in_flight_reader() {
     assert_eq!(store.injected().recover_calls, recoveries + 1);
     let stats = engine.stats().cache;
     assert_eq!(stats.generation, 2);
-    // The node of the blocked read (the catalog root, read first) was
-    // retained before the recovery and cleared by it, so reading again
-    // misses it. (The reader's later loads may run on either side of the
-    // recovery.)
+    // A catalog read loads two objects: the root, a bucket of one entry,
+    // and that entry's value object (the namespace's leaf, over 64 bytes).
+    // Both missed the cold cache once. The node of the blocked read (the
+    // catalog root, read first) was retained before the recovery and
+    // cleared by it, so reading again misses it; the value object was
+    // loaded after the blocked read returned, on either side of the
+    // recovery, so reading it again misses or hits.
     assert_eq!(get(&snapshot, 5), Ok(vec![5; 48]));
     let catalog = MapKind::Catalog.index();
     let again = engine.stats().cache;
-    assert_eq!(stats.misses_by_map[catalog], 1);
-    assert_eq!(again.misses_by_map[catalog], 2);
+    assert_eq!(stats.misses_by_map[catalog], 2);
+    assert_eq!(stats.hits_by_map[catalog], 0);
+    let missed = again.misses_by_map[catalog] - stats.misses_by_map[catalog];
+    let hit = again.hits_by_map[catalog] - stats.hits_by_map[catalog];
+    assert_eq!(missed + hit, 2);
+    assert!(missed >= 1, "the cleared root misses");
 }
 
 #[test]

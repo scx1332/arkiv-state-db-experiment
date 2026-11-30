@@ -407,44 +407,43 @@ fn transfer_receipt() -> Receipt {
     )
 }
 
-// Every map is a Merkle Patricia trie (see docs/state-trie.md). A node visit
-// is counted once per step that examines the node: a lookup or an update
-// counts the key's path, a removal also the sibling it loads when a branch
-// collapses, and a scan its seek path plus every node it steps into.
+// Every map is a bucket trie (see docs/state-trie.md): entries are grouped
+// in buckets of at most 4,096 bytes of entry weight (key, value or 32 for
+// a value held by hash, and 2), and a branch exists only where more weight
+// lies below. A node visit is counted once per step that examines the node
+// (a value object held by hash counts as a node): a lookup or an update
+// counts the key's path, and a scan its seek path plus every node it steps
+// into.
 //
-// The directory is keyed by 8-byte big-endian ids (16 nibbles). With A, B
-// and C (ids 1, 2, 3) the ids share their first 15 nibbles, so the trie is
-// an extension over 15 zero nibbles, a branch on the last nibble and three
-// leaves: a lookup of A visits 3 nodes. With the 500 extra namespaces of
-// phase 2 (ids 1 to 503 = 0x001 to 0x1f7) the ids share 13 zero nibbles
-// (an extension), nibble 13 is 0 or 1 (a branch), ids 0x001 to 0x0ff span
-// every value of nibble 14 (a branch) and 0x001 to 0x00f every nonzero
-// value of nibble 15 (a branch), so A's lookup visits the extension, three
-// branches and its leaf: 5 nodes. A read resolves A once; a write resolves
-// it and then inserts the updated catalog leaf along the same path, twice
-// the nodes; a write rejected as unauthorized stops after the lookup.
+// The directory is keyed by 8-byte big-endian ids; a namespace's leaf is
+// over 64 bytes, held by hash, so each entry weighs 8 + 32 + 2 = 42. With
+// A, B and C (126 bytes) the directory is one bucket: a lookup of A visits
+// it and A's value object, 2 nodes. With the 500 extra namespaces of phase
+// 2 (ids 1 to 503 = 0x001 to 0x1f7, 21,126 bytes) the ids share 13 zero
+// nibbles (an extension); nibble 13 is 0 (255 ids, 10,710 bytes) or 1 (248
+// ids, 10,416 bytes), a branch; each half outweighs a bucket and branches on
+// nibble 14 into buckets of at most sixteen ids (672 bytes). A's lookup
+// visits the extension, two branches, its bucket and its value object: 5
+// nodes. A read resolves A once; a write resolves it and then puts the
+// updated catalog leaf along the same path, without reading the replaced
+// leaf again (the path plus one, then the path); a write rejected as
+// unauthorized stops after the lookup.
 //
 // A's raw record map: 64 keys, each encoded as its bytes with `00` escaped
-// to `01 01` and `01` to `01 02`, then a `00` terminator. `\x00` (`01 01 00`)
-// starts with nibble 0, the `a…` keys with 6 (0x61), `\xff\xff` with f, so
-// the root is a branch with three children.
-// Under slot 6 every key continues with nibble 1 (an extension of one
-// nibble), then the next byte's high nibble is 0 (`a\x00`, escaped), f (`a\xff`) or
-// 2 (`a/…`, 0x2f): a branch B2 with two leaves. The 60 `a/XY` keys share
-// nibbles f and 3 (0x2f's low nibble, the digit byte's high nibble): an
-// extension of two nibbles, then a branch B5 on the tens digit X (slots 0
-// to 5); each tens group shares nibble 3 again (an extension of one nibble)
-// and branches on the units digit Y (slots 0 to 9) into ten leaves. Nodes:
-// the root, the `\x00` and `\xff\xff` leaves, the one-nibble extension, B2,
-// its two leaves, the two-nibble extension, B5, and per tens digit an
-// extension, a branch and ten leaves: 9 + 6 × 12 = 81.
+// to `01 01` and `01` to `01 02`, then a `00` terminator, and values as a
+// 4-byte length and the bytes. The 60 `a/XY` entries weigh 5 + 11 + 2 = 18
+// (1,080 bytes); `\x00` 3 + 7 + 2 = 12, `a\x00` 4 + 4 + 2 = 10, `a\xff`
+// 3 + 8 + 2 = 13 and `\xff\xff` 3 + 9 + 2 = 14 (49 bytes): 1,129 bytes in
+// all, one bucket, with every value inside it. The workload's writes keep
+// it under 4,096 bytes (`a/new` adds 6 + 9 + 2 = 17), so every record step
+// that reads A's map visits exactly that bucket.
 
 /// Directory nodes on A's lookup path with A, B and C only.
-const DIRECTORY_PATH_THREE: u64 = 3;
+const DIRECTORY_PATH_THREE: u64 = 1;
 /// Directory nodes on A's lookup path with 503 namespaces.
-const DIRECTORY_PATH_503: u64 = 5;
-/// Every node of A's raw record map.
-const A_TRIE_NODES: u64 = 81;
+const DIRECTORY_PATH_503: u64 = 4;
+/// Every node of A's raw record map: one bucket.
+const A_TRIE_NODES: u64 = 1;
 
 const _: () = assert!(DIRECTORY_PATH_THREE <= DIRECTORY_PATH_BOUND);
 const _: () = assert!(DIRECTORY_PATH_503 <= DIRECTORY_PATH_BOUND);
@@ -453,42 +452,22 @@ const _: () = assert!(DIRECTORY_PATH_503 <= DIRECTORY_PATH_BOUND);
 /// They depend only on A's own map and hold in every phase.
 fn assert_absolute_record_bounds(steps: &[Step<Observed>], phase: &str) {
     let expected: [(&str, u64); 14] = [
-        // Root, one-nibble extension, B2 (slot 2), two-nibble extension,
-        // B5 (slot 0), extension, the tens-0 branch (slot 7), the leaf.
-        (GET_PRESENT, 8),
-        // `a/99` follows `a/07`'s path to B5, whose slot 9 is empty.
-        (GET_ABSENT, 5),
-        // `b/…` (0x62) takes slot 6 and leaves at the extension over 1.
-        (GET_FOREIGN_KEY, 2),
+        // Every lookup, update and scan of A's map visits its one bucket:
+        // a present key, an absent one, a key only B holds, a prefix with no
+        // entry, a scan that runs out of budget at its fourth entry (all
+        // inside the bucket), a replacement, an insert, a removal and the
+        // removal of an absent key.
+        (GET_PRESENT, 1),
+        (GET_ABSENT, 1),
+        (GET_FOREIGN_KEY, 1),
         (DESCRIPTOR, 0),
-        // The seek descends the root to the `\x00` leaf; the walk then
-        // steps into every other node once.
         (SCAN_ALL, A_TRIE_NODES),
-        // Seek for `a/1`: root, extension, B2, extension, B5 (slot 1), and
-        // the tens-1 extension, whose path [3] is above the 0 nibble of the
-        // prefix's terminator, so it is the first pending node (6).
-        // Walking it: the tens-1 branch and its ten leaves (11); the step
-        // that ends the scan: the tens-2 extension, branch and `a/20` (3).
-        (SCAN_A1, 6 + 11 + 3),
-        // Seek for `b/`: root (slot 6) and the extension over 1, which is
-        // below `b` (0x62): nothing pending there; the next step takes the
-        // root's slot f, the `\xff\xff` leaf, which ends the scan.
-        (SCAN_FOREIGN_PREFIX, 3),
-        // Seek (root, `\x00`); `a\x00` (extension, B2, leaf); `a/00` (the
-        // two-nibble extension, B5, extension, branch, leaf); the step that
-        // reveals `a/01`, whose charge fails (its leaf): 2 + 3 + 5 + 1.
-        (SCAN_ABORTED, 11),
-        // The update path of `a/00`, as for the lookup of `a/07`.
-        (PUT_EXISTING, 8),
-        // `a/new` (…2f 6e…) leaves the two-nibble extension [f, 3] after
-        // its first nibble: root, extension, B2, the two-nibble extension.
-        // The split keeps B5 below a new branch without visiting it.
-        (PUT_NEW, 4),
-        // `a/01` after the split: root, extension, B2, the new one-nibble
-        // extension, the new branch (slot 3), B5, extension, the tens-0
-        // branch, the leaf. Nine children stay, so nothing collapses.
-        (DELETE_EXISTING, 9),
-        // `zzz` (0x7a) finds the root's slot 7 empty.
+        (SCAN_A1, 1),
+        (SCAN_FOREIGN_PREFIX, 1),
+        (SCAN_ABORTED, 1),
+        (PUT_EXISTING, 1),
+        (PUT_NEW, 1),
+        (DELETE_EXISTING, 1),
         (DELETE_MISSING, 1),
         (TRANSFER, 0),
         (PUT_AFTER_TRANSFER, 0),

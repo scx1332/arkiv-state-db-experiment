@@ -385,17 +385,58 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         L: NodeLoader<V> + ?Sized,
     {
         let value = Held::new(value)?;
+        let (map, _, previous) = self.inserted(key, value, true, loader, probe)?;
+        Ok((map, previous))
+    }
+
+    /// Returns a new version with `key` bound to `value`, and whether `key`
+    /// was bound before. Like [`insert`](Self::insert), except that the
+    /// value it replaces is not read: a replaced value held by hash costs no
+    /// visit and no load.
+    pub fn put<L>(
+        &self,
+        key: &K,
+        value: V,
+        loader: &L,
+        probe: &mut Probe,
+    ) -> Result<(Self, bool), L::Error>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
+        let value = Held::new(value)?;
+        let (map, found, _) = self.inserted(key, value, false, loader, probe)?;
+        Ok((map, found))
+    }
+
+    fn inserted<L>(
+        &self,
+        key: &K,
+        value: Held<V>,
+        read: bool,
+        loader: &L,
+        probe: &mut Probe,
+    ) -> Result<(Self, bool, Option<V>), L::Error>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
         let key = key_nibbles(key);
         let at = At {
             depth: 0,
             max: max_nibbles::<K>(),
         };
-        let change = update_at(&self.root, at, &key, &Op::Insert(value), loader, probe)?
-            .ok_or(TrieError::inconsistent("an insert changed nothing"))?;
+        let change = update_at(
+            &self.root,
+            at,
+            &key,
+            &Op::Insert { value, read },
+            loader,
+            probe,
+        )?
+        .ok_or(TrieError::inconsistent("an insert changed nothing"))?;
         let root = change
             .node
             .ok_or(TrieError::inconsistent("an insert emptied the map"))?;
-        let len = if change.previous.is_some() {
+        let len = if change.found {
             self.len
         } else {
             self.len
@@ -408,6 +449,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                 len,
                 key: PhantomData,
             },
+            change.found,
             change.previous,
         ))
     }
@@ -428,17 +470,48 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     where
         L: NodeLoader<V> + ?Sized,
     {
+        let (map, _, previous) = self.removed(key, true, loader, probe)?;
+        Ok((map, previous))
+    }
+
+    /// Returns a new version without `key`, and whether `key` was bound.
+    /// Like [`remove`](Self::remove), except that the removed value is not
+    /// read: a removed value held by hash costs no visit and no load.
+    pub fn delete<L>(
+        &self,
+        key: &K,
+        loader: &L,
+        probe: &mut Probe,
+    ) -> Result<(Self, bool), L::Error>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
+        let (map, found, _) = self.removed(key, false, loader, probe)?;
+        Ok((map, found))
+    }
+
+    fn removed<L>(
+        &self,
+        key: &K,
+        read: bool,
+        loader: &L,
+        probe: &mut Probe,
+    ) -> Result<(Self, bool, Option<V>), L::Error>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
         let key = key_nibbles(key);
         let at = At {
             depth: 0,
             max: max_nibbles::<K>(),
         };
-        let Some(change) = update_at(&self.root, at, &key, &Op::Remove, loader, probe)? else {
-            return Ok((self.clone(), None));
+        let Some(change) = update_at(&self.root, at, &key, &Op::Remove { read }, loader, probe)?
+        else {
+            return Ok((self.clone(), false, None));
         };
-        let value = change
-            .previous
-            .ok_or(TrieError::inconsistent("a removal found no value"))?;
+        if read && change.previous.is_none() {
+            return Err(TrieError::inconsistent("a removal found no value").into());
+        }
         let len = self
             .len
             .checked_sub(1)
@@ -453,7 +526,8 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                 len,
                 key: PhantomData,
             },
-            Some(value),
+            true,
+            change.previous,
         ))
     }
 
@@ -626,10 +700,11 @@ impl At {
     }
 }
 
-/// What an update does at the bottom of its path.
+/// What an update does at the bottom of its path, and whether it reads the
+/// value it replaces or removes.
 enum Op<V> {
-    Insert(Held<V>),
-    Remove,
+    Insert { value: Held<V>, read: bool },
+    Remove { read: bool },
 }
 
 /// The new node at a position after an update below it.
@@ -640,7 +715,9 @@ struct Change<V> {
     before: u64,
     /// The weight after.
     after: u64,
-    /// The value the update replaced or removed.
+    /// Whether the key was present (replaced or removed).
+    found: bool,
+    /// The value the update replaced or removed, when the operation reads it.
     previous: Option<V>,
 }
 
@@ -808,11 +885,12 @@ where
         let rest = &key[at.depth..];
         let Some(node) = resolve(&link, role, loader, probe)? else {
             break match op {
-                Op::Remove => None,
-                Op::Insert(value) => Some(Change {
+                Op::Remove { .. } => None,
+                Op::Insert { value, .. } => Some(Change {
                     node: Some(single(rest, value.clone())),
                     before: 0,
                     after: entry_weight(at.depth + rest.len(), value.stored_len()),
+                    found: false,
                     previous: None,
                 }),
             };
@@ -838,8 +916,8 @@ where
                 // never stored, and not insertable.
                 let Some(&nibble) = rest.first() else {
                     break match op {
-                        Op::Remove => None,
-                        Op::Insert(_) => return Err(TrieError::KeyNotPrefixFree.into()),
+                        Op::Remove { .. } => None,
+                        Op::Insert { .. } => return Err(TrieError::KeyNotPrefixFree.into()),
                     };
                 };
                 let slot = usize::from(nibble);
@@ -893,6 +971,7 @@ where
                     node: Some(normalize_branch(at, children, slot, after, loader, probe)?),
                     before: weight,
                     after,
+                    found: change.found,
                     previous: change.previous,
                 }
             }
@@ -930,19 +1009,25 @@ where
         .collect();
     let found = items.binary_search_by(|item| item.rest.as_slice().cmp(rest));
     let previous = match (op, found) {
-        (Op::Remove, Err(_)) => return Ok(None),
-        (Op::Remove, Ok(index)) => {
+        (Op::Remove { .. }, Err(_)) => return Ok(None),
+        (Op::Remove { read }, Ok(index)) => {
             let removed = items.remove(index);
-            Some(read_value(&removed.value, loader, probe)?)
+            Some(
+                read.then(|| read_value(&removed.value, loader, probe))
+                    .transpose()?,
+            )
         }
-        (Op::Insert(value), Ok(index)) => {
+        (Op::Insert { value, read }, Ok(index)) => {
             let replaced = std::mem::replace(
                 &mut items[index],
                 Item::new(at.depth, rest.to_vec(), value.clone()),
             );
-            Some(read_value(&replaced.value, loader, probe)?)
+            Some(
+                read.then(|| read_value(&replaced.value, loader, probe))
+                    .transpose()?,
+            )
         }
-        (Op::Insert(value), Err(index)) => {
+        (Op::Insert { value, .. }, Err(index)) => {
             // In sorted order a key's extensions follow it directly, and the
             // key it extends precedes it directly.
             let extends = index
@@ -962,7 +1047,8 @@ where
         after: items.iter().map(|item| item.weight).sum(),
         node: build(&items, 0).map(|(node, _)| node),
         before,
-        previous,
+        found: previous.is_some(),
+        previous: previous.flatten(),
     }))
 }
 
@@ -984,7 +1070,7 @@ where
     V: TrieValue,
     L: NodeLoader<V> + ?Sized,
 {
-    let Op::Insert(value) = op else {
+    let Op::Insert { value, .. } = op else {
         return Ok(None);
     };
     let common = common_prefix(path, rest);
@@ -1016,6 +1102,7 @@ where
         node: Some(above(&rest[..common], branch)),
         before: *below,
         after,
+        found: false,
         previous: None,
     }))
 }

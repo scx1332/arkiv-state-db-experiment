@@ -38,7 +38,10 @@ const LOCK_FILE: &str = "genesis.lock.toml";
 const PRESET_ID: &str = "arkiv-entity-v3/glm-v2@5";
 /// The previous preset (16 expirations per height), kept so that chains
 /// authored with it rebuild the same genesis. A released expansion never
-/// changes; a new value is a new version.
+/// changes; a new value is a new version. The state layout is the
+/// exception: every profile names the engine's layout, a build reads one
+/// layout, and a layout change rebuilds every genesis anyway (state layout
+/// 3 set `state_layout = 3` in both presets).
 const PRESET_4_ID: &str = "arkiv-entity-v3/glm-v2@4";
 /// The rent rule of the profile: capped GLM rent per second, debited outside
 /// gas ([`crate::gas::rent`]).
@@ -766,8 +769,15 @@ fn profile_native(profile: &Profile, chain: &Chain) -> Result<Genesis> {
     expect(&profile.entity_rules, ENTITY_RULES, "entity rules")?;
     expect(&profile.account_rules, "glm-v2", "account rules")?;
     expect(&profile.pricing.rent_rule, RENT_RULE, "rent rule")?;
-    if profile.state_layout != arkiv_db::LAYOUT_VERSION
-        || profile.codec_version != arkiv_db::CODEC_VERSION
+    if profile.state_layout != arkiv_db::LAYOUT_VERSION {
+        return Err(format!(
+            "profile state layout {} is not this build's layout {}",
+            profile.state_layout,
+            arkiv_db::LAYOUT_VERSION
+        )
+        .into());
+    }
+    if profile.codec_version != arkiv_db::CODEC_VERSION
         || !profile.admins.is_empty()
         || number::<u64>(&profile.pricing.gas_price_wei)? != crate::accounts::GAS_PRICE_WEI
     {
@@ -1362,12 +1372,13 @@ mod tests {
     fn compiled_preset_expansion_is_frozen() {
         assert_eq!(
             sha256(PRESET.as_bytes()),
-            "1fc368aaa5e9c54a1675fdefe7472a2b2f28b0dfea3cee84c2f03e47d961e2f7"
+            "de464c4f665c5c406d3c028018fbfe96b0928cd6203be3c4ab4dc8f89676f628"
         );
-        // Version 4 keeps the bytes it was released with.
+        // Version 4 keeps the bytes it was released with, but for the state
+        // layout, which every profile names and which this build requires.
         assert_eq!(
             sha256(PRESET_4.as_bytes()),
-            "1cd8e56e98b9a1345f35887087a18f54b9981db7d34522ebf0b464d3f50b02ec"
+            "c0e710657c6d343b426016dbd4850c82d0c01be07ed1428d79843f8284a2fa72"
         );
         // The two versions differ only in the expiry capacity.
         assert_eq!(
@@ -1388,10 +1399,12 @@ mod tests {
         );
         let earlier = compile(&fixture.inline()).unwrap();
         assert_eq!(earlier.genesis.genesis.params.expiry_per_block, 16);
-        // The genesis hash this example had when version 4 was the preset.
+        // The genesis hash this example had when version 4 was the preset,
+        // under state layout 3 (re-pinned when the layout changed the state
+        // root; nothing else of the genesis changed).
         assert_eq!(
             crate::simulator::wire::hex(earlier.genesis.hash().as_slice()),
-            "0xc00c9c3ace005de2c79cf7389b9eba7857b24a28071edcb5eb8b8bc2111447a4"
+            "0x63b91b477a645607bf1fb3f54ae60e1adb0dba487d925578e52b33c3718eee90"
         );
         assert_ne!(earlier.genesis.hash(), current.genesis.hash());
         // A chain authored with version 4 still locks, builds and verifies.
@@ -1613,6 +1626,27 @@ mod tests {
             fixture.change(&fixture.0.join("profiles/custom.toml"), from, to);
             assert!(compile(&fixture.inline()).is_err(), "accepted {to:?}");
             fixture.change(&fixture.0.join("profiles/custom.toml"), to, from);
+        }
+        // A profile of an earlier state layout is refused, naming both.
+        for old in ["1", "2"] {
+            let to = format!("state_layout = {old}");
+            fixture.change(
+                &fixture.0.join("profiles/custom.toml"),
+                "state_layout = 3",
+                &to,
+            );
+            let error = compile(&fixture.inline()).err().expect("layout refused");
+            assert!(
+                error.to_string().contains(&format!(
+                    "profile state layout {old} is not this build's layout 3"
+                )),
+                "{error}"
+            );
+            fixture.change(
+                &fixture.0.join("profiles/custom.toml"),
+                &to,
+                "state_layout = 3",
+            );
         }
         // A hundred years is the longest cap.
         fixture.change(

@@ -99,15 +99,15 @@ fn literal_authentication_layout_vectors() {
     );
     assert_eq!(
         trust.genesis_hash.to_string(),
-        "0xe92f8fe19ebb5cde67034d3475c622c8616314be2804895ce0d4c72f99002ccb"
+        "0x6ff3c3de7e32fbb3af33bc69d4250022a99d54b68c380d8f712a41cc4572be7c"
     );
     assert_eq!(
         signing_message(trust.genesis_hash, &header).to_string(),
-        "0x5327b8b6544434eea63cc0c0df52463edcdec7c5a5b1139203e0c1d63ace6f54"
+        "0x9cac791614184a00ff7e76c240b21ff282329cbae34d9cf3a8ac364e58bc43d7"
     );
     assert_eq!(
         wire::hex(&signed.signature),
-        "0x86145c3a85be7ee76afad32bcf0e2fe9e52833585f71328e1e89398a0510cff9d756225aff7da27541171ff02b46f32a0221e43c4c86c2dd62dd598d56c72c01"
+        "0x360b1a4d94ac031191b54d0853974821a69739d4983ef0a175ca81d28f4ad462a2b33931ad6ed8f229a8af3afd6f8b2ac120273ee0d43a4cff31394d28fab40a"
     );
     assert_eq!(decode_exact::<SignedHeader>(&envelope).unwrap(), signed);
     let mut bad = envelope.clone();

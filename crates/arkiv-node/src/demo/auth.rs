@@ -15,7 +15,11 @@ pub struct TrustConfig {
 fn version(d: &mut Decoder<'_>, kind: &'static str) -> std::result::Result<(), DecodeError> {
     let version = d.u32()?;
     if version != 1 {
-        return Err(DecodeError::UnsupportedVersion { kind, version });
+        return Err(DecodeError::UnsupportedVersion {
+            kind,
+            version,
+            expected: 1,
+        });
     }
     Ok(())
 }

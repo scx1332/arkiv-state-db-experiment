@@ -305,6 +305,7 @@ impl Decode for Genesis {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "block format",
                 version: format_version,
+                expected: FORMAT_VERSION,
             });
         }
         let protocol_version = decoder.u32()?;
@@ -312,6 +313,7 @@ impl Decode for Genesis {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "protocol",
                 version: protocol_version,
+                expected: PROTOCOL_VERSION,
             });
         }
         Ok(Self {
@@ -378,6 +380,7 @@ impl Decode for Header {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "header",
                 version,
+                expected: FORMAT_VERSION,
             });
         }
         Ok(Self {

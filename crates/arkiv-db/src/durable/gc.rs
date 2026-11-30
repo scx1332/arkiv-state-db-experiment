@@ -33,17 +33,20 @@ use arkiv_db_trie::{EMPTY_ROOT_HASH, MerkleMap, NodeLoader, TrieError, TrieKey, 
 /// - for a catalog value ([`NamespaceState`], in a value object or inline),
 ///   the roots of its four non-empty maps, in that namespace's space
 ///   (strict);
-/// - in a namespace space, every value of 40 bytes that reads as a
-///   non-empty map handle (`root ‖ len`): a term's posting map. Other
-///   values of that length (a raw value or a row) cannot be told apart by
+/// - in a namespace space, every value of 40 bytes that reads as a chunked
+///   posting (`len ‖ root` with `len` above
+///   [`POSTING_DIRECT_MAX`](crate::POSTING_DIRECT_MAX) and a non-empty
+///   root): the root of a term's posting directory. Other values of that
+///   length (a raw value, a row or a container) cannot be told apart by
 ///   their bytes, so the edge is speculative: it may name nothing, which
-///   only delays deletion of what it does name;
+///   only delays deletion of what it does name. A direct posting (at most
+///   seven ids, and 40 bytes for four) and a container reference nothing;
 /// - host values reference nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineGraph;
 
 /// [`ObjectGraph::version`] of [`EngineGraph`].
-pub const ENGINE_GRAPH_VERSION: u32 = 1;
+pub const ENGINE_GRAPH_VERSION: u32 = 2;
 
 impl ObjectGraph for EngineGraph {
     fn version(&self) -> u32 {
@@ -83,12 +86,12 @@ impl ObjectGraph for EngineGraph {
                     if value.len() != 40 {
                         continue;
                     }
-                    let len = u64::from_be_bytes(value[32..].try_into().expect("8 bytes"));
-                    if len == 0 || value[..32] == EMPTY_ROOT_HASH.0 {
+                    let len = u64::from_be_bytes(value[..8].try_into().expect("8 bytes"));
+                    if len <= crate::POSTING_DIRECT_MAX || value[8..] == EMPTY_ROOT_HASH.0 {
                         continue;
                     }
                     let mut id = [0u8; 32];
-                    id.copy_from_slice(&value[..32]);
+                    id.copy_from_slice(&value[8..]);
                     out.push(Edge {
                         space,
                         id,
@@ -286,19 +289,19 @@ pub fn check_snapshot(store: &dyn VersionedStore, sequence: u64) -> Result<u64, 
             whole(store, &leaf.records, space, objects, &mut |_| Ok(()))?;
             whole(store, &leaf.typed.keys, space, objects, &mut |_| Ok(()))?;
             whole(store, &leaf.typed.rows, space, objects, &mut |_| Ok(()))?;
-            let mut postings = Vec::new();
+            let mut directories = Vec::new();
             whole(
                 store,
                 &leaf.typed.terms,
                 space,
                 objects,
                 &mut |p: &Posting| {
-                    postings.push(p.0.clone());
+                    directories.extend(p.directory().cloned());
                     Ok(())
                 },
             )?;
-            for posting in postings {
-                whole(store, &posting, space, objects, &mut |_| Ok(()))?;
+            for directory in directories {
+                whole(store, &directory, space, objects, &mut |_| Ok(()))?;
             }
             Ok(())
         };

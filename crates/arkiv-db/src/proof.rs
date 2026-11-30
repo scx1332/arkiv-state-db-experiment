@@ -8,14 +8,18 @@
 //! state's authenticated index and the execution invariant that the index
 //! describes the live rows; this is not an execution or consensus proof.
 //!
-//! Every equality page carries the entire posting set. Read accounting is
-//! version 4 for these proof APIs; the write and read rules of
+//! Every equality page carries the evidence of the entire posting set: the
+//! term entry itself for a direct posting, and a complete witness of the
+//! posting's directory for a chunked one (see [`posting`]). Read accounting
+//! is version 4 for these proof APIs; the write and read rules of
 //! [`MODEL_VERSION`](crate::MODEL_VERSION) are unchanged.
 //! See `docs/eq-proof-charges.md` for charges and conservative reservations.
 
 use std::fmt;
 
+mod posting;
 mod range;
+pub use posting::{InspectedContainer, InspectedPostingSet};
 pub(crate) use range::generate_range;
 pub use range::{
     InspectedRangeInterval, InspectedRangeLeaf, InspectedRangePosting, RANGE_PROOF_PROFILE,
@@ -23,13 +27,13 @@ pub use range::{
     verify_range, verify_range_inspected,
 };
 
-use arkiv_db_trie::{KeyRange, MemoryOnly, MerkleMap, Probe, TrieKey, TrieValue, walk};
+use arkiv_db_trie::{KeyRange, MerkleMap, Probe, TrieKey, TrieValue, walk};
 
 use crate::{
     B256, Budget, Cell, CellKind, CellName, Decode, DecodeError, Decoder, Encode, Encoder, Limits,
     NamespaceId, OperationClass as Op, Outcome, Receipt, ReceiptKind, RecordId, RecordKey,
     Rejection, Row, StateHeader, TypeTag, Value, digest, encode,
-    layout::{Catalog, Member, NamespaceState, Posting, PostingMap, StoredRecord, TermKey},
+    layout::{Catalog, NamespaceState, Posting, StoredRecord, TermKey},
     meter::Meter,
     nodes::{Loader, NamespaceLoaders, Nodes},
 };
@@ -204,7 +208,12 @@ impl Default for ProofLimits {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofError {
-    UnsupportedVersion,
+    /// A proof or request of another version than this build's (a layout-2
+    /// proof, for instance).
+    UnsupportedVersion {
+        found: u32,
+        expected: u32,
+    },
     UnsupportedProof,
     InvalidRequest,
     CursorMismatch,
@@ -221,8 +230,14 @@ impl fmt::Display for ProofError {
 impl std::error::Error for ProofError {}
 impl From<DecodeError> for ProofError {
     fn from(error: DecodeError) -> Self {
-        if matches!(error, DecodeError::UnsupportedVersion { .. }) {
-            Self::UnsupportedVersion
+        if let DecodeError::UnsupportedVersion {
+            version, expected, ..
+        } = error
+        {
+            Self::UnsupportedVersion {
+                found: version,
+                expected,
+            }
         } else {
             Self::InvalidProof
         }
@@ -276,16 +291,6 @@ pub struct InspectedMapPath {
     pub trace: arkiv_db_trie::VerifiedPath,
 }
 
-/// Posting completeness uses reconstruction from ALL ordered ids, not point
-/// paths. The authenticated term leaf supplies the root and entry count.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InspectedPostingSet {
-    pub authenticated_root: Option<B256>,
-    pub reconstructed_root: B256,
-    pub ids: Vec<RecordId>,
-    pub selected_ids: Vec<RecordId>,
-}
-
 /// Details from the exact witness accepted by the complete Eq verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqInspection {
@@ -312,7 +317,11 @@ fn invalid_codec(reason: &'static str) -> DecodeError {
 fn version(d: &mut Decoder<'_>, kind: &'static str) -> Result<(), DecodeError> {
     let version = d.u32()?;
     if version != PROOF_VERSION {
-        return Err(DecodeError::UnsupportedVersion { kind, version });
+        return Err(DecodeError::UnsupportedVersion {
+            kind,
+            version,
+            expected: PROOF_VERSION,
+        });
     }
     Ok(())
 }
@@ -598,35 +607,6 @@ fn proven_namespace(
     Ok(Some(namespace))
 }
 
-/// Read `count` strictly ascending posting ids, passing each to `visit`, and
-/// return the root of the posting map they form.
-fn rebuilt_posting_root(
-    d: &mut Decoder<'_>,
-    count: usize,
-    meter: &mut VerifyMeter,
-    mut visit: impl FnMut(RecordId) -> Result<(), ProofError>,
-) -> Result<B256, ProofError> {
-    let mut rebuilt = PostingMap::new();
-    let mut last = None;
-    for _ in 0..count {
-        let id: RecordId = d.get()?;
-        if last.is_some_and(|last| last >= id) {
-            return Err(ProofError::InvalidProof);
-        }
-        visit(id)?;
-        // At most 17 nodes of a posting path, with conservative encoding,
-        // hashing and node allocation capacity reserved before insertion.
-        meter.work(17 * 1024)?;
-        meter.allocate(17 * 1024)?;
-        rebuilt = rebuilt
-            .insert(&id, Member, &MemoryOnly, &mut Probe::new())
-            .map_err(|_| ProofError::InvalidProof)?
-            .0;
-        last = Some(id);
-    }
-    Ok(rebuilt.root_hash())
-}
-
 /// Read the row `id` and its key binding, and check that the row carries the
 /// attribute `term`.
 fn verified_row(
@@ -769,7 +749,8 @@ fn verify_eq_inner(
     let namespace = namespace.ok_or(ProofError::InvalidProof)?;
     let term_key = TermKey::value(&request.query.attribute, &request.query.value);
     // A term path visits at most `2 · L + 1` nodes for the instance's
-    // longest term key `L` (term values are always inline).
+    // longest term key `L` (term values, at most 64 bytes, are always
+    // inline).
     let term_path = read_path(
         &mut d,
         2 * TermKey::max_len_for(&limits) + 1,
@@ -792,34 +773,19 @@ fn verify_eq_inner(
         .map_err(|_| ProofError::InvalidProof)?;
     if posting
         .as_ref()
-        .is_some_and(|p| p.0.len() > caps.max_posting_ids as u64)
+        .is_some_and(|p| p.len() > caps.max_posting_ids as u64)
     {
         return Err(ProofError::ProofLimitExceeded);
     }
-    let count = bounded_count(&mut d, caps.max_posting_ids, 8)?;
-    if posting.as_ref().map_or(0, |p| p.0.len()) != count as u64 {
-        return Err(ProofError::InvalidProof);
-    }
-    meter.allocate(count * size_of::<RecordId>())?;
-    let mut ids = Vec::with_capacity(count);
-    let rebuilt_root = rebuilt_posting_root(&mut d, count, &mut meter, |id| {
-        ids.push(id);
-        Ok(())
-    })?;
-    if let Some(posting) = &posting
-        && rebuilt_root != posting.0.root_hash()
-    {
-        return Err(ProofError::InvalidProof);
-    }
+    let (ids, set) =
+        posting::proven_posting(&mut d, posting.as_ref(), &mut meter, inspection.is_some())?;
+    let count = ids.len();
     let (expected, next) = page_slice(&ids, request)?;
     if let Some(inspection) = inspection.as_deref_mut() {
         meter.allocate((ids.len() + expected.len()) * size_of::<RecordId>())?;
-        inspection.posting_set = Some(InspectedPostingSet {
-            authenticated_root: posting.as_ref().map(|p| p.0.root_hash()),
-            reconstructed_root: rebuilt_root,
-            ids: ids.clone(),
-            selected_ids: expected.to_vec(),
-        });
+        let mut set = set.ok_or(ProofError::InvalidProof)?;
+        set.selected_ids = expected.to_vec();
+        inspection.posting_set = Some(set);
     }
     let rows_count = bounded_count(&mut d, caps.max_page_rows.min(limits.max_page), 16)?;
     if rows_count != expected.len() {
@@ -1091,7 +1057,7 @@ pub(crate) fn generate(
             .map_err(|_| ProofError::StorageUnavailable)?;
         if posting
             .as_ref()
-            .is_some_and(|p| p.0.len() > caps.max_posting_ids as u64)
+            .is_some_and(|p| p.len() > caps.max_posting_ids as u64)
         {
             return Err(ProofError::ProofLimitExceeded);
         }
@@ -1103,23 +1069,10 @@ pub(crate) fn generate(
             TermKey::max_len_for(&limits),
         )?;
         write_path(&mut e, &term_path);
-        serving.append(4)?;
-        let mut ids = Vec::new();
-        if let Some(posting) = posting {
-            posting_count =
-                usize::try_from(posting.0.len()).map_err(|_| ProofError::ProofLimitExceeded)?;
-            let mut iter = posting.0.iter(&loaders.postings);
-            for _ in 0..posting_count {
-                serving.append(8)?;
-                serving.meter.charge(Op::PostingEntry, 1)?;
-                let (id, Member) = iter
-                    .next()
-                    .ok_or(ProofError::InvalidProof)?
-                    .map_err(|_| ProofError::StorageUnavailable)?;
-                ids.push(id);
-            }
-        }
-        e.put(&ids);
+        let witness = serving.directory_witness(posting.as_ref(), &loaders.postings)?;
+        posting::write_witness(&mut e, &witness);
+        let ids = serving.posting_ids(posting.as_ref(), &loaders.postings)?;
+        posting_count = ids.len();
         let (selected, next) = page_slice(&ids, request)?;
         serving.append(4)?;
         e.length(selected.len());

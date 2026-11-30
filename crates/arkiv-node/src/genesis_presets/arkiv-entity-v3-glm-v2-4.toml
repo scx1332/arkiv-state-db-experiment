@@ -2,7 +2,7 @@
 schema = "arkiv-genesis-profile-v1"
 entity_rules = "arkiv-entity-v3"
 account_rules = "glm-v2"
-state_layout = 2
+state_layout = 3
 codec_version = 1
 admins = []
 

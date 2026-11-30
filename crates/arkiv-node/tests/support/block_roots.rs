@@ -1,4 +1,4 @@
-//! Independent state-format-2 leaf construction over the logical block model.
+//! Independent state-format-3 entry construction over the logical block model.
 //! No engine codec/layout/digest or trie implementation under test is used.
 
 use super::{CellKind, Model, Value, Weights};
@@ -82,6 +82,45 @@ fn handle(m: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
     b
 }
 
+/// A term's posting, built by hand: `len ‖ ids` (eight bytes each) for at
+/// most seven ids, else `len ‖ directory root`, the directory mapping each
+/// chunk (`id >> 14`, eight bytes) to its container: the low 14 bits of its
+/// ids as `u16` big-endian below 1,024 ids, else a 2,048-byte bitmap (low
+/// part `i` is bit `0x80 >> (i & 7)` of byte `i >> 3`).
+fn posting(ids: &BTreeSet<u64>) -> Vec<u8> {
+    let mut b = (ids.len() as u64).to_be_bytes().to_vec();
+    if ids.len() <= 7 {
+        for id in ids {
+            b.extend(id.to_be_bytes());
+        }
+        return b;
+    }
+    let mut chunks: BTreeMap<u64, Vec<u16>> = BTreeMap::new();
+    for id in ids {
+        chunks
+            .entry(id >> 14)
+            .or_default()
+            .push((id & 0x3fff) as u16);
+    }
+    let directory: BTreeMap<Vec<u8>, Vec<u8>> = chunks
+        .into_iter()
+        .map(|(chunk, lows)| {
+            let container = if lows.len() < 1_024 {
+                lows.iter().flat_map(|low| low.to_be_bytes()).collect()
+            } else {
+                let mut bitmap = vec![0u8; 2_048];
+                for low in &lows {
+                    bitmap[usize::from(low >> 3)] |= 0x80 >> (low & 7);
+                }
+                bitmap
+            };
+            (chunk.to_be_bytes().to_vec(), container)
+        })
+        .collect();
+    b.extend(trie_support::reference::root(&directory));
+    b
+}
+
 fn schedule(w: Weights) -> Vec<u8> {
     let mut b = w.id.to_be_bytes().to_vec();
     b.extend(31u32.to_be_bytes());
@@ -162,13 +201,7 @@ pub(super) fn root(model: &Model) -> B256 {
         }
         let terms = posts
             .into_iter()
-            .map(|(k, ids)| {
-                let members = ids
-                    .into_iter()
-                    .map(|id| (id.to_be_bytes().to_vec(), vec![1]))
-                    .collect();
-                (k, handle(&members))
-            })
+            .map(|(k, ids)| (k, posting(&ids)))
             .collect();
         let mut leaf = id.to_be_bytes().to_vec();
         leaf.extend(bytes(ns.name.as_str().as_bytes()));
@@ -194,7 +227,7 @@ pub(super) fn root(model: &Model) -> B256 {
         key[1..9].copy_from_slice(&height.to_be_bytes());
         host.insert(key, bytes(&count.to_be_bytes()));
     }
-    let mut header = 2u32.to_be_bytes().to_vec();
+    let mut header = 3u32.to_be_bytes().to_vec();
     header.extend(handle(&catalog));
     header.extend(model.next_namespace.to_be_bytes());
     header.extend(schedule(model.pending));

@@ -157,7 +157,7 @@ inherit the peer's retention.
 
 `durable::reachability::reachability(store, &[n...])` walks the head and then
 older snapshots through their typed maps (catalog, then per namespace records,
-keys, rows, terms and each term's posting map; host), visiting subtrees shared
+keys, rows, terms and each chunked posting's directory; host), visiting subtrees shared
 between snapshots once (the visited set is keyed by space, map kind and id,
 because equal bytes can be a plain leaf in one map and a nested-root holder in
 another). For each requested `n` it reports per space the distinct objects and

@@ -19,7 +19,7 @@
 use std::{ops::Bound, sync::Arc};
 
 use crate::trie_support::reference;
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::B256;
 use alloy_trie::EMPTY_ROOT_HASH;
 use arkiv_db::{
     BlockNumber, Branch, Budget, Engine, EngineError, Limits, MapKind, OwnerId, PriceSchedule,
@@ -439,12 +439,22 @@ fn a_storage_error_poisons_the_branch_and_records_nothing() {
     );
 }
 
-/// The encoded single-leaf catalog node for 8-byte key `id` and `value`:
-/// `[hex_prefix(16 nibbles, leaf), value]`.
-fn single_leaf(id: u64, value: &[u8]) -> Vec<u8> {
-    let mut path = vec![0x20];
-    path.extend(id.to_be_bytes());
-    reference::list(&[reference::string(&path), reference::string(value)])
+/// The map of one entry, `value` under the 8-byte key `id`, built by the
+/// independent reference trie: a bucket of one entry and, for a value of
+/// more than 64 bytes, its value object. Returns the root and the objects,
+/// staged under `space` and `map`.
+fn single_entry(space: SpaceId, map: MapKind, id: u64, value: &[u8]) -> (B256, Vec<StagedObject>) {
+    let entries = std::collections::BTreeMap::from([(id.to_be_bytes().to_vec(), value.to_vec())]);
+    let objects = reference::object_bytes(&entries)
+        .into_iter()
+        .map(|(object, bytes)| StagedObject {
+            space,
+            map,
+            id: object.0,
+            bytes,
+        })
+        .collect();
+    (reference::root(&entries), objects)
 }
 
 /// A catalog leaf for namespace `descriptor_id` with the given map handles.
@@ -464,15 +474,8 @@ fn catalog_value(descriptor_id: u64, next_record: u64, handles: [(B256, u64); 4]
 
 /// A state with one catalog entry under key `id` holding `value`.
 fn crafted(store: &Arc<ObjectStore>, id: u64, value: Vec<u8>) -> Result<Engine, StorageError> {
-    let node = single_leaf(id, &value);
-    let root = keccak256(&node);
-    let object = StagedObject {
-        space: SpaceId::Catalog,
-        map: MapKind::Catalog,
-        id: root.0,
-        bytes: node,
-    };
-    stage(store, vec![object]);
+    let (root, objects) = single_entry(SpaceId::Catalog, MapKind::Catalog, id, &value);
+    stage(store, objects);
     let header = StateHeader {
         format: arkiv_db::STATE_FORMAT,
         catalog_root: root,
@@ -608,16 +611,14 @@ fn rows_whose_attributes_cannot_be_indexed_are_corrupt() {
     ];
     for (what, kind, value, readable) in cases {
         let (store, _) = reopen(&honest.state_header(), honest.staged_objects());
-        // A single-leaf row map: id 1 → the crafted row.
-        let node = single_leaf(1, &row_value(kind, &value));
-        let rows_root = keccak256(&node);
-        let object = StagedObject {
-            space: SpaceId::Namespace(1),
-            map: MapKind::Rows,
-            id: rows_root.0,
-            bytes: node,
-        };
-        stage(&store, vec![object]);
+        // A row map of one entry: id 1 → the crafted row.
+        let (rows_root, objects) = single_entry(
+            SpaceId::Namespace(1),
+            MapKind::Rows,
+            1,
+            &row_value(kind, &value),
+        );
+        stage(&store, objects);
         let leaf = catalog_value(
             1,
             2,

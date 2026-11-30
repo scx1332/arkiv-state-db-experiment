@@ -55,8 +55,8 @@ use crate::{
 ///
 /// A change to any layout, tag or rule needs a new version; decoders of one
 /// version never accept another version's bytes as their own. Independent
-/// of [`LAYOUT_VERSION`](crate::LAYOUT_VERSION): layout 2 changed only trie
-/// key encodings, none of the codec's layouts.
+/// of [`LAYOUT_VERSION`](crate::LAYOUT_VERSION): layouts 2 and 3 changed
+/// only trie encodings, none of the codec's layouts.
 pub const CODEC_VERSION: u32 = 1;
 
 // Enum tags. Every table is documented in docs/block-format.md; a tag is
@@ -161,6 +161,8 @@ pub enum DecodeError {
         kind: &'static str,
         /// The version found.
         version: u32,
+        /// The version this build reads.
+        expected: u32,
     },
     /// Fields that decode individually but violate an invariant of the
     /// type, such as a map root paired with an impossible entry count.
@@ -194,9 +196,14 @@ impl fmt::Display for DecodeError {
                 "price schedule has {found} classes, expected {expected}"
             ),
             Self::OutOfRange { kind } => write!(formatter, "{kind} out of range"),
-            Self::UnsupportedVersion { kind, version } => {
-                write!(formatter, "unsupported {kind} version {version}")
-            }
+            Self::UnsupportedVersion {
+                kind,
+                version,
+                expected,
+            } => write!(
+                formatter,
+                "unsupported {kind} version {version}: this build reads version {expected}"
+            ),
             Self::Invalid { kind, reason } => write!(formatter, "invalid {kind}: {reason}"),
         }
     }

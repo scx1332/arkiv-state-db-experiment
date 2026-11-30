@@ -119,7 +119,8 @@ header. Old values and posting sets survive later changes and reopen.
 The persisted object limit defaults to 1 MiB of encoded trie bytes. redb
 checks its value guard before copying; metadata and manifests have separate
 fixed-format caps. Preparation first preflights all reachable new nodes,
-including nested namespace/posting maps, before leaf encoding or root
+including nested namespace maps and posting directories, before value
+encoding or root
 hashing. Fallible staging stops at configured object, payload and visit
 limits; stored subtrees incur no staging reads.
 

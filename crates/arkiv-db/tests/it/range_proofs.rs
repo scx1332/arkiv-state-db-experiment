@@ -2,7 +2,7 @@
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use arkiv_db::{
-    B256, Budget, Decoder, Encoder, Engine, Limits, RecordId, Row, Snapshot, StateHeader, Value,
+    B256, Budget, Decoder, Encoder, Engine, Limits, Row, Snapshot, StateHeader, Value,
     decode_exact, encode,
     proof::{
         ProofError, RangeProofLimits, RangeQuery, RangeRequest, SnapshotRef, VerifiedRange,
@@ -314,6 +314,9 @@ fn every_limit_fails_closed_and_never_becomes_a_partial_page() {
     assert!(verify_range(&r, &range_proof(&snapshot, &r), extreme, Limits::DEFAULT).is_ok());
 }
 
+/// A range response, parsed by hand: the envelope, the catalog path, the
+/// term interval's witness, one directory witness per term (empty for a
+/// direct posting) and the rows.
 #[derive(Clone)]
 struct Wire {
     version: u32,
@@ -323,7 +326,7 @@ struct Wire {
     header: StateHeader,
     catalog: Vec<Vec<u8>>,
     interval: Vec<Vec<u8>>,
-    postings: Vec<Vec<RecordId>>,
+    postings: Vec<Vec<Vec<u8>>>,
     rows: Vec<RowWitness>,
 }
 impl Wire {
@@ -366,9 +369,19 @@ impl Wire {
 
 #[test]
 fn omitted_terms_postings_rows_and_tampered_bindings_cannot_verify() {
+    // 400 records: 20 at position 0, 30 at positions 100 to 108 (a chunked
+    // posting of nine ids), 70 at position 399 and the rest outside the
+    // range. 400 rows and key bindings need several buckets, so the first
+    // and last records' paths end in different buckets of both maps and a
+    // substituted path changes bytes.
     let (engine, _) = fixture(
-        [90, 10, 30, 20, 70, 30]
-            .into_iter()
+        (0..400u64)
+            .map(|position| match position {
+                0 => 20,
+                100..=108 => 30,
+                399 => 70,
+                _ => 1_000 + position,
+            })
             .map(|n| (Value::U64(n), true))
             .collect(),
     );
@@ -381,6 +394,14 @@ fn omitted_terms_postings_rows_and_tampered_bindings_cannot_verify() {
     let bytes = range_proof(&snapshot, &r);
     let wire = Wire::read(&bytes, 3);
     assert_eq!(wire.bytes(), bytes);
+    assert_eq!(verified(&r, &bytes).len(), 11);
+    // Terms 20 and 70 are direct: their ids are in the term entries. Term
+    // 30 is chunked: one bucket holding chunk 0's list.
+    assert!(wire.postings[0].is_empty() && wire.postings[2].is_empty());
+    assert_eq!(wire.postings[1].len(), 1);
+    let (first, last) = (0, wire.rows.len() - 1);
+    assert_ne!(wire.rows[first].1, wire.rows[last].1);
+    assert_ne!(wire.rows[first].2, wire.rows[last].2);
     let reject = |what: &str, change: &dyn Fn(&mut Wire)| {
         let mut changed = wire.clone();
         change(&mut changed);
@@ -391,11 +412,18 @@ fn omitted_terms_postings_rows_and_tampered_bindings_cannot_verify() {
             w.interval.remove(i);
         });
     }
-    for i in 0..wire.postings.len() {
-        reject(&format!("last id of posting {i} omitted"), &|w| {
-            w.postings[i].pop();
-        });
-    }
+    reject("chunked posting's directory omitted", &|w| {
+        w.postings[1].clear();
+    });
+    reject("directory node repeated", &|w| {
+        let node = w.postings[1][0].clone();
+        w.postings[1].push(node);
+    });
+    reject("directory node bit flipped", &|w| w.postings[1][0][5] ^= 1);
+    reject("a directory witness for a direct posting", &|w| {
+        w.postings[0] = w.postings[1].clone();
+    });
+    reject("two terms' evidence swapped", &|w| w.postings.swap(0, 1));
     for i in 0..wire.rows.len() {
         reject(&format!("row witness {i} omitted"), &|w| {
             w.rows.remove(i);
@@ -404,22 +432,12 @@ fn omitted_terms_postings_rows_and_tampered_bindings_cannot_verify() {
     reject("interval node repeated", &|w| {
         w.interval.push(w.interval[0].clone())
     });
-    reject("posting reversed", &|w| w.postings[1].reverse());
     reject("row witnesses swapped", &|w| w.rows.swap(0, 1));
-    // With unpadded 9-byte key encodings the key-binding leaves are inline,
-    // so two bindings can share one path; then cut the path instead.
     reject("key binding of another row", &|w| {
-        if w.rows[0].2 == w.rows[1].2 {
-            w.rows[0].2.pop();
-        } else {
-            w.rows[0].2 = w.rows[1].2.clone();
-        }
+        w.rows[first].2 = w.rows[last].2.clone()
     });
     reject("row path of another row", &|w| {
-        w.rows[0].1 = w.rows[1].1.clone()
-    });
-    reject("posting id of another term", &|w| {
-        w.postings[1][0] = w.postings[0][0]
+        w.rows[first].1 = w.rows[last].1.clone()
     });
     reject("state header changed", &|w| w.header.catalog_len += 1);
     reject("snapshot height changed", &|w| w.snapshot.height += 1);
@@ -449,11 +467,35 @@ fn omitted_terms_postings_rows_and_tampered_bindings_cannot_verify() {
 }
 
 #[test]
+fn a_range_proof_of_another_layout_is_refused_naming_both_versions() {
+    let (engine, _) = fixture(vec![(Value::U64(5), true)]);
+    let snapshot = engine.head_snapshot();
+    let r = request(&snapshot, Included(Value::U64(1)), Unbounded);
+    let bytes = range_proof(&snapshot, &r);
+    assert_eq!(&bytes[..4], &3u32.to_be_bytes());
+    for found in [1u32, 2, 4] {
+        let mut old = bytes.clone();
+        old[..4].copy_from_slice(&found.to_be_bytes());
+        assert_eq!(
+            verify(&r, &old),
+            Err(ProofError::UnsupportedVersion { found, expected: 3 })
+        );
+    }
+}
+
+#[test]
 fn reopened_proof_reads_only_matching_index_region_and_selected_rows() {
     use arkiv_db::{MapKind, OperationClass as Op};
     use arkiv_db_storage::versioned::SpaceId;
     use std::collections::BTreeSet;
-    let (engine, _) = fixture((0..300).map(|n| (Value::U64(n * 100), true)).collect());
+    // 300 values 100 apart, and twenty records of value 50: a chunked
+    // posting outside the range.
+    let (engine, _) = fixture(
+        (0..300)
+            .map(|n| (Value::U64(n * 100), true))
+            .chain((0..20).map(|_| (Value::U64(50), true)))
+            .collect(),
+    );
     let original = engine.head_snapshot();
     let r = request(
         &original,
@@ -487,6 +529,9 @@ fn reopened_proof_reads_only_matching_index_region_and_selected_rows() {
         .flat_map(|(_, path, _)| path)
         .map(alloy_primitives::keccak256)
         .collect::<BTreeSet<_>>();
+    // The three terms in range hold one id each: direct postings, so no
+    // directory is read at all.
+    assert!(wire.postings.iter().all(Vec::is_empty));
     let (kept, removed): (Vec<_>, Vec<_>) =
         original
             .staged_objects()
@@ -494,11 +539,22 @@ fn reopened_proof_reads_only_matching_index_region_and_selected_rows() {
             .partition(|o| match o.map {
                 MapKind::Terms => needed_terms.contains(&o.id),
                 MapKind::Rows => needed_rows.contains(&o.id),
+                MapKind::Postings => false,
                 _ => true,
             });
-    assert!(
-        removed.len() > 500,
-        "unrelated term and row leaves must be unavailable"
+    // Every term, row and directory object the proof does not supply is
+    // unavailable: 300 terms and 320 rows fill several buckets each, of
+    // which the interval needs at most two and three rows at most three.
+    // Two postings outside the range are chunked: the existence term's (320
+    // ids: one bucket and its 640-byte list as a value object) and value
+    // 50's (twenty ids: one bucket), three directory objects in all.
+    let count = |map| removed.iter().filter(|o| o.map == map).count();
+    assert!(count(MapKind::Terms) > 0, "unrelated term buckets removed");
+    assert!(count(MapKind::Rows) > 0, "unrelated row buckets removed");
+    assert_eq!(
+        count(MapKind::Postings),
+        3,
+        "the outside directories removed"
     );
     let (store, reopened) = reopen(&original.state_header(), kept);
     let snapshot = reopened.head_snapshot();
@@ -535,20 +591,22 @@ fn inspected_range_connects_exact_boundary_nodes_postings_and_rows() {
     let interval = inspection.interval.unwrap();
     assert_eq!(interval.root, roots.terms.0);
     let leaves = interval.leaves.iter().flatten().collect::<Vec<_>>();
-    // The excluded endpoint 20 is never included. Its leaf is not even
-    // opened: exclusive endpoints compare whole keys, so the subtree whose
-    // smallest key is the endpoint itself is outside.
-    assert!(
-        !leaves
-            .iter()
-            .any(|l| l.value == Some(Value::U64(20)) && l.included)
+    // Five value terms and the existence term weigh far less than a
+    // bucket: the interval opens the one bucket that holds them all, whole.
+    // Its entries outside the interval (the existence term, 9, the excluded
+    // endpoint 20, and 21) appear, decoded but never included; exactly 10
+    // and 15 are included.
+    assert_eq!(interval.trace.nodes.len(), 1);
+    let shown: Vec<(Option<Value>, bool)> = leaves
+        .iter()
+        .map(|l| (l.value.clone(), l.included))
+        .collect();
+    let mut expected = vec![(None, false)];
+    expected.extend(
+        [(9, false), (10, true), (15, true), (20, false), (21, false)]
+            .map(|(n, included)| (Some(Value::U64(n)), included)),
     );
-    assert!(
-        !leaves
-            .iter()
-            .any(|l| l.value == Some(Value::U64(9)) || l.value == Some(Value::U64(21)))
-    );
-    assert_eq!(leaves.iter().filter(|l| l.included).count(), 2);
+    assert_eq!(shown, expected);
     assert_eq!(inspection.posting_sets.len(), 2);
     for (term, expected) in inspection.posting_sets.iter().zip([2, 3]) {
         let leaf = interval.leaves[term.term_node_index]
@@ -557,8 +615,10 @@ fn inspected_range_connects_exact_boundary_nodes_postings_and_rows() {
             .unwrap();
         assert_eq!(leaf.value.as_ref(), Some(&term.value));
         assert_eq!(leaf.key, term.term_key);
-        assert_eq!(Some(leaf.posting_root), term.posting.authenticated_root);
-        assert_eq!(leaf.posting_root, term.posting.reconstructed_root);
+        // One id: a direct posting, whose id is in the term entry.
+        assert_eq!(leaf.directory_root, term.posting.directory_root);
+        assert_eq!(leaf.directory_root, None);
+        assert_eq!(leaf.direct_ids, term.posting.ids);
         assert_eq!(term.posting.ids, vec![rid(expected)]);
         assert_eq!(term.posting.ids, term.posting.selected_ids);
         for map in [arkiv_db::MapKind::Rows, arkiv_db::MapKind::Keys] {

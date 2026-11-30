@@ -76,10 +76,12 @@ fn namespace_preflight(
     leaf.typed
         .terms
         .preflight_with(cap, budget, &mut |posting: &Posting, budget| {
-            posting
-                .0
-                .preflight_with(cap, budget, &mut |_, _| Ok::<_, DurableError>(1))?;
-            Ok::<_, DurableError>(40)
+            if let Some(directory) = posting.directory() {
+                directory.preflight_with(cap, budget, &mut |container, _| {
+                    Ok::<_, DurableError>(container.bytes().len())
+                })?;
+            }
+            Ok::<_, DurableError>(posting.encoded_len())
         })?;
     Ok(208 + leaf.descriptor.name.as_str().len())
 }
@@ -145,8 +147,10 @@ impl Staging {
                     sink,
                     budget,
                     &mut |posting: &Posting, sink, budget| {
-                        sink.simple(&posting.0, space, budget)?;
-                        sink.space = space;
+                        if let Some(directory) = posting.directory() {
+                            sink.simple(directory, space, budget)?;
+                            sink.space = space;
+                        }
                         Ok(())
                     },
                 )?;

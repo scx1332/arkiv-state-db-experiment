@@ -209,31 +209,31 @@ fn preimages_are_explicit_and_golden() {
     // Explicit byte-layout vectors pinned across dependency changes.
     assert_eq!(
         hex::encode(g.hash().as_slice()),
-        "abcd7ff7bbffb39ba38c7425b7e1bc62067f43b91337f932fa5c1b30f56aa1e4"
+        "f6faa71289a76471cb42754ec6a3a952e988709116ba89688cf72e74364620cf"
     );
     assert_eq!(
         hex::encode(tx.intent_digest().as_slice()),
-        "86593c2439e228a69b2d932d0aabb10993bd645c8a094860c2c126504a5a243c"
+        "c55ed0c2627ee950e1b69d385de7b18de7fae7aaa9799a536e3990e245676442"
     );
     assert_eq!(
         hex::encode(tx.hash().as_slice()),
-        "df0b6f89a7f62cf57c39d80b5b02ef229eb5cb8332a82daeda288499ac097077"
+        "0328f86a3593016a336bd745a5b51a5fc200f16398d1fcb6b11552c7931244a7"
     );
     assert_eq!(
         hex::encode(inputs.digest().as_slice()),
-        "8d65882c69b36e646014d841631a1487f9cc1f37d35da8f13cde0a4e59e2973b"
+        "85d28286228c0da42e2428d30e5edc9b80229ad41333dcc5f9d81497f6e35205"
     );
     assert_eq!(
         hex::encode(header.intent_digest().as_slice()),
-        "9dbada0df4eadbed5c827cbb4b20403b8dcecce9c0123b1296398af79d2f1dfe"
+        "4a39ddcbc0fe429089c19b5c1a407d14391e3b6fc0a85b3928f89bbd35f4a442"
     );
     assert_eq!(
         hex::encode(tx.signature),
-        "8d0dd98ccc63db4657452f56570bda52b59f5cb93a102f7b6d17761c4a1a157c5711e6a10ad898e6afee151858a2e3f27255694f1fa658787b46066f66c527ef01"
+        "4b54b56a1bb8a64c40f5927bc1a6da0d1b6b1a0d8d02168b078fcb7f4defa0de54fba6938f572f06f00497e64d11acb013aafcc915e5554ef04738abced8df7200"
     );
     assert_eq!(
         hex::encode(header.signature),
-        "fbeae3e8d997fc820d9e423c6129586b50b90ee5bb84ff745d7a33f0caae65d3132235c22dd3a0b3d7d549a0a1c50322d69b1c5bcdc4e89335c15abd451e200d01"
+        "3945673c2e9ac6474716dce965c6db445aeb0cf7c9f99d8c26fb627764b1519800240cc0be08e530cd27599bb4498b64a4cf9a9735f55a28be67b22cd0feb6e201"
     );
 }
 

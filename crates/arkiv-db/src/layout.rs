@@ -1,4 +1,4 @@
-//! The key and leaf encodings of the engine's trie maps (state format 2).
+//! The key and value encodings of the engine's trie maps (state format 3).
 //!
 //! Every map is an [`arkiv_db_trie::MerkleMap`] with bounded, prefix-free
 //! keys; it orders entries by the unsigned bytewise order of the key
@@ -19,8 +19,8 @@
 //! | records (raw) | [`RawKey`]: `bytes⁰(key)` | 1–41 | [`Blob`]: `u32 len ‖ bytes` |
 //! | keys | [`RecordKey`]: `len ‖ bytes` | 2–33 | [`RecordId`]: `u64` (nonzero) |
 //! | rows | [`RecordId`] big-endian | 8 | [`StoredRecord`]: `RecordKey ‖ Vec<(CellName, Cell)>` sorted by name |
-//! | terms | [`TermKey`]: `bytes⁰(name) ‖ tag ‖ 00` (existence) or `bytes⁰(name) ‖ tag ‖ 01 ‖ value` | 4–[`TermKey::MAX_LEN`] | [`Posting`]: `posting root ‖ posting len u64` (len ≥ 1) |
-//! | postings | [`RecordId`] big-endian | 8 | [`Member`]: `01` |
+//! | terms | [`TermKey`]: `bytes⁰(name) ‖ tag ‖ 00` (existence) or `bytes⁰(name) ‖ tag ‖ 01 ‖ value` | 4–[`TermKey::MAX_LEN`] | [`Posting`]: `len u64 ‖ ids` (len ≤ 7) or `len u64 ‖ directory root` |
+//! | posting directories | chunk number `u64` big-endian | 8 | container: `u16` low parts, or a 2,048-byte bitmap (see [`crate::posting`]) |
 //!
 //! A term's `value` is `text⁺(utf8)` for `Str` and the type's fixed-width
 //! order-preserving term bytes ([`Value::term_bytes`]) for every other
@@ -32,7 +32,7 @@
 //! count is corrupt. The catalog's nested maps belong to the namespace's
 //! object space, not the catalog's, so [`NamespaceState`] stages nothing
 //! itself: whoever stages the catalog stages them into the namespace's space
-//! (see the engine's staging walk). A term leaf's posting map shares the
+//! (see the engine's staging walk). A chunked posting's directory shares the
 //! namespace's space and is staged through [`TrieValue::stage_nested`].
 //!
 //! Decoding checks everything a leaf alone can check (codec rules, name
@@ -44,8 +44,9 @@
 
 use std::sync::Arc;
 
+pub(crate) use crate::posting::Posting;
 use arkiv_db_trie::{
-    CodecError, EMPTY_ROOT_HASH, MerkleMap, ObjectSink, TrieError, TrieKey, TrieValue,
+    CodecError, EMPTY_ROOT_HASH, MerkleMap, TrieError, TrieKey, TrieValue,
     order::{decode_bytes, decode_shifted, encode_bytes, encode_shifted, encoded_bytes_max},
 };
 
@@ -69,8 +70,6 @@ pub(crate) type Keys = MerkleMap<RecordKey, RecordId>;
 pub(crate) type Rows = MerkleMap<RecordId, StoredRecord>;
 /// A namespace's term index.
 pub(crate) type Terms = MerkleMap<TermKey, Posting>;
-/// The ordered set of record ids holding one term.
-pub(crate) type PostingMap = MerkleMap<RecordId, Member>;
 
 fn codec_error(error: DecodeError) -> CodecError {
     CodecError::new(error.to_string())
@@ -399,27 +398,6 @@ impl TrieValue for RecordId {
     }
 }
 
-/// A posting entry's value: one `01` byte (the key is the whole content).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Member;
-
-impl TrieValue for Member {
-    fn encode(&self) -> Vec<u8> {
-        vec![1]
-    }
-
-    fn encoded_len(&self) -> usize {
-        1
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        match bytes {
-            [1] => Ok(Self),
-            _ => Err(CodecError::new("a posting entry's value is not 01")),
-        }
-    }
-}
-
 /// Writes a nested map handle: `root ‖ len u64`.
 fn put_handle<K: TrieKey, V: TrieValue>(encoder: &mut Encoder, map: &MerkleMap<K, V>) {
     encoder.put(&map.root_hash());
@@ -433,39 +411,6 @@ fn get_handle<K: TrieKey, V: TrieValue>(
     let root: B256 = decoder.get().map_err(codec_error)?;
     let len = decoder.u64().map_err(codec_error)?;
     MerkleMap::from_root(root, len).map_err(|error: TrieError| CodecError::new(error.to_string()))
-}
-
-/// A term leaf's value: the term's posting map, which is never empty.
-#[derive(Clone, Debug)]
-pub(crate) struct Posting(pub(crate) PostingMap);
-
-impl TrieValue for Posting {
-    fn encode(&self) -> Vec<u8> {
-        let mut encoder = Encoder::new();
-        put_handle(&mut encoder, &self.0);
-        encoder.into_bytes()
-    }
-
-    /// 40 bytes. Answered without encoding, so inserting a term leaf does
-    /// not hash its posting map (hashing waits for a root).
-    fn encoded_len(&self) -> usize {
-        40
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let mut decoder = Decoder::new(bytes);
-        let map = get_handle(&mut decoder)?;
-        decoder.finish().map_err(codec_error)?;
-        if map.is_empty() {
-            return Err(CodecError::new("a term leaf holds an empty posting"));
-        }
-        Ok(Self(map))
-    }
-
-    /// The posting map lives in the namespace's space, like the term map.
-    fn stage_nested(&self, sink: &mut dyn ObjectSink) {
-        self.0.stage(sink);
-    }
 }
 
 /// A live record as stored: its key and its cells sorted by name.
@@ -874,11 +819,11 @@ mod tests {
         for index in (1..shuffled.len()).rev() {
             shuffled.swap(index, rng.below(index + 1));
         }
-        let mut map: MerkleMap<TermKey, Member> = MerkleMap::new();
+        let mut map: MerkleMap<TermKey, Vec<u8>> = MerkleMap::new();
         let mut probe = Probe::new();
         for model in &shuffled {
             map = map
-                .insert(&term(model), Member, &MemoryOnly, &mut probe)
+                .insert(&term(model), vec![1], &MemoryOnly, &mut probe)
                 .unwrap()
                 .0;
         }
@@ -1034,9 +979,13 @@ mod tests {
         agrees(&row);
         agrees(&Blob(Arc::from(&b""[..])));
         agrees(&Blob(Arc::from(&[7u8; 100][..])));
-        agrees(&Member);
         agrees(&RecordId::from_ordinal(1).unwrap());
-        agrees(&Posting(PostingMap::new()));
+        let ids: Vec<RecordId> = (1..=9)
+            .map(|n| RecordId::from_ordinal(n).unwrap())
+            .collect();
+        agrees(&Posting::from_sorted(&ids[..1]).unwrap());
+        agrees(&Posting::from_sorted(&ids[..7]).unwrap());
+        agrees(&Posting::from_sorted(&ids).unwrap());
         let leaf = NamespaceState {
             descriptor: NamespaceDescriptor {
                 id: NamespaceId::from_ordinal(1).unwrap(),
@@ -1058,19 +1007,12 @@ mod tests {
             [0, 0, 0, 2, b'a', b'b']
         );
         assert!(Blob::decode(&[0, 0, 0, 1]).is_err());
-        assert_eq!(Member.encode(), [1]);
-        assert!(Member::decode(&[0]).is_err());
-        assert!(Member::decode(&[1, 1]).is_err());
         let id = RecordId::from_ordinal(258).unwrap();
         assert_eq!(TrieValue::encode(&id), [0, 0, 0, 0, 0, 0, 1, 2]);
         assert!(<RecordId as TrieValue>::decode(&[0; 8]).is_err());
-        // A posting leaf holds a nonempty map.
-        let mut empty = EMPTY_ROOT_HASH.to_vec();
-        empty.extend(0u64.to_be_bytes());
-        assert!(Posting::decode(&empty).is_err());
-        let mut mismatched = EMPTY_ROOT_HASH.to_vec();
-        mismatched.extend(1u64.to_be_bytes());
-        assert!(Posting::decode(&mismatched).is_err());
+        // A posting holds at least one id (the posting codec's own tests
+        // are in `posting::tests`).
+        assert!(Posting::decode(&0u64.to_be_bytes()).is_err());
         // Row cells must be strictly ascending by name.
         let key = RecordKey::new(b"k").unwrap();
         let cell = Cell::attribute(Value::Bool(true));

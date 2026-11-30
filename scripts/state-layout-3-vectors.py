@@ -9,6 +9,11 @@ disagree, one of them does not implement the document.
 
     scripts/state-layout-3-vectors.py            # print the Rust table
     scripts/state-layout-3-vectors.py --objects  # also count the objects
+    scripts/state-layout-3-vectors.py --postings # the posting table
+
+The posting table is the same for term-entry values (a posting of record
+ids: direct ids, or a directory of list and bitmap containers); it is
+pinned by crates/arkiv-db/src/posting/vectors.rs.
 
 Python 3 standard library only (keccak256 is implemented below).
 """
@@ -283,7 +288,83 @@ SETS = [
 ]
 
 
+# --- postings ----------------------------------------------------------------
+
+POSTING_DIRECT_MAX = 7
+POSTING_CHUNK_BITS = 14
+BITMAP_BYTES = 2048
+
+
+def container(lows):
+    """One chunk's low parts (ascending): a list below 1,024, else a bitmap."""
+    if 2 * len(lows) < BITMAP_BYTES:
+        return b"".join(low.to_bytes(2, "big") for low in lows)
+    bitmap = bytearray(BITMAP_BYTES)
+    for low in lows:
+        bitmap[low >> 3] |= 0x80 >> (low & 7)
+    return bytes(bitmap)
+
+
+def posting(ids):
+    """(term-entry value, directory objects) of a set of record ids."""
+    ids = sorted(ids)
+    value = len(ids).to_bytes(8, "big")
+    if len(ids) <= POSTING_DIRECT_MAX:
+        return value + b"".join(i.to_bytes(8, "big") for i in ids), 0
+    chunks = {}
+    for i in ids:
+        chunks.setdefault(i >> POSTING_CHUNK_BITS, []).append(i & ((1 << POSTING_CHUNK_BITS) - 1))
+    directory = {chunk.to_bytes(8, "big"): container(lows) for chunk, lows in chunks.items()}
+    digest, objects = root(directory)
+    return value + digest, objects
+
+
+def id_run(first, count, step=1):
+    return [first + step * i for i in range(count)]
+
+
+def id_random(seed, count, bound):
+    """`count` distinct ids in 1..=bound."""
+    rng = Rng(seed)
+    out = set()
+    while len(out) < count:
+        out.add(1 + rng.below(bound))
+    return sorted(out)
+
+
+# name, Rust expression that builds the same ids, the ids
+POSTINGS = [
+    ("one id", "run(1, 1, 1)", id_run(1, 1)),
+    ("seven ids", "run(5, 7, 100_000)", id_run(5, 7, 100_000)),
+    ("the largest id", "run(u64::MAX, 1, 1)", id_run(2**64 - 1, 1)),
+    ("eight ids in one chunk", "run(1, 8, 1)", id_run(1, 8)),
+    ("eight ids in eight chunks", "run(16_383, 8, 16_384)", id_run(16_383, 8, 16_384)),
+    ("an inline list of 32 ids", "run(16_384, 32, 1)", id_run(16_384, 32)),
+    ("a list of 33 ids by hash", "run(16_384, 33, 1)", id_run(16_384, 33)),
+    ("the longest list", "run(1, 1_023, 16)", id_run(1, 1_023, 16)),
+    ("the smallest bitmap", "run(1, 1_024, 16)", id_run(1, 1_024, 16)),
+    ("a full chunk", "run(32_768, 16_384, 1)", id_run(32_768, 16_384)),
+    ("chunk zero without id zero", "run(1, 16_383, 1)", id_run(1, 16_383)),
+    ("a chunk boundary", "run(16_380, 8, 1)", id_run(16_380, 8)),
+    ("one id in each of 600 chunks", "run(7, 600, 16_384)", id_run(7, 600, 16_384)),
+    ("sparse ids", "random(21, 5_000, 1 << 40)", id_random(21, 5_000, 1 << 40)),
+    ("dense ids", "random(22, 20_000, 100_000)", id_random(22, 20_000, 100_000)),
+    ("lists and bitmaps", "random(23, 8_000, 131_072)", id_random(23, 8_000, 131_072)),
+    ("the last chunks", "run(u64::MAX - 40_000, 2_000, 20)", id_run(2**64 - 1 - 40_000, 2_000, 20)),
+]
+
+
+def postings_main():
+    assert container(id_run(0, 1_023)) == b"".join(i.to_bytes(2, "big") for i in range(1_023))
+    assert len(container(id_run(0, 1_024))) == BITMAP_BYTES
+    for name, expression, ids in POSTINGS:
+        value, objects = posting(ids)
+        print(f'    ("{name}", || {expression}, "{value.hex()}", {objects}),')
+
+
 def main():
+    if "--postings" in sys.argv:
+        return postings_main()
     assert sum(weight(k, v) for k, v in sequential(64, 54).items()) == BUCKET_WEIGHT
     count_objects = "--objects" in sys.argv
     for name, expression, entries in SETS:

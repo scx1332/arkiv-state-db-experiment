@@ -94,18 +94,27 @@ using hex must lower the binary cap, for example to
 The decoder checks response bytes before parsing. It checks declared
 sequence counts against both semantic caps and remaining payload before
 reserving vectors. Paths borrow supplied node bytes, have catalog/term/row/
-key bounds of 17/`2L + 1`/17/67 (`L = TermKey::max_len_for(limits)`, 164 for the
-default limits, so 329 term nodes), and strict trie traversal enforces these same
+key bounds of 18/`2L + 1`/18/67 items (a catalog entry and a row over 64 bytes
+add their value objects; term entries and key bindings are always in their
+buckets; `L = TermKey::max_len_for(limits)`, 164 for the default limits, so
+329 term nodes), and strict trie traversal enforces these same
 structural bounds including inline descendants. Node lengths are bounded
-before walking, hashing or copying their values. The entire posting set
-must be sorted, unique, nonzero, of the exact committed count and rebuild
-to the committed posting root. A page's row sequence and next cursor are
-derived from that complete set before row evidence is accepted.
+before walking, hashing or copying their values. The entire posting set is
+proven from the term entry, whose first eight bytes are the committed count
+(at most `max_posting_ids`, 4,096, checked before any evidence is read): a
+direct posting (at most seven ids) holds its ids, sorted, unique and
+nonzero; a chunked one holds its directory root, and the page carries a
+complete interval witness of the directory (at most `4 · count` items, each
+at most 8,280 bytes) whose containers decode strictly and hold exactly the
+committed count of ids. A page's row sequence and next cursor are derived
+from that complete set before row evidence is accepted.
 
 The verifier charges one work unit per input byte initially, 1,024 per
 possible visited path node, three per supplied node byte, and one per
-row-leaf byte before row decoding. Each posting insertion reserves 17 *
-1,024 work and allocation units before building its path. Vector storage,
+row-leaf byte before row decoding. A directory witness reserves 1,024
+work units per item it may hold and the interval walk's allocation and work
+(as the range profile's interval) before it is walked; the decoded ids
+reserve eight bytes each. Vector storage,
 possible terminal-value copies and row/cell materialization reserve
 allocation capacity before allocation. These are conservative cumulative
 bounds, not elapsed time or live heap measurements. A separate service

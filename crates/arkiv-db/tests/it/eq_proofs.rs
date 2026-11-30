@@ -3,8 +3,7 @@
 use crate::trie_support::reference;
 use arkiv_db::{
     B256, Branch, Budget, Decode, Decoder, Effect, Encoder, Engine, Executed, Limits,
-    OperationClass as Op, PriceSchedule, RecordId, Row, Snapshot, StateHeader, Value, decode_exact,
-    encode,
+    OperationClass as Op, PriceSchedule, Row, Snapshot, StateHeader, Value, decode_exact, encode,
     proof::{
         EqCursor, EqQuery, EqRequest, ProofError, ProofLimits, SnapshotRef, VerifiedContinuation,
         VerifiedEq, verify_eq,
@@ -14,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::support::{
     object_store::reopen,
+    postings,
     proofs::{
         RowWitness, assert_no_other_length_is_accepted, eq_proof, flipped, page, put_row_witnesses,
         read_row_witnesses, snapshot_ref,
@@ -125,6 +125,10 @@ fn paged_rows(snapshot: &Snapshot, mut request: EqRequest, sizes: &[u32]) -> Vec
     }
 }
 
+/// An Eq response, parsed by hand: version 3, the envelope, the catalog
+/// path and, for an existing namespace, the term path, the directory
+/// witness (empty for an absent term or a direct posting), the rows and the
+/// continuation.
 #[derive(Clone)]
 struct Wire {
     snapshot: SnapshotRef,
@@ -133,24 +137,24 @@ struct Wire {
     header: StateHeader,
     catalog: Vec<Vec<u8>>,
     term: Vec<Vec<u8>>,
-    ids: Vec<RecordId>,
+    directory: Vec<Vec<u8>>,
     rows: Vec<RowWitness>,
     next: Option<EqCursor>,
 }
 impl Wire {
     fn parse(bytes: &[u8]) -> Self {
         let mut d = Decoder::new(bytes);
-        assert_eq!(d.u32().unwrap(), 2);
+        assert_eq!(d.u32().unwrap(), 3);
         let snapshot = d.get().unwrap();
         let digest = d.get().unwrap();
         let tag = d.u8().unwrap();
         let header = d.get().unwrap();
         let catalog = d.get().unwrap();
-        let (term, ids, rows, next) = if tag == 2 {
+        let (term, directory, rows, next) = if tag == 2 {
             let term = d.get().unwrap();
-            let ids = d.get().unwrap();
+            let directory = d.get().unwrap();
             let rows = read_row_witnesses(&mut d);
-            (term, ids, rows, d.get().unwrap())
+            (term, directory, rows, d.get().unwrap())
         } else {
             (vec![], vec![], vec![], None)
         };
@@ -162,14 +166,14 @@ impl Wire {
             header,
             catalog,
             term,
-            ids,
+            directory,
             rows,
             next,
         }
     }
     fn bytes(&self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.u32(2);
+        e.u32(3);
         e.put(&self.snapshot);
         e.put(&self.digest);
         e.u8(self.tag);
@@ -177,12 +181,29 @@ impl Wire {
         e.put(&self.catalog);
         if self.tag == 2 {
             e.put(&self.term);
-            e.put(&self.ids);
+            e.put(&self.directory);
             put_row_witnesses(&mut e, &self.rows);
             e.put(&self.next);
         }
         e.into_bytes()
     }
+}
+
+/// An independent term key (no `layout::TermKey` reuse): the name and its
+/// 00 terminator, the tag, presence 01, then the value (a `Str` shifted by
+/// one and terminated, a scalar as is).
+fn term_key(attribute: &str, value: &Value) -> Vec<u8> {
+    let mut key = attribute.as_bytes().to_vec();
+    key.push(0);
+    let (tag, bytes) = match value {
+        Value::Str(s) => (2, s.bytes().map(|b| b + 1).chain([0]).collect::<Vec<u8>>()),
+        Value::U64(n) => (13, n.to_be_bytes().to_vec()),
+        Value::Bool(b) => (1, vec![u8::from(*b)]),
+        _ => unreachable!(),
+    };
+    key.extend([tag, 1]);
+    key.extend(bytes);
+    key
 }
 
 #[test]
@@ -202,32 +223,29 @@ fn pages_match_independent_scan_and_posting_root_with_changing_sizes() {
             assert_eq!(paged_rows(&snapshot, request.clone(), sizes), expected);
         }
         let wire = Wire::parse(&eq_proof(&snapshot, &request));
-        let wanted: Vec<_> = expected.iter().map(|row| row.id).collect();
-        assert_eq!(wire.ids, wanted);
-        if !wanted.is_empty() {
-            let leaves = wanted
-                .iter()
-                .map(|id| (id.ordinal().to_be_bytes().to_vec(), vec![1]))
-                .collect();
-            let posting_root = reference::root(&leaves);
-            // An independent term key, no layout::TermKey reuse: the name and
-            // its 00 terminator, the tag, presence 01, then the value (a
-            // `Str` shifted by one and terminated, a scalar as is).
-            let mut term_key = b"kind\0".to_vec();
-            let (tag, value) = match &request.query.value {
-                Value::Str(s) => (2, s.bytes().map(|b| b + 1).chain([0]).collect::<Vec<u8>>()),
-                Value::U64(n) => (13, n.to_be_bytes().to_vec()),
-                _ => unreachable!(),
-            };
-            term_key.extend([tag, 1]);
-            term_key.extend(&value);
-            let roots = snapshot.try_namespace_roots(ns(1)).unwrap().unwrap();
-            let leaf = arkiv_db_trie::walk(roots.terms.0, &term_key, &wire.term)
-                .unwrap()
-                .unwrap();
-            assert_eq!(&leaf[..32], posting_root.as_slice());
-            assert_eq!(&leaf[32..], &(wanted.len() as u64).to_be_bytes());
+        let wanted: Vec<u64> = expected.iter().map(|row| row.id.ordinal()).collect();
+        if wanted.is_empty() {
+            assert!(wire.directory.is_empty());
+            continue;
         }
+        // The term entry is the posting built by hand from its ids, and the
+        // directory witness is exactly the hand-built directory's complete
+        // witness (both values have more than seven ids).
+        assert!(wanted.len() > postings::DIRECT_MAX);
+        let roots = snapshot.try_namespace_roots(ns(1)).unwrap().unwrap();
+        let key = term_key("kind", &request.query.value);
+        let leaf = arkiv_db_trie::walk(roots.terms.0, &key, &wire.term)
+            .unwrap()
+            .unwrap();
+        assert_eq!(leaf, postings::term_value(&wanted));
+        let directory = postings::directory(&wanted);
+        assert_eq!(wire.directory, reference::witness(&directory));
+        let mut ids = Vec::new();
+        for (chunk, container) in &directory {
+            let chunk = u64::from_be_bytes(chunk.as_slice().try_into().unwrap());
+            ids.extend(postings::container_ids(chunk, container).unwrap());
+        }
+        assert_eq!(ids, wanted);
     }
 }
 
@@ -293,16 +311,24 @@ fn fixed_root_rejects_omissions_membership_only_pages_and_all_witness_mutations(
     let req = request(&snapshot, Value::str("book"), 3);
     let original = Wire::parse(&eq_proof(&snapshot, &req));
     type Mutation = (&'static str, fn(&mut Wire));
-    let mutations: [Mutation; 20] = [
+    // Seven ids: a direct posting, whose ids are in the proven term entry.
+    assert!(original.directory.is_empty());
+    let mutations: [Mutation; 19] = [
+        // The ids are authenticated by the term path alone: a directory
+        // witness for a direct posting, or a changed term entry, is refused.
+        ("a directory witness for a direct posting", |wire| {
+            let node = wire.term[0].clone();
+            wire.directory.push(node);
+        }),
+        ("term entry node bit flipped", |wire| {
+            let last = wire.term.len() - 1;
+            wire.term[last][8] ^= 1
+        }),
+        ("term path node repeated", |wire| {
+            let node = wire.term[0].clone();
+            wire.term.push(node);
+        }),
         // Valid row membership does not prove completeness.
-        ("last posting id dropped", |wire| {
-            wire.ids.pop();
-        }),
-        ("posting ids swapped", |wire| wire.ids.swap(0, 1)),
-        ("posting id repeated", |wire| wire.ids[1] = wire.ids[0]),
-        ("non-member in place of a posting id", |wire| {
-            wire.ids[0] = rid(4)
-        }),
         ("row witness dropped", |wire| {
             wire.rows.remove(1);
         }),
@@ -475,23 +501,30 @@ fn resource_caps_reject_before_large_allocation_and_never_return_partial_rows() 
         verify(&req, None, &bad),
         Err(ProofError::ProofLimitExceeded)
     );
-    let mut bad = bytes;
-    bad[..4].copy_from_slice(&999u32.to_be_bytes());
-    assert_eq!(
-        verify(&req, None, &bad),
-        Err(ProofError::UnsupportedVersion)
-    );
+    let bad = bytes;
+    for found in [999u32, 2] {
+        let mut bad = bad.clone();
+        bad[..4].copy_from_slice(&found.to_be_bytes());
+        // A layout-2 proof is refused by its version, naming both.
+        assert_eq!(
+            verify(&req, None, &bad),
+            Err(ProofError::UnsupportedVersion {
+                found,
+                expected: arkiv_db::proof::PROOF_VERSION,
+            })
+        );
+    }
 }
 
 #[test]
-fn codecs_have_literal_version_two_vectors_and_reject_unknown_tags() {
+fn codecs_have_literal_version_three_vectors_and_reject_unknown_tags() {
     let query = EqQuery {
         namespace: ns(1),
         attribute: name("a"),
         value: Value::I64(-2),
     };
     let expected = [
-        0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 17, 127, 255, 255, 255, 255, 255,
+        0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 17, 127, 255, 255, 255, 255, 255,
         255, 254, 1, 1,
     ];
     assert_eq!(encode(&query), expected);
@@ -503,22 +536,25 @@ fn codecs_have_literal_version_two_vectors_and_reject_unknown_tags() {
         value: Value::I32(-2),
     };
     let mut expected_narrow = vec![
-        0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 16, 127, 255, 255, 254,
+        0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 16, 127, 255, 255, 254,
     ];
     // Projection flags bind both the structural key and all committed cells.
     expected_narrow.extend([1, 1]);
     assert_eq!(encode(&narrow), expected_narrow);
     assert_eq!(decode_exact::<EqQuery>(&expected_narrow).unwrap(), narrow);
-    // A layout-1 (or any other) proof version is rejected.
-    expected_narrow[3] = 1;
-    assert!(decode_exact::<EqQuery>(&expected_narrow).is_err());
+    // A layout-1 or layout-2 (or any other) proof version is rejected.
+    for old in [1, 2] {
+        let mut old_narrow = expected_narrow.clone();
+        old_narrow[3] = old;
+        assert!(decode_exact::<EqQuery>(&old_narrow).is_err());
+    }
     let snapshot = SnapshotRef {
         genesis_hash: B256::repeat_byte(0x11),
         height: 9,
         block_hash: B256::repeat_byte(0x22),
         state_root: B256::repeat_byte(0x33),
     };
-    let mut expected_snapshot = vec![0, 0, 0, 2];
+    let mut expected_snapshot = vec![0, 0, 0, 3];
     expected_snapshot.extend([0x11; 32]);
     expected_snapshot.extend([0, 0, 0, 0, 0, 0, 0, 9]);
     expected_snapshot.extend([0x22; 32]);
@@ -529,7 +565,7 @@ fn codecs_have_literal_version_two_vectors_and_reject_unknown_tags() {
         query_digest: B256::repeat_byte(0x44),
         last_id: rid(7),
     };
-    let mut expected_cursor = vec![0, 0, 0, 2];
+    let mut expected_cursor = vec![0, 0, 0, 3];
     expected_cursor.extend(expected_snapshot);
     expected_cursor.extend([0x44; 32]);
     expected_cursor.extend([0, 0, 0, 0, 0, 0, 0, 7]);
@@ -583,13 +619,46 @@ fn literal_charge_vectors_cover_full_posting_and_all_output_bytes() {
     assert!(charged(&ledger, Op::ProofNode) >= result.supplied_nodes as u64);
 }
 
-/// Independently encode all four map levels. `mutation` commits an
-/// inconsistent state under a new trusted root, to exercise semantic checks
-/// beyond detecting a changed node hash. This fixture has no Engine.
-fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
+/// The ids of the chunked independent posting: 1,098 more in chunk 0 (a
+/// bitmap held as a value object), 40 in chunk 1 (an 80-byte list, a value
+/// object), 20 in chunk 7 (a list inside its bucket), one in chunk 9 and
+/// one in each of chunks 100 to 499, whose 12-byte entries need more than
+/// one bucket: the directory is a branch over buckets.
+fn chunked_ids() -> Vec<u64> {
+    let mut ids: Vec<u64> = (1..=1_100).collect();
+    ids.extend((1..=40).map(|low| (1 << 14) | low));
+    ids.extend((0..20).map(|low| (7 << 14) | (100 + low)));
+    ids.push((9 << 14) | 5);
+    ids.extend((100..500u64).map(|chunk| (chunk << 14) | (chunk % 16_384)));
+    ids
+}
+
+/// The objects of a hand-built map, staged under `space`.
+fn staged(
+    space: arkiv_db_storage::versioned::SpaceId,
+    map: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Vec<arkiv_db::StagedObject> {
+    reference::object_bytes(map)
+        .into_iter()
+        .map(|(id, bytes)| arkiv_db::StagedObject {
+            space,
+            map: arkiv_db::MapKind::Terms,
+            id: id.0,
+            bytes,
+        })
+        .collect()
+}
+
+/// Independently encode all four map levels and the posting directory, for
+/// `posting` (ascending ordinals; rows exist for ids 1 and 2, the page the
+/// request selects). `mutation` commits an inconsistent state under a new
+/// trusted root, to exercise semantic checks beyond detecting a changed
+/// node hash. Returns the request, the hand-built response and every object
+/// of the state. This fixture has no Engine.
+fn independent(posting: &[u64], mutation: u8) -> (EqRequest, Wire, Vec<arkiv_db::StagedObject>) {
+    use arkiv_db_storage::versioned::SpaceId;
     let mut rows = BTreeMap::new();
     let mut keys = BTreeMap::new();
-    let mut posting = BTreeMap::new();
     for n in 1..=2u64 {
         let raw_key = [b'k', n as u8];
         let mut row = vec![
@@ -616,30 +685,97 @@ fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
         key.extend_from_slice(&raw_key);
         let bound = if mutation == 8 && n == 1 { 2u64 } else { n };
         keys.insert(key, bound.to_be_bytes().to_vec());
-        posting.insert(n.to_be_bytes().to_vec(), vec![1]);
     }
-    let posting_root = reference::root(&posting);
+    // The directory, then the term entry: `len ‖ ids` or `len ‖ root`.
+    let mut directory = if posting.len() > postings::DIRECT_MAX {
+        postings::directory(posting)
+    } else {
+        BTreeMap::new()
+    };
+    let chunk = |n: u64| n.to_be_bytes().to_vec();
+    match mutation {
+        // A bitmap of fewer than 1,024 ids for chunk 7.
+        22 => {
+            let lows: Vec<u16> = (100..120).collect();
+            let mut bitmap = vec![0u8; 2_048];
+            for low in lows {
+                bitmap[usize::from(low >> 3)] |= 0x80 >> (low & 7);
+            }
+            directory.insert(chunk(7), bitmap);
+        }
+        // Chunk 7's low parts out of order.
+        23 => {
+            let mut list = directory[&chunk(7)].clone();
+            list.swap(0, 2);
+            list.swap(1, 3);
+            directory.insert(chunk(7), list);
+        }
+        // A chunk that names no record id, in place of chunk 9.
+        24 => {
+            let moved = directory.remove(&chunk(9)).unwrap();
+            directory.insert(chunk(1 << 50), moved);
+        }
+        // A directory key of seven bytes, in place of chunk 9.
+        25 => {
+            let moved = directory.remove(&chunk(9)).unwrap();
+            directory.insert(vec![0, 0, 0, 0, 0, 0, 9], moved);
+        }
+        // Chunk 0's 1,100 ids as a list: longer than a bitmap.
+        26 => {
+            let list = (1..=1_100u16).flat_map(u16::to_be_bytes).collect();
+            directory.insert(chunk(0), list);
+        }
+        // Chunk 0's container holds id zero (chunk 0, low 0) in place of
+        // id 1,100: the same count.
+        27 => {
+            let mut bitmap = directory[&chunk(0)].clone();
+            bitmap[0] |= 0x80;
+            bitmap[1_100 >> 3] &= !(0x80 >> (1_100 & 7));
+            directory.insert(chunk(0), bitmap);
+        }
+        _ => {}
+    }
+    let mut posting_value = (posting.len() as u64).to_be_bytes().to_vec();
+    if posting.len() > postings::DIRECT_MAX {
+        posting_value.extend(reference::root(&directory).as_slice());
+    } else {
+        for id in posting {
+            posting_value.extend(id.to_be_bytes());
+        }
+    }
+    match mutation {
+        // A direct posting whose count disagrees with its ids.
+        10 => posting_value[7] += 1,
+        // A posting over the complete-posting cap.
+        11 => {
+            posting_value = 4_097u64.to_be_bytes().to_vec();
+            posting_value.extend([7; 32]);
+        }
+        // Direct ids out of order.
+        12 => posting_value[8..].rotate_left(8),
+        // A chunked posting claiming one id more or one less than its
+        // containers hold.
+        20 => posting_value[7] += 1,
+        21 => posting_value[7] -= 1,
+        // A chunked posting with an empty directory.
+        28 => {
+            posting_value.truncate(8);
+            posting_value.extend(alloy_trie::EMPTY_ROOT_HASH.as_slice());
+        }
+        _ => {}
+    }
     // `a = true`: name, terminator, Bool (1), presence 01, value 01.
     let term_key = vec![b'a', 0, 1, 1, 1];
-    let mut posting_leaf = posting_root.to_vec();
-    let count = match mutation {
-        10 => 3u64,
-        11 => 4097,
-        _ => 2,
-    };
-    posting_leaf.extend(count.to_be_bytes());
-    if mutation == 12 {
-        posting_leaf[0] ^= 1;
-    }
-    let term_map = BTreeMap::from([(term_key.clone(), posting_leaf)]);
-    // Descriptor: id 1, name n, owner [7;20], revision 0, allocator 3.
+    let term_map = BTreeMap::from([(term_key.clone(), posting_value)]);
+    // Descriptor: id 1, name n, owner [7;20], revision 0, allocator above
+    // every id.
     let mut catalog_leaf = (if mutation == 9 { 2u64 } else { 1 })
         .to_be_bytes()
         .to_vec();
     catalog_leaf.extend([0, 0, 0, 1, b'n']);
     catalog_leaf.extend([7; 20]);
     catalog_leaf.extend([0; 8]);
-    catalog_leaf.extend(3u64.to_be_bytes());
+    catalog_leaf.extend((posting.last().unwrap().max(&2) + 1).to_be_bytes());
     for (root, count) in [
         (alloy_trie::EMPTY_ROOT_HASH, 0u64),
         (reference::root(&keys), 2),
@@ -651,7 +787,7 @@ fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
     }
     let catalog = BTreeMap::from([(1u64.to_be_bytes().to_vec(), catalog_leaf)]);
     let header = StateHeader {
-        format: 2,
+        format: 3,
         catalog_root: reference::root(&catalog),
         catalog_len: 1,
         next_namespace: 2,
@@ -678,17 +814,18 @@ fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
     };
     let witnesses = (1..=2u64)
         .map(|n| {
-            let mut key = vec![0; 33];
-            key[0] = 2;
-            key[1] = b'k';
-            key[2] = n as u8;
             (
                 rid(n),
                 reference::proof(&rows, &n.to_be_bytes()),
-                reference::proof(&keys, &key),
+                reference::proof(&keys, &[2, b'k', n as u8]),
             )
         })
         .collect();
+    let next = (posting.len() > 2).then(|| EqCursor {
+        snapshot: snapshot.clone(),
+        query_digest: query.digest(),
+        last_id: rid(2),
+    });
     let wire = Wire {
         snapshot,
         digest: query.digest(),
@@ -696,10 +833,21 @@ fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
         header,
         catalog: reference::proof(&catalog, &1u64.to_be_bytes()),
         term: reference::proof(&term_map, &term_key),
-        ids: vec![rid(1), rid(2)],
+        directory: reference::witness(&directory),
         rows: witnesses,
-        next: None,
+        next,
     };
+    let space = SpaceId::Namespace(1);
+    let mut objects = staged(SpaceId::Catalog, &catalog);
+    for map in [&keys, &rows, &term_map, &directory] {
+        objects.extend(staged(space, map));
+    }
+    (req, wire, objects)
+}
+
+/// [`independent`] for a direct posting of ids 1 and 2.
+fn independent_witness(mutation: u8) -> (EqRequest, Wire) {
+    let (req, wire, _) = independent(&[1, 2], mutation);
     (req, wire)
 }
 
@@ -723,6 +871,181 @@ fn independent_trie_fixture_verifies_without_engine_and_rejects_inconsistent_aut
             "accepted independent inconsistent state {mutation}"
         );
     }
+}
+
+#[test]
+fn the_engine_writes_the_hand_built_response_for_a_direct_posting() {
+    let (req, wire, objects) = independent(&[1, 2], 0);
+    let (_, engine) = reopen(&wire.header, objects);
+    let produced = engine
+        .head_snapshot()
+        .prove_eq(&req, ProofLimits::default(), Budget::unlimited())
+        .unwrap();
+    assert_eq!(produced.bytes, wire.bytes());
+    assert!(wire.directory.is_empty());
+}
+
+#[test]
+fn a_chunked_posting_is_proven_by_its_whole_directory_and_nothing_else() {
+    use arkiv_db::proof::InspectedContainer;
+    let ids = chunked_ids();
+    let (req, wire, objects) = independent(&ids, 0);
+    // The engine, over the hand-built state, writes exactly the hand-built
+    // response: the term path, then the directory's complete witness.
+    let (_, engine) = reopen(&wire.header, objects);
+    let produced = engine
+        .head_snapshot()
+        .prove_eq(&req, ProofLimits::default(), Budget::unlimited())
+        .unwrap();
+    assert_eq!(produced.bytes, wire.bytes());
+    // Several nodes, the bitmap and the 80-byte list as value objects.
+    assert!(wire.directory.len() > 4, "{}", wire.directory.len());
+    let bitmap = wire
+        .directory
+        .iter()
+        .position(|item| item.len() == 2_048 + 3);
+    let list = wire.directory.iter().position(|item| item.len() == 80 + 2);
+    let (bitmap, list) = (bitmap.unwrap(), list.unwrap());
+    let page = page(verify(&req, None, &wire.bytes()).unwrap());
+    assert_eq!(page.posting_count, ids.len());
+    assert_eq!(
+        page.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![rid(1), rid(2)]
+    );
+    assert_eq!(page.next.unwrap().cursor().last_id, rid(2));
+    let (_, inspection) = arkiv_db::proof::verify_eq_inspected(
+        &req,
+        None,
+        &wire.bytes(),
+        ProofLimits::default(),
+        Limits::DEFAULT,
+    )
+    .unwrap();
+    let set = inspection.posting_set.unwrap();
+    assert_eq!(set.len, ids.len() as u64);
+    assert_eq!(set.ids, ids.iter().map(|id| rid(*id)).collect::<Vec<_>>());
+    assert_eq!(set.selected_ids, vec![rid(1), rid(2)]);
+    assert_eq!(set.supplied_nodes, wire.directory.len());
+    assert_eq!(
+        set.directory_root.unwrap(),
+        reference::root(&postings::directory(&ids))
+    );
+    let container = |chunk, bitmap, count| InspectedContainer {
+        chunk,
+        bitmap,
+        count,
+    };
+    let mut expected = vec![
+        container(0, true, 1_100),
+        container(1, false, 40),
+        container(7, false, 20),
+        container(9, false, 1),
+    ];
+    expected.extend((100..500).map(|chunk| container(chunk, false, 1)));
+    assert_eq!(set.containers, expected);
+
+    // Every dropped, added, reordered or forged witness item is refused.
+    let other_bitmap = {
+        let mut lows: Vec<u16> = (1..=1_100).collect();
+        lows[0] = 2_000;
+        lows.sort();
+        reference::value_object(&postings::container(&lows))
+    };
+    let other_list = reference::value_object(&postings::container(&(2..=41).collect::<Vec<u16>>()));
+    let count = wire.directory.len();
+    type Mutation = (&'static str, Box<dyn Fn(&mut Wire)>);
+    let mutations: Vec<Mutation> = vec![
+        ("witness emptied", Box::new(|w| w.directory.clear())),
+        (
+            "root dropped",
+            Box::new(|w| {
+                w.directory.remove(0);
+            }),
+        ),
+        (
+            "last item dropped",
+            Box::new(|w| {
+                w.directory.pop();
+            }),
+        ),
+        (
+            "middle item dropped",
+            Box::new(move |w| {
+                w.directory.remove(count / 2);
+            }),
+        ),
+        (
+            "bitmap dropped",
+            Box::new(move |w| {
+                w.directory.remove(bitmap);
+            }),
+        ),
+        (
+            "item repeated",
+            Box::new(|w| {
+                let item = w.directory[1].clone();
+                w.directory.insert(1, item);
+            }),
+        ),
+        (
+            "item added at the end",
+            Box::new(|w| {
+                let item = w.directory[0].clone();
+                w.directory.push(item);
+            }),
+        ),
+        (
+            "empty node added",
+            Box::new(|w| w.directory.push(vec![0xc0])),
+        ),
+        ("two items swapped", Box::new(|w| w.directory.swap(1, 2))),
+        ("items reversed", Box::new(|w| w.directory.reverse())),
+        (
+            "bitmap container forged",
+            Box::new(move |w| {
+                w.directory[bitmap] = other_bitmap.clone();
+            }),
+        ),
+        (
+            "list container forged",
+            Box::new(move |w| {
+                w.directory[list] = other_list.clone();
+            }),
+        ),
+        (
+            "witness of another term's form",
+            Box::new(|w| {
+                w.directory = w.term.clone();
+            }),
+        ),
+    ];
+    for (what, mutate) in mutations {
+        let mut forged = wire.clone();
+        mutate(&mut forged);
+        assert!(
+            verify(&req, None, &forged.bytes()).is_err(),
+            "accepted: {what}"
+        );
+    }
+    // States whose term entry and directory disagree, or whose containers
+    // are not canonical, are refused even under their own trusted root.
+    for mutation in 20..=28 {
+        let (req, wire, _) = independent(&ids, mutation);
+        assert!(
+            verify(&req, None, &wire.bytes()).is_err(),
+            "accepted independent inconsistent chunked state {mutation}"
+        );
+    }
+    // The verifier's own cap on posting ids applies to the term entry's
+    // count, before any witness is read.
+    let caps = ProofLimits {
+        max_posting_ids: ids.len() - 1,
+        ..ProofLimits::default()
+    };
+    assert_eq!(
+        verify_eq(&req, None, &wire.bytes(), caps, Limits::DEFAULT),
+        Err(ProofError::ProofLimitExceeded)
+    );
 }
 
 #[test]
@@ -767,7 +1090,7 @@ fn unrelated_namespace_growth_does_not_add_posting_or_row_work() {
     let before = Wire::parse(&before.bytes);
     let after = Wire::parse(&after.bytes);
     assert_eq!(before.term, after.term);
-    assert_eq!(before.ids, after.ids);
+    assert_eq!(before.directory, after.directory);
     assert_eq!(before.rows, after.rows);
 }
 
@@ -918,9 +1241,9 @@ fn empty_namespace_proof_has_hand_built_canonical_bytes() {
         input.extend(bytes);
         alloy_primitives::keccak256(input)
     }
-    // Header: format 2, empty catalog, allocator 1, schedule 7 with
+    // Header: format 3, empty catalog, allocator 1, schedule 7 with
     // thirty-one weights of one, empty host map. No production codecs.
-    let mut header = vec![0, 0, 0, 2];
+    let mut header = vec![0, 0, 0, 3];
     header.extend(alloy_trie::EMPTY_ROOT_HASH.as_slice());
     header.extend([0; 8]);
     header.extend([0, 0, 0, 0, 0, 0, 0, 1]);
@@ -932,10 +1255,10 @@ fn empty_namespace_proof_has_hand_built_canonical_bytes() {
     header.extend([0; 8]);
     let root = independent_digest(b"arkiv/state/v1", &header);
     let query_bytes = [
-        0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 1, 1, 1, 1,
+        0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 1, 1, 1, 1,
     ];
     let query_digest = independent_digest(b"arkiv/eq-query/v1", &query_bytes);
-    let mut expected = vec![0, 0, 0, 2, 0, 0, 0, 2]; // response version, snapshot version
+    let mut expected = vec![0, 0, 0, 3, 0, 0, 0, 3]; // response version, snapshot version
     expected.extend([0x11; 32]);
     expected.extend([0; 8]);
     expected.extend([0x22; 32]);
@@ -1009,7 +1332,10 @@ fn inspection_binds_map_roots_keys_and_complete_posting_reconstruction() {
     let posting = inspection.posting_set.unwrap();
     assert_eq!(posting.ids, vec![rid(1), rid(2)]);
     assert_eq!(posting.selected_ids, posting.ids);
-    assert_eq!(posting.authenticated_root, Some(posting.reconstructed_root));
+    // Two ids: a direct posting, proven by its term entry alone.
+    assert_eq!(posting.len, 2);
+    assert_eq!(posting.directory_root, None);
+    assert_eq!(posting.supplied_nodes, 0);
     // Full inspector also honors local resource policy.
     let caps = ProofLimits {
         max_allocated_bytes: 1,

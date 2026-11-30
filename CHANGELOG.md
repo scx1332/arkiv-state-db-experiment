@@ -21,7 +21,26 @@
   leaf buckets and chunked postings as one layout change. A model of the
   layouts (`scripts/index-layout-model.py`, within 2% of the engine on
   today's layout) gives about half the objects per load-benchmark block
-  (666 to 310) for a quarter more bytes. Nothing is implemented.
+  (666 to 310) for a quarter more bytes.
+- **State layout 3** (`LAYOUT_VERSION = 3`), the proposal built. Breaking:
+  a store, genesis, prefill bundle, snapshot or proof of layout 2 is
+  refused with an error naming both versions, and there is no migration;
+  chains start again from genesis.
+  - Maps keep their entries in buckets of at most 4,096 bytes of entry
+    weight; values over 64 bytes are objects of their own
+    ([state trie](docs/state-trie.md)).
+  - A term holds up to 7 record ids in its entry; more go into containers
+    of 16,384 ids (a sorted list, or a 2,048-byte bitmap from 1,024 ids)
+    under a directory.
+  - Equality and range proofs carry a posting's directory instead of its
+    ids; a posting of up to 7 ids needs nothing beyond its term entry.
+    Proof versions follow the layout.
+  - A block of 17 creates at 136,000 records stores 309 objects (183 KiB)
+    instead of 650; the load benchmark and the write-volume run have not
+    been repeated yet.
+  - `scripts/state-layout-3-vectors.py` is a second implementation of the
+    encoding; tests pin its map roots and posting values.
+  - The default `prepare_visits` is 1,700,000 (was 1,000,000).
 - `golem-api`: `ArkivOptions::redb_durable_every`
   (`ARKIV_REDB_DURABLE_EVERY`), default 1. A measurement switch: the
   adapter has nothing to redo commits from after a crash.

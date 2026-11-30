@@ -290,7 +290,7 @@ impl From<arkiv_db::proof::ProofError> for Error {
     fn from(e: arkiv_db::proof::ProofError) -> Self {
         use arkiv_db::proof::ProofError;
         match e {
-            ProofError::UnsupportedVersion => ErrorCode::UnsupportedVersion,
+            ProofError::UnsupportedVersion { .. } => ErrorCode::UnsupportedVersion,
             ProofError::UnsupportedProof => ErrorCode::UnsupportedProof,
             ProofError::InvalidRequest => ErrorCode::InvalidRequest,
             ProofError::CursorMismatch => ErrorCode::CursorMismatch,

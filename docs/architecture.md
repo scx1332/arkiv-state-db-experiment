@@ -170,7 +170,9 @@ The engine instead keeps all of its state in `arkiv_db_trie::MerkleMap`:
   copies rather than a copy of the data.
 - An insert or remove rebuilds only the nodes on its key's path (a path
   holds at most `2L + 1` nodes for `L`-byte keys, and an update creates at
-  most `2L + 2`) and leaves every earlier version untouched, so retained
+  most `2L + 16 + ℓ` and the value object of a value over 64 bytes; see
+  [the state trie](state-trie.md#nodes-an-update-creates)) and leaves every
+  earlier version untouched, so retained
   snapshots share all unchanged nodes. Removing an absent key allocates
   nothing.
 - `range_from` is lazy: a scan, a posting traversal or a run over term keys
@@ -212,24 +214,26 @@ NamespaceState {                          // the catalog leaf ("NamespaceLeaf")
   },
 }
 TermKey { name: CellName, tag: TypeTag, value: Option<term bytes> }  // None = existence term, sorts first
-Posting(MerkleMap<RecordId, Member>)                                  // ordered set of record ids
+Posting = Direct([RecordId; 1..=7])                                   // ordered set of record ids:
+        | Chunked { len: u64, directory: MerkleMap<u64, Container> } // chunk (id >> 14) -> low 14 bits
 ```
 
 Every map has bounded, prefix-free, variable-length keys and orders entries
-by the bytes of its key encoding (`layout.rs`, state format 2; see
-`docs/experimental-prekucki-v1.md`). `bytes⁰` escapes `00 → 01 01` and
+by the bytes of its key encoding (`layout.rs`, state format 3; the keys are
+those of state layout 2, see `docs/experimental-prekucki-v1.md`, and the trie
+and posting layouts are in [the state trie](state-trie.md)). `bytes⁰` escapes `00 → 01 01` and
 `01 → 01 02` and appends a `00` terminator; `text⁺` adds one to every UTF-8
 byte and appends a `00` terminator:
 
-| Map | Key encoding | Bytes | Leaf value (canonical codec) |
+| Map | Key encoding | Bytes | Entry value (canonical codec) |
 | --- | --- | --- | --- |
 | catalog | `NamespaceId` big-endian | 8 | `descriptor ‖ next_record u64 ‖ records ‖ keys ‖ rows ‖ terms`, each map as `root ‖ len u64` |
 | host | raw `[u8; 32]` | 32 | `u32 len ‖ bytes` |
 | records (raw) | `bytes⁰(key)` | 1–41 | `u32 len ‖ bytes` |
 | keys | `RecordKey` `len ‖ bytes` (point lookups only) | 2–33 | `RecordId` u64 (nonzero) |
 | rows | `RecordId` big-endian | 8 | `RecordKey (u8 len ‖ bytes) ‖ Vec<(CellName, Cell)>`, names strictly ascending, attributes indexable and within the indexed ceiling |
-| terms | `bytes⁰(name) ‖ tag ‖ 00` (existence) or `bytes⁰(name) ‖ tag ‖ 01 ‖ value`, value `text⁺(str)` or the scalar's fixed-width term bytes | 4–164 (default limits), at most 548 | `posting root ‖ posting len u64` (len ≥ 1) |
-| postings | `RecordId` big-endian | 8 | `01` |
+| terms | `bytes⁰(name) ‖ tag ‖ 00` (existence) or `bytes⁰(name) ‖ tag ‖ 01 ‖ value`, value `text⁺(str)` or the scalar's fixed-width term bytes | 4–164 (default limits), at most 548 | the posting: `len u64 ‖ ids` (8 bytes each, ascending) for `len` ≤ 7, else `len u64 ‖ directory root` (len ≥ 1) |
+| posting directories | chunk number (`RecordId >> 14`) big-endian | 8 | container of the chunk's low 14 bits: `u16` big-endian ascending below 1,024 ids, else a 2,048-byte bitmap |
 
 The encodings preserve bytewise order, so the raw map iterates in the
 bytewise order of the raw keys (the empty key and trailing zeros included)
@@ -288,8 +292,9 @@ state_root = digest("arkiv/state/v1", encode(StateHeader))
 
 `Snapshot::state_header`/`state_root` and `SealedCandidate::state_header`/
 `state_root` expose it. The catalog leaves carry each namespace's
-descriptor, record allocator and map roots, and term leaves carry posting
-roots, so the root commits to every logical field of the state. Tries have a
+descriptor, record allocator and map roots, and term entries carry their
+postings (the ids, or a directory root and the count), so the root commits to
+every logical field of the state. Tries have a
 canonical shape and physical node ids, cache state, snapshot ids and
 process tokens never enter the root, so it is a function of the logical
 content alone. It is computed lazily: map nodes cache their hash, and
@@ -513,7 +518,7 @@ type invariant; `digest(domain, bytes) = keccak256(u8 len(domain) ‖ domain
 [block format](block-format.md), whose part 2 builds the block formats of
 `arkiv-node` on it. `WriteOp::validate` (the engine's admission argument
 checks) is public so that the host's static validation is exactly the
-engine's. The trie leaf layouts and the `StateHeader` of state format 2
+engine's. The trie entry layouts and the `StateHeader` of state format 3
 (above) use the same primitives.
 
 ### Publication, retention, durability
@@ -567,21 +572,24 @@ values or terms, and a host must not serve them as RPC reads. The hidden
 ### Directory bound
 
 Every namespace-scoped operation resolves its namespace through the catalog
-exactly once, charged as one `DirectoryLookup` unit. The catalog is a Merkle
-Patricia trie keyed by 8-byte big-endian `NamespaceId`s (16 nibbles), so
-whatever the number of namespaces a lookup visits at most `2·8 + 1` = 17
-nodes (every branch consumes a nibble, every extension at least one and is
-followed by a branch, and the path ends at one leaf) and a write at most 34
-(the lookup path, then the insert path of the updated catalog leaf). The
+exactly once, charged as one `DirectoryLookup` unit. The catalog is a bucket
+trie keyed by 8-byte big-endian `NamespaceId`s (16 nibbles), so whatever the
+number of namespaces a lookup visits at most `2·8 + 2` = 18 objects (every
+branch consumes a nibble, every extension at least one and is followed by a
+branch, the path ends at one bucket, and the namespace's entry, over 64
+bytes, is a value object) and a write at most 35 (the lookup, then the path
+of the updated catalog entry, put without reading the replaced one). The
 bound does not grow with the namespace count; for dense ids it is much
-lower: with ids 1 to 3 a lookup visits 3 nodes, with 1 to 503 it visits 5
-(`isolation.rs`, `query_isolation.rs`). Creation at the cap is rejected with
+lower: an entry weighs 42 bytes, so up to 97 namespaces are one bucket and a
+lookup visits 2 objects; with ids 1 to 503 it visits 5 (an extension, two
+branches, a bucket and the value object; `isolation.rs`,
+`query_isolation.rs`). Creation at the cap is rejected with
 `DirectoryFull` after the lookup charge. The constant `DirectoryLookup`
 price reserves that bounded worst case; the actual visits are reported in
 `PhysicalTrace::directory_nodes` for measurement only. All other work of an
 operation is over the selected namespace's own maps and is reported as
 `record_nodes` (byte map, key map, row map) and `index_nodes` (term map and
-postings), so the bound
+posting directories), so the bound
 `query_work ≤ local_work(query, namespace_state) + directory_bound` holds
 for every operator, including negation and match-all, whose domain is the
 namespace's own row map.
@@ -591,10 +599,13 @@ namespace's own row map.
 `PhysicalTrace` counts trie node visits: every node an operation examines
 counts once per step that examines it, inline children included (they are
 decoded nodes like any other), whether it was already in memory, served by
-a cache or loaded. A lookup or an update counts the key's path, a removal
-also the sibling it loads when a branch collapses, and an iterator its seek
-path plus every node it steps into; nodes an update creates are not
-visits. Iterators are lazy: a posting or the row map is first stepped when
+a cache or loaded; a value object held by hash counts as a node. A lookup
+or an update counts the key's path, a removal also the siblings it loads
+when a branch collapses or merges, and an iterator its seek path plus every
+node it steps into; nodes an update creates are not visits. A direct
+posting's ids are read with its term entry and step without visits; a
+chunked posting's directory nodes and container objects are visits.
+Iterators are lazy: a posting or the row map is first stepped when
 its group pulls its first head, while a term run steps each qualifying
 posting once as it opens (its seek and first entry), and every entry is
 charged after the step that reveals it. The counts therefore depend on the

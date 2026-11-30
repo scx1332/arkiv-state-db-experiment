@@ -1997,17 +1997,19 @@ fn expected_reads_after_writes(model: &Model, push: Push) {
 }
 
 /// Directory nodes on A's lookup path in phases 0 and 1. The directory is a
-/// Merkle Patricia trie keyed by 8-byte big-endian ids (16 nibbles); A and B
-/// (ids 1 and 2) share their first 15 nibbles, so the trie is an extension
-/// over them, a branch on the last nibble and two leaves: 3 nodes.
-const DIRECTORY_PATH_TWO: u64 = 3;
+/// bucket trie keyed by 8-byte big-endian ids; a namespace's leaf is over
+/// 64 bytes, held by hash, so an entry weighs 8 + 32 + 2 = 42 bytes and up
+/// to 97 of them fit a bucket of 4,096. A and B (ids 1 and 2) are one
+/// bucket: 1 node (and the leaf's value object).
+const DIRECTORY_PATH_TWO: u64 = 1;
 
 /// Directory nodes on A's lookup path in phase 2, with ids 1 to 502 (0x001
-/// to 0x1f6): the ids share 13 zero nibbles (an extension), nibble 13 is 0
-/// or 1 (a branch), ids 0x001 to 0x0ff span every value of nibble 14 (a
-/// branch) and 0x001 to 0x00f every nonzero value of nibble 15 (a branch)
-/// above A's leaf: 5 nodes.
-const DIRECTORY_PATH_502: u64 = 5;
+/// to 0x1f6, 21,084 bytes): the ids share 13 zero nibbles (an extension),
+/// nibble 13 is 0 (ids 1 to 255, 10,710 bytes) or 1 (247 ids, 10,374
+/// bytes), a branch, and each half weighs more than a bucket, so it is a
+/// branch on nibble 14, whose children (at most sixteen ids, 672 bytes)
+/// are buckets: the extension, two branches and A's bucket, 4 nodes.
+const DIRECTORY_PATH_502: u64 = 4;
 
 const _: () = assert!(DIRECTORY_PATH_TWO <= DIRECTORY_PATH_BOUND);
 const _: () = assert!(DIRECTORY_PATH_502 <= DIRECTORY_PATH_BOUND);

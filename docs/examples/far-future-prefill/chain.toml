@@ -11,7 +11,7 @@ name = "Sourcify far-future prefill"
 [profile]
 path = "far-future-glm-v2.toml"
 bytes = 1754
-sha256 = "9088300c1aeaf11fb7ca7b6ff26fcd3cc22db80343c516b0db128df53aa4bf09"
+sha256 = "193c04168980c07289853afae1de5c862f732036e98b8e0a04fdafff68be02a7"
 
 [chain]
 id = "7706815"

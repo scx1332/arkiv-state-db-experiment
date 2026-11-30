@@ -968,9 +968,11 @@ mod tests {
         assert_eq!(report["version"], 2);
         assert!(report.get("permanentPrefill").is_none());
         // Pinned at the user-defined-columns row codec (block format 5,
-        // protocol 5: rent per second, here at one-second blocks) on these
-        // same base and stream bytes, so any later change to how a version-2
-        // launch is built shows up here. The burn is 1,288,800 unit-blocks of
+        // protocol 5: rent per second, here at one-second blocks) and state
+        // layout 3 (re-pinned when the layout changed the state root; the
+        // burn and storage units did not change) on these same base and
+        // stream bytes, so any later change to how a version-2 launch is
+        // built shows up here. The burn is 1,288,800 unit-blocks of
         // one second at 6250/27 wei each, rounded up once per row.
         assert_eq!(
             (
@@ -980,8 +982,8 @@ mod tests {
                 report["storageUnits"].as_str()
             ),
             (
-                Some("0x73d5dc082568a24dae5a00a8e3f52e5beeb894037116b61e39036bda4d052df5"),
-                Some("0xd756e0f565373d8f779f872c74dab72df31fb9608b41cbbf707a1c3fb23cb326"),
+                Some("0x6a98ed4a2e8c744725a016bff3ea83f76387772cc699db74985d3405b98020f9"),
+                Some("0xc9da5b14e883f16c16c08a9a5eebe9b7785cc70626499ba40d7ac8981abcc770"),
                 Some("298333333336"),
                 Some("12888")
             )

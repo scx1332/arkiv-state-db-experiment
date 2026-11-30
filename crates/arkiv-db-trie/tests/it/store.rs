@@ -496,6 +496,74 @@ fn update_creation_bounds_are_reached() {
     });
 }
 
+/// The insert bound with unequal weights, `2L + 16 + ℓ` with `ℓ = 1`,
+/// reached exactly: 200-byte keys, values of 30 to 64 bytes, so entries
+/// weigh 232 to 266 and `ℓ = (266 − 1) / 232 = 1`.
+///
+/// The spine bucket holds fifteen spine keys (the zero key but for its last
+/// nibble, 0 to 14, values of 54 bytes: 256 each) and the light key (the
+/// zero key with nibble 2·N − 2 set, a 30-byte value: 232): 4,072 bytes, one
+/// bucket at depth 2·N − 2, under a branch at each of the nibbles 0 to
+/// 2·N − 3 (a side key parting there). Inserting the sixteenth spine key
+/// with a 64-byte value (266) makes 4,338 bytes: the bucket splits into a
+/// branch on nibble 2·N − 2 whose spine child (4,106 bytes, more than a
+/// bucket) is a branch on the last nibble over sixteen one-entry buckets,
+/// beside the light key's bucket. The update creates the 2·N − 2 rebuilt
+/// ancestors, the two new branches, the light bucket and the sixteen spine
+/// buckets: 2·N + 17 = 2L + 16 + ℓ nodes, each of 32 bytes or more.
+#[test]
+fn the_insert_bound_with_unequal_weights_is_reached() {
+    const N: usize = 200;
+    crate::map::deep(|| {
+        let (side, spine) = spine_keys::<N>();
+        let (ancestors, light) = (&side[..2 * N - 2], side[2 * N - 2]);
+        let mut without: BTreeMap<[u8; N], Vec<u8>> = ancestors
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (*key, vec![index as u8; 54]))
+            .collect();
+        for (index, key) in spine[..15].iter().enumerate() {
+            without.insert(*key, vec![0x80 | index as u8; 54]);
+        }
+        without.insert(light, vec![0x55; 30]);
+        let fresh = vec![0xee; 64];
+        assert_eq!(reference::weight(&spine[0], &without[&spine[0]]), 256);
+        assert_eq!(reference::weight(&light, &without[&light]), 232);
+        assert_eq!(reference::weight(&spine[15], &fresh), 266);
+        let last = spine[15];
+        assert_eq!(
+            reference::path_shape(&byte_model(&without), &last),
+            ("b".repeat(2 * N - 2) + "k", 16)
+        );
+        let (store, stored) = committed(&without);
+        // The insert visits its path: the ancestors and the bucket.
+        let mut probe = Probe::new();
+        let (grown, previous) = stored
+            .insert(&last, fresh.clone(), &store, &mut probe)
+            .unwrap();
+        assert_eq!(previous, None);
+        assert_eq!(probe.nodes, 2 * N as u64 - 1);
+        let mut with = byte_model(&without);
+        with.insert(last.to_vec(), fresh);
+        assert_eq!(grown.root_hash(), reference::root(&with));
+        assert_eq!(
+            reference::path_shape(&with, &last),
+            ("b".repeat(2 * N) + "k", 1)
+        );
+        let mut again = Staged::new();
+        grown.stage(&mut again);
+        check_staged(&again, grown.root_hash());
+        // 2L + 16 + ℓ, every one a new object of the new trie.
+        assert_eq!(again.len(), 2 * N + 16 + 1);
+        let old_objects = reference::objects(&byte_model(&without));
+        let new_objects: BTreeSet<B256> = reference::objects(&with)
+            .difference(&old_objects)
+            .copied()
+            .collect();
+        assert_eq!(staged_ids(&again), new_objects);
+    });
+}
+
 #[test]
 fn missing_and_corrupt_objects_are_errors_not_absence() {
     let mut rng = Rng(9);
@@ -1252,4 +1320,51 @@ fn node_encodings_stay_within_the_bound() {
     assert!(largest_node::<8>(4000, 56) <= bound(8));
     assert!(largest_node::<60>(2000, 64) <= bound(60));
     assert!(largest_node::<300>(200, 2) <= bound(300));
+}
+
+/// `put` and `delete` make the maps `insert` and `remove` make, report
+/// whether the key was present, and never read the value they replace or
+/// remove: on a committed map with values held by hash, each visits one
+/// object fewer than its reading twin when the key is present.
+#[test]
+fn put_and_delete_match_insert_and_remove_without_reading_the_value() {
+    let mut rng = Rng(0x5eed_0909);
+    let model: BTreeMap<[u8; 8], Vec<u8>> = (0..400)
+        .map(|_| (rng.key::<8>(255), rng.some_bytes(65, 40)))
+        .collect();
+    let (store, stored) = committed(&model);
+    let present = *model.keys().nth(123).unwrap();
+    let absent = [0xab; 8];
+    assert!(!model.contains_key(&absent));
+    let fresh = vec![0x42; 90];
+    for key in [present, absent] {
+        let (mut by_insert, mut by_put) = (Probe::new(), Probe::new());
+        let (inserted, previous) = stored
+            .insert(&key, fresh.clone(), &store, &mut by_insert)
+            .unwrap();
+        let (put, found) = stored
+            .put(&key, fresh.clone(), &store, &mut by_put)
+            .unwrap();
+        assert_eq!(put.root_hash(), inserted.root_hash());
+        assert_eq!(put.len(), inserted.len());
+        assert_eq!(found, previous.is_some());
+        assert_eq!(previous.as_ref(), model.get(&key));
+        let read = u64::from(found);
+        assert_eq!(by_put.nodes + read, by_insert.nodes, "put reads no value");
+
+        let (mut by_remove, mut by_delete) = (Probe::new(), Probe::new());
+        let (removed, previous) = stored.remove(&key, &store, &mut by_remove).unwrap();
+        let (deleted, found) = stored.delete(&key, &store, &mut by_delete).unwrap();
+        assert_eq!(deleted.root_hash(), removed.root_hash());
+        assert_eq!(deleted.len(), removed.len());
+        assert_eq!(found, previous.is_some());
+        assert_eq!(
+            by_delete.nodes + read,
+            by_remove.nodes,
+            "delete reads no value"
+        );
+        if !found {
+            assert_eq!(deleted.root_hash(), stored.root_hash());
+        }
+    }
 }

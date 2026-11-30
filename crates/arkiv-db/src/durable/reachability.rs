@@ -4,7 +4,7 @@
 //! The report is the mark phase of a future pruning pass run without a
 //! sweep. It reads the head and `Manifests` records and walks the typed
 //! maps of each snapshot (catalog → each namespace's records, keys, rows
-//! and terms → each term's posting map; host), so it works on every file
+//! and terms → each chunked posting's directory; host), so it works on every file
 //! with engine manifests: the engine-only, simulator and signed-node
 //! profiles alike. Subtrees shared between snapshots are walked once.
 //! Store totals per space are backend-specific and come from the caller
@@ -156,8 +156,11 @@ impl Walk<'_> {
                     &leaf.typed.terms,
                     space,
                     MapKind::Terms,
-                    &mut |posting: &Posting| {
-                        self.map(&posting.0, space, MapKind::Postings, &mut |_| Ok(()))
+                    &mut |posting: &Posting| match posting.directory() {
+                        Some(directory) => {
+                            self.map(directory, space, MapKind::Postings, &mut |_| Ok(()))
+                        }
+                        None => Ok(()),
                     },
                 )
             },

@@ -100,7 +100,7 @@ use super::{
     range_tag,
 };
 use crate::{
-    layout::{Member, PostingMap, TermKey},
+    layout::{Posting, TermKey},
     meter::{Meter, OperationClass},
     nodes::{Fault, Loader, NamespaceLoaders},
     query::{Literal, Query, Term},
@@ -134,7 +134,7 @@ fn follower_gallop(size: u64, matches: u64) -> usize {
 /// A forward-only position in one posting: a planned group's driver or one
 /// of its followers.
 pub(crate) struct PostingCursor<'a> {
-    posting: PostingMap,
+    posting: Posting,
     loader: &'a Loader<'a>,
     /// `None` until a follower's first seek positions it.
     range: Option<PostingRange<'a>>,
@@ -151,8 +151,8 @@ pub(crate) struct PostingCursor<'a> {
 impl<'a> PostingCursor<'a> {
     /// A driving posting positioned at `from`; its first step reads the
     /// first entry at or after it.
-    fn driving(posting: PostingMap, loader: &'a Loader<'a>, from: RecordId) -> Self {
-        let range = posting.range_from(&from, loader);
+    fn driving(posting: Posting, loader: &'a Loader<'a>, from: RecordId) -> Self {
+        let range = posting.range_from(from, loader);
         Self {
             posting,
             loader,
@@ -165,7 +165,7 @@ impl<'a> PostingCursor<'a> {
     }
 
     /// A follower, positioned by its first seek.
-    fn following(posting: PostingMap, loader: &'a Loader<'a>, gallop: usize) -> Self {
+    fn following(posting: Posting, loader: &'a Loader<'a>, gallop: usize) -> Self {
         Self {
             posting,
             loader,
@@ -194,7 +194,7 @@ impl<'a> PostingCursor<'a> {
                 Ok(None)
             }
             Some(entry) => {
-                let (id, Member) = entry?;
+                let id = entry?;
                 meter.charge(OperationClass::PostingEntry, 1)?;
                 self.head = Some(id);
                 Ok(Some(id))
@@ -243,7 +243,7 @@ impl<'a> PostingCursor<'a> {
         if let Some(range) = self.range.take() {
             self.retired += range.probe().nodes;
         }
-        let mut range = self.posting.range_from(&target, self.loader);
+        let mut range = self.posting.range_from(target, self.loader);
         let first = range.next();
         self.range = Some(range);
         match first {
@@ -253,7 +253,7 @@ impl<'a> PostingCursor<'a> {
                 Ok(None)
             }
             Some(entry) => {
-                let (id, Member) = entry?;
+                let id = entry?;
                 self.head = Some(id);
                 Ok(Some(id))
             }
@@ -270,15 +270,15 @@ impl<'a> PostingCursor<'a> {
 /// Whether `id` is in `posting`: one membership lookup, whose charge the
 /// caller takes first.
 pub(crate) fn holds(
-    posting: &PostingMap,
+    posting: &Posting,
     loaders: &NamespaceLoaders<'_>,
     id: RecordId,
     meter: &mut Meter<'_>,
 ) -> Result<bool, Fault> {
     let mut probe = Probe::new();
-    let found = posting.get(&id, &loaders.postings, &mut probe);
+    let found = posting.contains(id, &loaders.postings, &mut probe);
     meter.note_index_nodes(probe.nodes);
-    Ok(found?.is_some())
+    Ok(found?)
 }
 
 /// What a positive literal needs of its name: an attribute of `tag`, with
@@ -379,7 +379,7 @@ enum Purpose {
 /// A posting found by a term lookup, with its written position.
 struct Found {
     term: TermKey,
-    posting: PostingMap,
+    posting: Posting,
     order: usize,
 }
 
@@ -407,7 +407,7 @@ enum Shape {
 
 /// A completely walked run.
 struct Walked {
-    postings: Vec<PostingMap>,
+    postings: Vec<Posting>,
     matches: u64,
     terms: u64,
 }
@@ -741,7 +741,7 @@ fn position_run<'a>(
     let mut heads = BinaryHeap::new();
     for posting in walked.postings {
         let primed = meter.check_interrupt().map_err(Fault::from).and_then(|()| {
-            let entries = posting.range_from(&from, &loaders.postings);
+            let entries = posting.range_from(from, &loaders.postings);
             prime(&mut heads, &mut postings, entries)
         });
         if let Err(error) = primed {
@@ -868,4 +868,166 @@ fn count_group<'a>(
     let outcome = walk();
     stream.note_physical(meter);
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    //! Posting cursors against a `BTreeSet` model, in memory and through a
+    //! store: seeks across chunk boundaries, into lists and into bitmaps.
+
+    use std::{collections::BTreeSet, sync::Arc};
+
+    use arkiv_db_memory::MemoryVersionedStore;
+    use arkiv_db_storage::versioned::{CommitOutcome, SpaceId, VersionedStore};
+    use arkiv_db_trie::{Staged, TrieValue};
+
+    use super::*;
+    use crate::{
+        Budget, NamespaceId, POSTING_CHUNK_BITS, PriceSchedule, nodes::Nodes, posting::Container,
+    };
+
+    fn at(chunk: u64, low: u64) -> RecordId {
+        RecordId::from_ordinal(chunk << POSTING_CHUNK_BITS | low).unwrap()
+    }
+
+    /// Ids in a list chunk, a bitmap chunk, sparse distant chunks and at the
+    /// top of the id space.
+    fn model() -> BTreeSet<RecordId> {
+        let mut ids = BTreeSet::new();
+        ids.extend((1..600).map(|k| at(0, 7 * k)));
+        ids.extend((0..2_000).map(|k| at(1, 8 * k + k % 3)));
+        ids.extend([at(2, 0), at(2, 16_383), at(5, 1), at(40, 9_000)]);
+        ids.extend((0..50).map(|k| at(1_000 + 3 * k, k)));
+        ids.extend([
+            RecordId::from_ordinal(u64::MAX - 1).unwrap(),
+            RecordId::from_ordinal(u64::MAX).unwrap(),
+        ]);
+        ids
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    /// The next seek target: a small step, a step inside a chunk or a jump
+    /// over chunks.
+    fn advance(target: RecordId, rng: &mut Rng) -> Option<RecordId> {
+        let step = match rng.below(4) {
+            0 => rng.below(3),
+            1 => rng.below(200),
+            2 => rng.below(1 << POSTING_CHUNK_BITS),
+            _ => rng.below(8) << POSTING_CHUNK_BITS,
+        };
+        target
+            .ordinal()
+            .checked_add(step)
+            .and_then(RecordId::from_ordinal)
+    }
+
+    fn check(posting: &Posting, loader: &Loader<'_>, model: &BTreeSet<RecordId>) {
+        let schedule = PriceSchedule::FIXTURE;
+        let mut meter = Meter::new(&schedule, Budget::unlimited(), None);
+        let mut starts: Vec<RecordId> = model.iter().step_by(97).copied().collect();
+        starts.extend([RecordId::MIN, at(1, 0), at(1, 16_383), at(2, 1), at(999, 0)]);
+        // A driver steps through everything from its start.
+        for from in starts {
+            let mut cursor = PostingCursor::driving(posting.clone(), loader, from);
+            let mut got = Vec::new();
+            while let Some(id) = cursor.step(&mut meter).unwrap() {
+                got.push(id);
+            }
+            let expected: Vec<RecordId> = model.range(from..).copied().collect();
+            assert_eq!(got, expected, "driving from {from}");
+            assert_eq!(cursor.step(&mut meter).unwrap(), None);
+        }
+        // Followers answer nondecreasing seeks with the first id at or
+        // after the target, with and without a gallop step.
+        for (gallop, seed) in [(0, 1), (1, 2), (0, 3), (1, 4)] {
+            let mut rng = Rng(0x5eed_0000 + seed);
+            let mut cursor = PostingCursor::following(posting.clone(), loader, gallop);
+            let mut target = RecordId::MIN;
+            loop {
+                let found = cursor.seek(target, &mut meter).unwrap();
+                assert_eq!(
+                    found,
+                    model.range(target..).next().copied(),
+                    "gallop {gallop}, target {target}"
+                );
+                let Some(found) = found else { break };
+                // Now and then onto (or just past) the id found, so that
+                // the far ids at the top of the id space are reached.
+                let next = if rng.below(4) == 0 {
+                    found
+                        .ordinal()
+                        .checked_add(rng.below(2))
+                        .and_then(RecordId::from_ordinal)
+                } else {
+                    advance(target, &mut rng)
+                };
+                match next {
+                    Some(next) => target = next,
+                    None => break,
+                }
+            }
+        }
+        // A driver that a follower moved: seeks past its head.
+        let mut rng = Rng(0x5eed_0010);
+        let mut cursor = PostingCursor::driving(posting.clone(), loader, RecordId::MIN);
+        let mut head = cursor.step(&mut meter).unwrap();
+        while let Some(current) = head {
+            let Some(target) = advance(current, &mut rng)
+                .and_then(|next| RecordId::from_ordinal(next.ordinal().max(current.ordinal() + 1)))
+            else {
+                break;
+            };
+            head = cursor.seek(target, &mut meter).unwrap();
+            assert_eq!(head, model.range(target..).next().copied());
+        }
+    }
+
+    #[test]
+    fn cursors_follow_the_model_in_memory_and_through_a_store() {
+        let model = model();
+        let ids: Vec<RecordId> = model.iter().copied().collect();
+        let posting = Posting::from_sorted(&ids).unwrap();
+        let directory = posting.directory().unwrap();
+        // The bitmap chunk and a list chunk are both held.
+        let mut probe = Probe::new();
+        assert!(
+            directory
+                .get(&1, &arkiv_db_trie::MemoryOnly, &mut probe)
+                .unwrap()
+                .is_some_and(|container: Container| container.is_bitmap())
+        );
+        let memory = Nodes::memory();
+        let loaders = memory.namespace(NamespaceId::from_ordinal(1).unwrap());
+        check(&posting, &loaders.postings, &model);
+
+        let store = MemoryVersionedStore::new();
+        let mut staged = Staged::new();
+        directory.stage(&mut staged);
+        let objects: Vec<_> = staged
+            .into_objects()
+            .into_iter()
+            .map(|(id, bytes)| (SpaceId::Namespace(1), id.0, bytes))
+            .collect();
+        assert_eq!(store.stage_objects(&objects), CommitOutcome::Committed);
+        let stored = Nodes::stored(Arc::new(store));
+        let loaders = stored.namespace(NamespaceId::from_ordinal(1).unwrap());
+        let decoded = Posting::decode(&posting.encode()).unwrap();
+        check(&decoded, &loaders.postings, &model);
+        // And a direct posting.
+        let direct = Posting::from_sorted(&ids[..7]).unwrap();
+        check(
+            &direct,
+            &loaders.postings,
+            &ids[..7].iter().copied().collect(),
+        );
+    }
 }

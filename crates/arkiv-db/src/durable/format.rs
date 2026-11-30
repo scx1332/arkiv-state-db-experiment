@@ -166,6 +166,7 @@ impl Decode for EngineGenesis {
                 return Err(DecodeError::UnsupportedVersion {
                     kind: "engine profile",
                     version,
+                    expected,
                 });
             }
         }
@@ -251,6 +252,7 @@ impl Decode for EngineManifest {
             return Err(DecodeError::UnsupportedVersion {
                 kind: "engine manifest",
                 version,
+                expected: 1,
             });
         }
         let genesis = d.get()?;

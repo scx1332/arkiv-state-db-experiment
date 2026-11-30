@@ -9,6 +9,7 @@ pub mod metering;
 pub mod model;
 pub mod object_store;
 pub mod oracle;
+pub mod postings;
 pub mod pricing;
 pub mod proofs;
 pub mod random;

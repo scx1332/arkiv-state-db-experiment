@@ -143,3 +143,41 @@ fn intervals_preserve_deep_prefix_boundaries_below_branches() {
     bounds.extend([key(41, 255), key(43, 0), [0; 600], [255; 600]]);
     check(model, bounds);
 }
+
+/// The reference's complete witness (every key) is exactly what the
+/// producer supplies for the unbounded interval, for small and large maps,
+/// inline values and value objects, and buckets under extensions.
+#[test]
+fn the_reference_witness_of_every_key_is_the_complete_interval_proof() {
+    use crate::support::{Rng, reference};
+    use std::ops::Bound;
+    let mut rng = Rng(0x5eed_1717);
+    for (count, alphabet, max_value) in [
+        (1, 255, 10),
+        (5, 255, 100),
+        (300, 255, 10),
+        // Of 65,536 and 256 possible keys: long shared prefixes.
+        (700, 4, 120),
+        (2_000, 255, 40),
+        (200, 2, 70),
+    ] {
+        let mut model = BTreeMap::new();
+        let mut map = MerkleMap::<[u8; 8], Vec<u8>>::new();
+        while model.len() < count {
+            let key: [u8; 8] = rng.key(alphabet);
+            let value = rng.value(max_value);
+            model.insert(key.to_vec(), value.clone());
+            map = map
+                .insert(&key, value, &MemoryOnly, &mut Probe::new())
+                .unwrap()
+                .0;
+        }
+        let every = KeyRange::new(Bound::Unbounded, Bound::Unbounded);
+        let proof: Vec<Vec<u8>> = map
+            .interval_proof(&every, &MemoryOnly)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(map.root_hash(), reference::root(&model));
+        assert_eq!(proof, reference::witness(&model), "{count} entries");
+    }
+}

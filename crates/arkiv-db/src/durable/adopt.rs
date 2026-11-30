@@ -19,7 +19,8 @@ use super::{
 };
 use crate::{
     StateHeader,
-    layout::{Catalog, HostMap, Keys, PostingMap, Records, Rows, Terms},
+    layout::{Catalog, HostMap, Keys, Posting, Records, Rows, Terms},
+    posting::{Container, Directory, id_at},
 };
 use arkiv_db_storage::versioned::{Relabel, SpaceId};
 use arkiv_db_trie::{ExploreNode, MerkleMap, NodeKind, NodeLoader, TrieKey, TrieValue};
@@ -43,10 +44,14 @@ enum Map {
     Keys(Keys),
     Rows(Rows),
     Terms(Terms),
-    Posting(PostingMap),
+    /// A chunked posting's directory and its id count. Its parts count ids
+    /// (container cardinalities), not entries: the term entry records ids.
+    Posting(Directory, u64),
     Host(HostMap),
 }
 impl Map {
+    /// The count the parts of the map must add up to: entries, or a
+    /// directory's ids.
     fn len(&self) -> u64 {
         match self {
             Self::Catalog(m) => m.len(),
@@ -54,7 +59,7 @@ impl Map {
             Self::Keys(m) => m.len(),
             Self::Rows(m) => m.len(),
             Self::Terms(m) => m.len(),
-            Self::Posting(m) => m.len(),
+            Self::Posting(_, ids) => *ids,
             Self::Host(m) => m.len(),
         }
     }
@@ -303,9 +308,19 @@ impl<'a> Verifier<'a> {
             Map::Keys(m) => self.range(m, &part, |_, _| Ok(()))?,
             Map::Rows(m) => self.range(m, &part, |_, row| check_row(self.genesis, &row))?,
             Map::Terms(m) => self.range(m, &part, |_, posting| {
-                self.posting(posting.0, part.space, namespace, postings)
+                self.posting(posting, part.space, namespace, postings)
             })?,
-            Map::Posting(m) => self.range(m, &part, |_, _| Ok(()))?,
+            Map::Posting(m, _) => {
+                let mut ids = 0u64;
+                self.range(m, &part, |chunk, container: Container| {
+                    if id_at(chunk, container.next_from(0).unwrap_or(0)).is_none() {
+                        return Err(corrupt("import container names no record id"));
+                    }
+                    ids += container.len() as u64;
+                    Ok(())
+                })?;
+                ids
+            }
             Map::Host(m) => self.range(m, &part, |_, blob| check_host(&blob))?,
         };
         total.seen.fetch_add(counted, Ordering::AcqRel);
@@ -319,28 +334,32 @@ impl<'a> Verifier<'a> {
 
     fn posting(
         &self,
-        map: PostingMap,
+        posting: Posting,
         space: SpaceId,
         namespace: u64,
         postings: &mut PostingCache,
     ) -> Result<(), DurableError> {
-        if map.len() > self.split {
-            match lock(&self.split_postings).entry((map.root_hash().0, namespace)) {
-                Entry::Occupied(len) if *len.get() == map.len() => return Ok(()),
+        // A direct posting's ids are in its term entry.
+        let Posting::Chunked { len, directory } = posting else {
+            return Ok(());
+        };
+        if len > self.split {
+            match lock(&self.split_postings).entry((directory.root_hash().0, namespace)) {
+                Entry::Occupied(held) if *held.get() == len => return Ok(()),
                 Entry::Occupied(_) => return Err(corrupt("import map entry count mismatch")),
                 Entry::Vacant(slot) => {
-                    slot.insert(map.len());
+                    slot.insert(len);
                 }
             }
         }
-        self.whole(Map::Posting(map), space, postings)
+        self.whole(Map::Posting(directory, len), space, postings)
     }
 
     /// Cut a whole map into its parts, run the first and queue the rest.
     fn split(&self, part: Part, postings: &mut PostingCache) -> Result<(), DurableError> {
         let len = part.map.len();
         let namespace = part.namespace();
-        if let Map::Posting(map) = &part.map
+        if let Map::Posting(map, _) = &part.map
             && len <= self.split
         {
             let root = map.root_hash().0;
@@ -365,7 +384,7 @@ impl<'a> Verifier<'a> {
                 Map::Keys(m) => self.bounds(m, part.space)?,
                 Map::Rows(m) => self.bounds(m, part.space)?,
                 Map::Terms(m) => self.bounds(m, part.space)?,
-                Map::Posting(m) => self.bounds(m, part.space)?,
+                Map::Posting(m, _) => self.bounds(m, part.space)?,
                 Map::Host(m) => self.bounds(m, part.space)?,
             }
         } else {
@@ -701,7 +720,9 @@ mod tests {
         let reach = engine.reachability(&[1]).unwrap().levels[0]
             .per_space
             .clone();
-        assert!(reach.values().map(|r| r.objects).sum::<u64>() > 500);
+        // Each of the 300 rows (over 64 bytes) is a value object of its own,
+        // beside the nodes of every map: a state of several levels.
+        assert!(reach.values().map(|r| r.objects).sum::<u64>() > 300);
         for (split, threads) in SETTINGS {
             let (probe, reads) = probe(&store);
             verify_split(

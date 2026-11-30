@@ -1,16 +1,22 @@
 # Proposal: state layout 3, leaf buckets and chunked postings
 
-Status: accepted 2026-11-29 and being built. Decided by the user on
-2026-11-29: the two changes are made together, as one new state layout;
-both chains (the mirror and its follower) start again from scratch on a
-new version, and compatibility with layout 2 is not needed. This reverses
-"no bitmap postings for now" (2026-11-27,
+Status: accepted 2026-11-29; built 2026-11-30 (plan steps 1 to 4), not yet
+measured under load or released. Decided by the user on 2026-11-29: the
+two changes are made together, as one new state layout; both chains (the
+mirror and its follower) start again from scratch on a new version, and
+compatibility with layout 2 is not needed. This reverses "no bitmap
+postings for now" (2026-11-27,
 [load benchmark](../golem-db-load-benchmark.md#decisions)).
 
-- **Built:** leaf buckets in the trie crate, with their proofs (plan steps
-  1 and 2). `docs/state-trie.md` describes them as they are.
-- **Not built yet:** chunked postings, the proof service on top of them,
-  the version bump, the measurements (steps 3 to 6).
+- **Built:** leaf buckets in the trie crate with their proofs, postings as
+  direct ids or chunked directories in the engine, the proof service and
+  explorer on top of them, and `LAYOUT_VERSION = 3` with refusals of
+  layout-2 stores, genesis files and proofs that name both versions.
+  `docs/state-trie.md` describes the layout as it is.
+- **Measured so far:** objects per block of the load benchmark's shape,
+  [below](#engine-against-the-model).
+- **Not done yet:** the load benchmark and the write-volume run on the new
+  layout (step 5), and the release (step 6).
 - The text below is the proposal as accepted, corrected where building it
   showed it wrong; [Changes made while building](#changes-made-while-building)
   lists the corrections.
@@ -318,8 +324,37 @@ they are, so it can follow later without another rebuild.
 - **"At most 17 nodes" per split or merge was wrong**; see
   [Updates](#updates).
 - **A second implementation checks the shape.**
-  `scripts/state-layout-3-vectors.py` computes roots from
-  `docs/state-trie.md` in Python, and the trie crate's tests pin them.
+  `scripts/state-layout-3-vectors.py` computes map roots and term-entry
+  values from `docs/state-trie.md` in Python; the trie crate's tests pin
+  the roots of 13 maps and the engine's tests the values of 17 postings,
+  each for every way the code builds them.
+- **`put` and `delete` in the trie crate.** A replaced or removed value
+  held by hash is not read when the caller discards it (catalog entries,
+  row patches and deletes, term entries, containers).
+- **A chunked posting records its id count, not its chunk count.** The
+  directory's map handle is opened with the id count; walkers that verify
+  a whole state add up the containers' ids and compare with it.
+- **Version errors name both versions** ("unsupported engine profile
+  version 2: this build reads version 3"), in the state header, the store
+  profile, genesis profiles, prefill bundles and proofs.
+- **The default `prepare_visits` is 1,700,000** (17 per object the
+  preparation may stage: a node and at most sixteen inline buckets).
+
+### Engine against the model
+
+`rehash::the_maps` on the built engine (2026-11-30, release build, blocks
+of 17 creates of the load benchmark's record shape), objects per block:
+
+| Records | Objects | KiB | Terms | Postings | Key bindings | Rows | Catalog |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 172 | 131 | 81 | 54 | 14 | 22 | 2 |
+| 10,000 | 252 | 173 | 120 | 79 | 29 | 23 | 2 |
+| 50,000 | 291 | 135 | 152 | 69 | 46 | 23 | 2 |
+| 136,000 | 309 | 183 | 156 | 80 | 47 | 24 | 2 |
+| 170,000 | 308 | 197 | 154 | 83 | 46 | 24 | 2 |
+
+The model gave 312 objects and 182 KiB at 136,000 records (terms 160,
+postings 82, key bindings 45, rows 24); layout 2 measured 650.
 
 ## What changes in the code
 

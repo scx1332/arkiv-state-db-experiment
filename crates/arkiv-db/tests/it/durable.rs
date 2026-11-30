@@ -17,7 +17,7 @@ use crate::support::{
 fn hand_built_profile_and_manifest_vectors() {
     let g = EngineGenesis::new([9; 32], PriceSchedule::uniform(1, 2));
     let mut expected = b"ARKENG01".to_vec();
-    for version in [2u32, 1, 2, 3, 2, 2] {
+    for version in [3u32, 1, 3, 3, 2, 3] {
         expected.extend(version.to_be_bytes());
     }
     expected.extend([9; 32]);
@@ -49,7 +49,7 @@ fn hand_built_profile_and_manifest_vectors() {
     bytes.extend(0u64.to_be_bytes());
     bytes.push(0);
     let empty = arkiv_db_trie::EMPTY_ROOT_HASH;
-    bytes.extend(2u32.to_be_bytes()); // state format 2
+    bytes.extend(3u32.to_be_bytes()); // state format 3
     bytes.extend(empty);
     bytes.extend(0u64.to_be_bytes());
     bytes.extend(1u64.to_be_bytes());
@@ -188,4 +188,44 @@ fn ten_thousand_publications_retain_no_resident_history_or_dirty_committed_nodes
     }
     drop(handles);
     assert_eq!(engine.stats().resident_manifests, 1);
+}
+
+/// The default visit budget is seventeen visits per object the object cap
+/// admits, and a preparation spends at most that per object it stages: a
+/// block of 2,000 records whose attributes give the term map branches,
+/// inline buckets and chunked postings, and rows held by hash.
+#[test]
+fn preparation_spends_at_most_seventeen_visits_per_staged_object() {
+    use arkiv_db::durable::PREPARE_VISITS_PER_OBJECT;
+    let options = Options::default();
+    assert_eq!(
+        options.prepare_visits,
+        PREPARE_VISITS_PER_OBJECT * options.prepare_objects as u64
+    );
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut engine = initialize(store, options);
+    let mut branch = engine.begin(engine.head(), None).unwrap();
+    add_namespace(&mut branch, OWNER, "visits");
+    for n in 0..2_000u64 {
+        let cells = vec![
+            (name("unique"), attr(Value::U64(n))),
+            (name("shared"), attr(Value::U64(n % 3))),
+            (
+                name("body"),
+                arkiv_db::Cell::field(Value::bytes(&[n as u8; 70])),
+            ),
+        ];
+        apply(
+            &mut branch,
+            OWNER,
+            create_record(ns(1), n.to_be_bytes(), cells),
+        );
+    }
+    commit(&mut engine, branch.seal());
+    let stats = engine.stats().last_preparation;
+    assert!(stats.unique_objects > 1_000, "{stats:?}");
+    assert!(
+        stats.staging_visits <= PREPARE_VISITS_PER_OBJECT * stats.unique_objects as u64,
+        "{stats:?}"
+    );
 }

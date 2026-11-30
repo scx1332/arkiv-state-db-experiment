@@ -6,7 +6,7 @@ use crate::support::vocab::{OWNER, add_namespace, apply, attr, begin, create_rec
 
 #[test]
 fn profile_constants_and_name_length_bounds() {
-    assert_eq!(arkiv_db::LAYOUT_VERSION, 2);
+    assert_eq!(arkiv_db::LAYOUT_VERSION, 3);
     assert_eq!(arkiv_db::state::STATE_FORMAT, arkiv_db::LAYOUT_VERSION);
     assert_eq!(arkiv_db::proof::PROOF_VERSION, arkiv_db::LAYOUT_VERSION);
     for len in [0, 20, 21, 32, 33] {
@@ -165,11 +165,38 @@ fn foreign_genesis_magic_and_state_format_are_rejected() {
     let mut wire = encode(&genesis);
     wire[7] = b'2';
     assert!(decode_exact::<EngineGenesis>(&wire).is_err());
-    // A layout-1 state header (or genesis) is rejected, never reinterpreted.
-    let mut state = encode(&genesis.initial_header());
-    state[..4].copy_from_slice(&1u32.to_be_bytes());
-    assert!(decode_exact::<StateHeader>(&state).is_err());
-    let mut layout_one = encode(&genesis);
-    layout_one[8..12].copy_from_slice(&1u32.to_be_bytes());
-    assert!(decode_exact::<EngineGenesis>(&layout_one).is_err());
+    // A state header (or genesis) of an earlier layout is rejected, never
+    // reinterpreted, with an error naming the version found and the one
+    // this build reads.
+    for old in [1u32, 2] {
+        let mut state = encode(&genesis.initial_header());
+        state[..4].copy_from_slice(&old.to_be_bytes());
+        let error = decode_exact::<StateHeader>(&state).unwrap_err();
+        assert_eq!(
+            error,
+            arkiv_db::DecodeError::UnsupportedVersion {
+                kind: "StateHeader",
+                version: old,
+                expected: 3,
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported StateHeader version {old}: this build reads version 3")
+        );
+        // The genesis profile carries the layout, the state format and the
+        // proof version (after the magic and the codec version).
+        for at in [8, 16, 28] {
+            let mut wire = encode(&genesis);
+            wire[at..at + 4].copy_from_slice(&old.to_be_bytes());
+            assert_eq!(
+                decode_exact::<EngineGenesis>(&wire).unwrap_err(),
+                arkiv_db::DecodeError::UnsupportedVersion {
+                    kind: "engine profile",
+                    version: old,
+                    expected: 3,
+                }
+            );
+        }
+    }
 }

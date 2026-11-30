@@ -645,12 +645,19 @@ async fn inspection_returns_exact_verified_witness_and_historical_results_with_b
             if count == 0 { "absence" } else { "inclusion" }
         );
         assert_eq!(inspection["postingSet"]["termPresent"], count > 0);
-        if count > 0 {
-            assert_eq!(
-                inspection["postingSet"]["authenticatedRoot"],
-                inspection["postingSet"]["reconstructedRoot"]
-            );
-        }
+        // At most seven ids are direct, proven by the term entry; more are
+        // chunked, proven by a complete walk of the directory.
+        let (form, method) = match count {
+            0 => ("absent", "term-path"),
+            1..=7 => ("direct", "term-entry"),
+            _ => ("chunked", "complete-directory-interval"),
+        };
+        assert_eq!(inspection["postingSet"]["form"], form);
+        assert_eq!(inspection["postingSet"]["method"], method);
+        assert_eq!(
+            inspection["postingSet"]["directory"].is_null(),
+            form != "chunked"
+        );
         if height == 20 && count == 3 {
             first = page;
         }

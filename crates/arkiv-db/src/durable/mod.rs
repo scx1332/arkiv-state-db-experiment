@@ -37,6 +37,17 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+/// Visits a staging walk spends per object it stages, at most (state layout
+/// 3). Every staged object is a node of 32 bytes or more or a value object,
+/// visited once each (a value object is a visit of its own). The walk also
+/// visits the inline nodes embedded in a new node: only a branch embeds any
+/// (at most sixteen, one per slot), and only buckets are inline, since a
+/// branch outweighs whatever fits in 31 bytes and an extension's child is a
+/// branch, referenced by hash. So a node and its inline children are at
+/// most 17 visits. (A walk that records one object twice, as separate maps
+/// building the same node do, spends its visits twice and stages it once.)
+pub const PREPARE_VISITS_PER_OBJECT: u64 = 17;
+
 /// Runtime policy; none of these options changes logical state.
 /// `retention` decides which historical snapshots this node serves; it is a
 /// node-local choice, not part of genesis.
@@ -46,6 +57,9 @@ pub struct Options {
     pub cache_entries: usize,
     pub prepare_bytes: usize,
     pub prepare_objects: usize,
+    /// Nodes and value objects one preparation may visit. The default is
+    /// [`PREPARE_VISITS_PER_OBJECT`] per object `prepare_objects` admits, so
+    /// the visit budget never refuses a candidate the object cap admits.
     pub prepare_visits: u64,
     pub retention: Retention,
     /// On a store with garbage collection: dead objects whose references
@@ -80,7 +94,7 @@ impl Default for Options {
             cache_entries: 16_384,
             prepare_bytes: 32 * 1024 * 1024,
             prepare_objects: 100_000,
-            prepare_visits: 1_000_000,
+            prepare_visits: PREPARE_VISITS_PER_OBJECT * 100_000,
             retention: Retention::Archive,
             gc_release_budget: 4096,
             gc_release_per_object: 4,
@@ -549,7 +563,16 @@ fn verify_genesis_objects(
                 })
             })?;
             check_map(&leaf.typed.terms, &loader, |_, posting| {
-                check_map(&posting.0, &loader, |_, _| Ok(()))
+                // Decoded from a stored term map, a chunked posting's
+                // directory is a stored root: every read is a staged object.
+                let ids = crate::posting::walk_directory(&posting, &loader, |_, _| {
+                    loader.spend().map_err(VerificationError)
+                })
+                .map_err(|error: VerificationError| error.0)?;
+                if ids != posting.len() {
+                    return Err(incompatible("genesis map entry count mismatch"));
+                }
+                Ok(())
             })
         },
     )?;

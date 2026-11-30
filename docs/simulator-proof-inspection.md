@@ -26,7 +26,9 @@ the result to the selected locally accepted simulator header, not an external
 consensus or signature. The diagram describes the server's successful verifier
 walk. Rendering a diagram does not independently verify it in the browser.
 
-## Inspection version 1
+## Inspection version 3
+
+The inspection's `version` is the state layout, 3.
 
 Every hash, root, byte key, `rlp`, and `*Bytes` encoding is lowercase
 `0x`-prefixed hex **except** `valueBytes`, which is a decimal byte count.
@@ -42,7 +44,7 @@ type Child =
   | { slot: string | null; kind: "hash"; hash: string }
   | { slot: string | null; kind: "inline"; rlp: string };
 type Inspection = {
-  version: 1;
+  version: 3;
   proofProfile: "eq-page-v1";
   queryDigest: string;
   stateComposition: {
@@ -73,8 +75,8 @@ type Inspection = {
     suppliedNodeCount: number;
     terminal: {
       kind: "inclusion" | "absence";
-      reason: "leaf-match" | "empty-root" | "divergent-leaf"
-        | "divergent-extension" | "empty-branch-slot";
+      reason: "bucket-entry" | "empty-root" | "not-in-bucket"
+        | "divergent-extension" | "empty-branch-slot" | "key-ends-at-branch";
     };
     nodes: Array<{
       index: number;
@@ -83,21 +85,29 @@ type Inspection = {
       source: "root" | "hash" | "inline";
       hash: string; // keccak256(rlp), even for inline nodes
       rlp: string; // exact RLP from this witness
-      kind: "branch" | "extension" | "leaf";
-      compressedPath: string;
+      kind: "branch" | "extension" | "bucket";
+      compressedPath: string; // an extension's path, a bucket's shared path
       selectedNibble: string | null;
       children: Child[];
+      weight: string | null; // a branch's weight
+      entryCount: number; // a bucket's entries
       valueBytes: string;
     }>;
   }>;
   postingSet: null | {
-    method: "complete-set-reconstruction";
-    authenticatedRoot: string | null;
-    reconstructedRoot: string;
+    method: "term-path" | "term-entry" | "complete-directory-interval";
+    form: "absent" | "direct" | "chunked";
+    termPresent: boolean;
     count: number;
+    directory: null | {
+      map: "postings";
+      root: string;
+      suppliedNodeCount: number;
+      nodes: IntervalNode[]; // as the range inspection's interval nodes
+    };
+    containers: Array<{ chunk: string; form: "list" | "bitmap"; idCount: number }>;
     recordIds: string[];
     selectedRecordIds: string[];
-    termPresent: boolean;
   };
 };
 ```
@@ -106,8 +116,10 @@ type Inspection = {
 including inline children. A root is always checked by hash, including a root
 shorter than 32 bytes. Inline nodes retain their containing wire-node index;
 they are not extra supplied proof nodes. `children` has exactly sixteen slots
-for a branch, one child with `slot: null` for an extension, and no entries for a
-leaf. Branch siblings are authenticated commitments; they are **not traversed
+for a branch, one child with `slot: null` for an extension, and none for a
+bucket, which holds its entries (each value inside it, or the hash of its
+value object, supplied after the bucket). Branch siblings are authenticated
+commitments; they are **not traversed
 subtrees**. An empty root has no nodes. No graph nodes are inferred or invented
 for an unvisited subtree.
 
@@ -117,13 +129,21 @@ namespace allocator, and pricing. The proven catalog leaf commits to the
 namespace's raw records, key bindings, rows, and terms. No point paths are
 claimed for the host or raw-record maps by this proof profile.
 
-The term leaf commits to a posting root and count. Posting completeness uses
-**all sorted posting IDs**, rebuilding the canonical Patricia map and comparing
-its root with that commitment. This is separate from the catalog/term/row/key
-point paths. When the term is absent, `authenticatedRoot` is null, the rebuilt
-set is empty, and `termPresent` is false. Selected IDs identify the current
-page, not the entire posting set. Actual row and key-binding paths are included
-for every returned row.
+The term entry holds the posting: its first eight bytes are the id count. A
+posting of at most seven ids holds the ids themselves, so the term path proves
+the whole set (`form: "direct"`, method `term-entry`, no directory). A larger
+posting holds the root of its directory, a map from chunk number (`id >> 14`)
+to a container of the chunk's ids (a list of their low 14 bits below 1,024
+ids, else a 2,048-byte bitmap). The witness then carries a complete interval
+proof of that directory, every chunk number, which the verifier walks,
+decoding each container strictly and requiring the ids to add up to the count
+(`form: "chunked"`, method `complete-directory-interval`); `directory.nodes`
+is that walk, each bucket entry decoded as its chunk, container form and id
+count, and `containers` lists every container. This is separate from the
+catalog/term/row/key point paths. When the term is absent, the set is empty,
+the method is `term-path` and `termPresent` is false. Selected IDs identify
+the current page, not the entire posting set. Actual row and key-binding paths
+are included for every returned row.
 
 ## Bounds and exposure
 

@@ -282,11 +282,11 @@ fn empty_prefill_has_namespace_and_ordinary_block_one() {
     assert_eq!(p.burned_wei, U256::ZERO);
     assert_eq!(
         p.state.root().to_string(),
-        "0x45f7562a51b1af8412561201c2a9078d852539808047a98a0f5cad0214c81ea2"
+        "0xe61b0979843e8d66a85370933655d9977f12e04014c5e7e86c5133ec2438d500"
     );
     assert_eq!(
         g.hash().to_string(),
-        "0x0b3f7c35c3aa36d3b6da2203b246a6367e09296c75287eae946486d2c374ecaa"
+        "0x785b0b573352ac20a168696258f82dd78a330c328a8c3e355c4786e6f34d96e6"
     );
     assert_eq!(
         p.stream_hash.to_string(),

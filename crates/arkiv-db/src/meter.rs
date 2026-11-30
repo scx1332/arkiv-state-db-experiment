@@ -527,14 +527,16 @@ pub struct LedgerEntry {
 /// counted on lookups, update paths and scan traversals of the selected
 /// namespace's own maps only: the raw byte record map, the key-binding map
 /// and the row map. Index nodes are the selected namespace's term map and
-/// posting map nodes touched.
+/// posting directory nodes touched (a direct posting's ids are in its term
+/// entry).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalTrace {
     /// Nodes of the shared namespace directory touched.
     pub directory_nodes: u64,
     /// Nodes of the selected namespace's record, key and row maps touched.
     pub record_nodes: u64,
-    /// Nodes of the selected namespace's term and posting maps touched.
+    /// Nodes of the selected namespace's term map and posting directories
+    /// touched.
     pub index_nodes: u64,
 }
 

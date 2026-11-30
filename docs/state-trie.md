@@ -26,10 +26,11 @@ backed by the tests listed in [Evidence](#evidence); the engine integration
 section cites its own tests.
 
 The design is `docs/proposals/2026-11-29-state-layout-3.md` ("Leaf
-buckets"); the posting containers of that proposal are not part of the
-crate. The two parameters of the layout are the constants
-`BUCKET_WEIGHT` (`W` = 4,096) and `INLINE_VALUE_MAX` (`V` = 64) in
-`node.rs`.
+buckets" and "Chunked postings"). The two parameters of the trie layout are
+the constants `BUCKET_WEIGHT` (`W` = 4,096) and `INLINE_VALUE_MAX` (`V` =
+64) in `node.rs`. Postings (the record ids of a term) are the engine's:
+they are direct ids or a directory of containers, an ordinary map of the
+crate (see [Postings](#postings)).
 
 ## Node encoding
 
@@ -265,8 +266,8 @@ key and `ℓ` the largest entry weight less one, divided by the smallest
 | records (raw) | `bytes⁰(key)` (escaped, `00`-terminated) | 1–41 | 7–107 | 15 | 83 | 113 |
 | keys | RecordKey `len ‖ bytes` | 2–33 | 12–43 | 3 | 67 | 85 |
 | rows | `RecordId` big-endian | 8 | 16–74 | 4 | 17 | 36 |
-| postings | `RecordId` big-endian | 8 | 11 | 0 | 17 | 32 |
-| terms | `bytes⁰(name) ‖ tag ‖ presence ‖ value` (`text⁺` for `Str`, fixed-width term bytes otherwise) | 4–164 under the default limits (548 at the ceiling) | 46–206 (590) | 4 (12) | 329 (1,097) | 348 (1,124) |
+| posting directories | chunk number (`RecordId >> 14`) big-endian | 8 | 12–74 | 6 | 17 | 38 |
+| terms | `bytes⁰(name) ‖ tag ‖ presence ‖ value` (`text⁺` for `Str`, fixed-width term bytes otherwise) | 4–164 under the default limits (548 at the ceiling) | 22–230 (614) | 10 (27) | 329 (1,097) | 354 (1,139) |
 
 Every update also creates the value object of its value when that is held
 by hash. These are bounds from the shape rule; for the engine's key sets
@@ -328,7 +329,14 @@ sixteenth stages exactly `2L + 16` nodes (and its value object), which are
 exactly the objects of the new trie that the old one lacks according to
 the reference construction; removing it again visits exactly `2L + 16`
 nodes (`2L + 17` with the value by hash) and stages exactly `2L`, all
-already stored. Random histories on reopened maps stage no more than
+already stored. With unequal weights
+(`the_insert_bound_with_unequal_weights_is_reached`: 200-byte keys, values
+of 30 to 64 bytes, so `ℓ = 1`) a bucket of fifteen spine keys and one light
+key under a branch at each of the first `2L − 2` nibbles splits, when the
+heaviest key joins it, into a branch whose spine child is a branch over
+sixteen buckets, beside the light key's bucket: exactly `2L + 16 + ℓ` new
+objects, those the reference's new trie has and its old one lacks. Random
+histories on reopened maps stage no more than
 `2L + 17 + ℓ` objects per update. Values of the engine maps are in the table
 above. A per-entry-write bound for the engine's metering (`RootUpdate`)
 uses these, not the path bound, when it counts rehashed nodes.
@@ -408,8 +416,9 @@ or loaded, inline children included, and so does every value held by hash
 the operation reads (from a value object or from memory alike). A lookup
 counts the key's path and its value when held by hash; an insert the path,
 the branch below an extension the key leaves, and a replaced value held by
-hash; a removal the path, the removed value held by hash, and the siblings
-a collapse or a merge examines; an iterator its seek path, every node it
+hash (`put` does not read it); a removal the path, the removed value held
+by hash (`delete` does not read it), and the siblings a collapse or a merge
+examines; an iterator its seek path, every node it
 steps into and every value held by hash it yields. Nodes an update creates
 are not visits. `loads` counts stored links and value objects followed
 through the loader and is physical instrumentation. Evidence: a map
@@ -431,10 +440,17 @@ hashing them. The crate's own `Vec<u8>` value can be empty, so this is a
 caller error, not a panic; the map panics if an encoding it hashes is empty
 or disagrees with `encoded_len`, which only an inconsistent implementation
 can cause. A value object's id is computed when the bucket holding it is
-first encoded, not at insert. A value may hold nested maps (a posting map
-in a term entry): it encodes the nested root and length, which is the
-hashing hook, and implements `stage_nested` to stage the nested map's new
-nodes, which is the staging hook.
+first encoded, not at insert. A value may hold nested maps (a chunked
+posting's directory in a term entry): it encodes the nested root, which is
+the hashing hook, and implements `stage_nested` to stage the nested map's
+new nodes, which is the staging hook.
+
+`MerkleMap::put` and `MerkleMap::delete` are `insert` and `remove` that do
+not read the value they replace or remove: they report only whether the key
+was present, and so skip the visit of a replaced value held by hash. The
+engine uses them wherever it discards the old value (the catalog entry of a
+written namespace, raw puts and deletes, row patches and deletes, term
+entries and directory containers).
 
 ## Staging and commits
 
@@ -455,10 +471,10 @@ each id once. Staging hashes whatever is not hashed yet and reads nothing.
 
 The walk does **not** stop at a new node whose id the sink already holds.
 Maps with different value types share a space (the raw, keys, rows,
-postings and terms maps of a namespace all do), and a bucket of one can be
-byte-identical to a bucket of another whose values name nested maps: the
-same bytes are plain values in one map and posting roots and lengths in the
-other. An equal id therefore does not mean that the nested maps below were
+directories and terms maps of a namespace all do), and a bucket of one can
+be byte-identical to a bucket of another whose values name nested maps: the
+same bytes are plain values in one map and chunked postings (an id count
+and a directory root) in the other. An equal id therefore does not mean that the nested maps below were
 staged, and skipping the subtree could commit a bucket whose nested maps
 are missing. So the walk visits every new node reachable from the root and
 every value of a new bucket, whatever the sink has seen; the sink
@@ -481,11 +497,12 @@ construction derives (root, nodes of at least 32 bytes and value objects),
 each once; after updates on a map reopened from its root, the staged ids
 are a subset of the new trie's objects and include every one the store
 lacks; a collapse over a stored branch keeps its link (one object staged)
-and a merge loads its stored siblings; nested posting maps are staged
-through the hook, identical posting maps once, and through `stage_with`
-into a second sink; a plain map and a terms map whose single buckets are
-byte-identical, staged into one sink in either order, stage the posting
-map and read back in full; everything reopens and reads lazily; the old
+and a merge loads its stored siblings; nested maps (a test value that holds
+a map handle, as a term entry holds a chunked posting's directory) are
+staged through the hook, identical nested maps once, and through
+`stage_with` into a second sink; a plain map and a map of such values whose
+single buckets are byte-identical, staged into one sink in either order,
+stage the nested map and read back in full; everything reopens and reads lazily; the old
 root stays readable.
 
 ## Building from sorted input
@@ -627,41 +644,137 @@ hand-derived literals from crafted key sets.
 | `tests/it/map.rs` | Random histories against `BTreeMap` and the reference for key lengths 1–600 with values held both ways; history independence; retained versions; split and merge exactly at the threshold; recursive splits; lookups visit exactly the reference's path; the path bound `2L + 1` reached with 2,048-byte keys; empty and one-bucket maps; handle validation; empty values rejected by `insert` before any visit or read |
 | `tests/it/proofs.rs` | Proofs equal the reference for key lengths 1–88; `walk` gives the model's answer; truncations, trailing items and swapped value objects rejected; randomized mutations (bit flips, truncations, reordering, duplication, extra and inline nodes, wrong roots, other keys and versions) rejected or give the honest answer; forged buckets (entries reordered, repeated, removed or added, a wrong shared path, an inline value over 64 bytes, a short value object under a matching hash) rejected under the trusted root and, where non-canonical, under the forger's root, and in interval witnesses; self-consistent adversarial tries and garbage never panic; old proofs verify against old roots; lazy, counted generation; traces of inline and hashed nodes and every terminal; prefix-related keys proven absent, never included |
 | `tests/it/variable_keys.rs` | Variable-length prefix-free `ByteKey`s (`00`/`01`/`ff`-heavy, the empty key, maximum length) against a byte-ordered `BTreeMap`: histories, lookups, typed and raw seeks, retained handles, roots and point proofs equal to the reference, complete interval proofs over random endpoints and prefix runs (omissions, extras, entry and key-length limits rejected), stored reopen/walk/prove; a non-prefix-free codec rejected by `insert` without change |
-| `tests/it/store.rs` | Staging equals the reference's objects byte for byte; reopened maps read lazily with residency-independent visit counts; lazy updates load only touched paths; restaging is complete, minimal and bounded; the per-update bounds reached exactly; collapses and merges load stored siblings; walks reach exactly the objects of their version; missing and corrupt nodes and value objects and host loader errors surface as errors; caching loader; nested maps through the hook and `stage_with`, also when another value type staged a byte-identical bucket first; hash-valid non-canonical tries (shape, depth-dependent weight, forged branch weights) rejected by the map and by `walk`; node sizes within `max_node_len` |
+| `tests/it/store.rs` | Staging equals the reference's objects byte for byte; reopened maps read lazily with residency-independent visit counts; lazy updates load only touched paths; restaging is complete, minimal and bounded; the per-update bounds reached exactly, with uniform weights and with unequal ones (`2L + 16 + ℓ` for `ℓ = 1`: a split into a chain with a light bucket); `put` and `delete` make the maps `insert` and `remove` make without reading the replaced value; collapses and merges load stored siblings; walks reach exactly the objects of their version; missing and corrupt nodes and value objects and host loader errors surface as errors; caching loader; nested maps through the hook and `stage_with`, also when another value type staged a byte-identical bucket first; hash-valid non-canonical tries (shape, depth-dependent weight, forged branch weights) rejected by the map and by `walk`; node sizes within `max_node_len` |
 | `tests/it/sorted.rs` | The streaming builder equals the persistent map and the reference, byte for byte; input errors change nothing; sink failures poison it |
-| `tests/it/interval_*.rs`, `tests/it/adversarial_bounds.rs` | Intervals against a sorted model over single buckets and branches, with inline and hashed values; traces of open, outside and empty slots, inline nodes and their supplied ancestor, extension edges, buckets with excluded entries and value-object indexes; the trace limit; hand-built malformed witnesses; `may_hold` never prunes an intersecting prefix |
+| `tests/it/interval_*.rs`, `tests/it/adversarial_bounds.rs` | Intervals against a sorted model over single buckets and branches, with inline and hashed values; the reference's complete witness of every key equals the producer's; traces of open, outside and empty slots, inline nodes and their supplied ancestor, extension edges, buckets with excluded entries and value-object indexes; the trace limit; hand-built malformed witnesses; `may_hold` never prunes an intersecting prefix |
 | `tests/it/bounded_stage.rs` | Preflight rejects oversized nodes and value objects and exhausted budgets before encoding; staging spends exactly the preflight's visits and stops at the first failure |
 | `tests/it/encoding.rs` | Order preservation, prefix-freeness and uniqueness of the escaped, shifted and composite encodings |
 | `tests/it/explore.rs` | The explorer reaches exactly the root-reachable nodes, selects every bucket entry by its route and reads values held by hash |
+
+## Postings
+
+A term entry's value is its **posting**, the ordered set of record ids
+that hold the term (`crates/arkiv-db/src/posting.rs`). Its first eight
+bytes are `len`, the number of ids (big-endian, never zero); the rest
+follows from `len` alone:
+
+| `len` | Value | Bytes |
+| --- | --- | --- |
+| 1 to 7 (`POSTING_DIRECT_MAX`) | `len ‖ id₁ ‖ … ‖ id_len`, each id eight bytes big-endian, strictly ascending (*direct*) | 16 to 64 |
+| 8 or more | `len ‖ directory root` (*chunked*) | 40 |
+
+Both forms are at most 64 bytes, so a term entry is always inside its
+bucket. A record id is cut into a **chunk** number, `id >> 14`
+(`POSTING_CHUNK_BITS`), and its low 14 bits. A chunked posting's
+**directory** is an ordinary map of this crate from the chunk number (a
+`u64` key, eight bytes big-endian) to a **container** of the low parts of
+the posting's ids in that chunk; a chunk without ids has no entry. The
+directory lives in the namespace's object space, like the term map.
+
+| Ids in the chunk | Container | Bytes |
+| --- | --- | --- |
+| 1 to 1,023 | the low parts as `u16` big-endian, strictly ascending (*list*) | 2 to 2,046 |
+| 1,024 to 16,384 (`BITMAP_MIN_IDS`) | a bitmap: low part `i` is bit `0x80 >> (i & 7)` of byte `i >> 3` | 2,048 (`BITMAP_BYTES`) |
+
+The two container forms never have the same length, so the length tells
+them apart, and a set of ids has exactly one encoding: the eighth id builds
+the directory and the seventh last returns to direct ids; the 1,024th id of
+a chunk turns its list into a bitmap and the 1,023rd last turns it back.
+Containers of at most 64 bytes (32 ids) are inside their directory's
+buckets; longer ones, and every bitmap, are value objects of their own.
+
+Decoding is strict. A posting is refused when it is shorter than its count,
+its count is zero, a direct posting has another number of ids than its
+count, an id is zero, ids are out of order or repeated, a chunked posting is
+not exactly 40 bytes or names the empty root. A container is refused when it
+is empty, of odd length, longer than a bitmap, holds a low part of 16,384
+or more, holds low parts out of order or repeated, or is a bitmap of fewer
+than 1,024 ids (a 2,048-byte string is always read as a bitmap). A
+container's chunk must name record ids (chunk numbers below 2⁵⁰, and not
+id zero).
+
+**Operations.** Adding an id to a direct posting rebuilds the term entry
+(and at the eighth, builds the directory in memory); adding to a chunked
+one reads the id's container (a directory lookup), puts the updated
+container (`MerkleMap::put`) and writes the new count. Removing is the
+mirror image: a container that empties is deleted from the directory, and
+a chunked posting of eight ids reads all eight and returns to direct ids.
+Membership is a directory lookup and a container probe. A lazy range from
+an id seeks the directory to that id's chunk and then reads containers in
+order, so cursors and leapfrog joins seek to a chunk and then inside its
+container. Postings are persistent values (an `Arc` of ids, or a
+directory handle), cloned in O(1) and sharing nodes across versions.
+
+The directory handle a chunked posting decodes to carries the posting's id
+count as its entry count: the term entry records ids, not chunks, and the
+map needs a nonzero count only to check that a removal empties it exactly
+when the count reaches zero, which a chunked posting never does (it
+returns to direct ids at seven, and ids are never fewer than chunks).
+Walkers that copy or verify a whole state (the streaming import, the
+adoption verifier, the genesis check) count the containers' ids and
+compare them with `len` instead of a directory entry count.
+
+**Bulk building.** `PostingBuilder` takes a term's ids in order and emits
+exactly the bytes and objects the persistent posting has: the first seven
+ids are held, the eighth starts a `SortedTrieBuilder` for the directory,
+and each chunk's container is pushed when the next chunk starts. Memory is
+one chunk's low parts.
+
+Evidence (`crates/arkiv-db/src/posting/tests.rs`, `typed/planner.rs`
+unit tests): hand-written bytes of both posting forms and both container
+forms; round trips of every size around the thresholds; one case per
+refusal of either codec; the 7/8 and 1,023/1,024 transitions in both
+directions, in memory and through a store; random histories rising to
+1,102 ids (over 1,024 in one chunk: a bitmap) and falling to two, twice, in memory, through a store
+and against the bulk builder, each step equal to the posting built from
+its id set (the same bytes and the same objects); ranges and membership
+from every chunk boundary, list and bitmap position against a `BTreeSet`;
+posting cursors (driving and following, with and without a gallop step)
+against the model over a list chunk, a bitmap chunk, distant chunks and the
+largest ids, in memory and through a store.
 
 ## Engine integration
 
 The engine (`crates/arkiv-db`) keeps every map in a `MerkleMap`: the
 catalog, the host map, and per namespace the raw records, key bindings,
-rows and terms, with a posting map nested in every term entry. The key
+rows and terms, with a directory nested in every chunked posting. The key
 encodings are the table above; values are canonical-codec bytes (raw and
 host values `u32 len ‖ bytes`, key bindings a `u64` record id, rows
-`RecordKey ‖ cells sorted by name`, postings `01`, term entries `posting
-root ‖ posting len`, catalog entries `descriptor ‖ next_record ‖` four
+`RecordKey ‖ cells sorted by name`, term entries the posting, directory
+entries the container, catalog entries `descriptor ‖ next_record ‖` four
 `root ‖ len` handles). Catalog entries are always longer than 64 bytes and
-so are value objects; rows and raw or host values are value objects when
-they are longer than 64 bytes; key bindings, postings and term entries are
-always in their buckets. `Posting` and `NamespaceState` answer
+so are value objects; rows, raw or host values and containers are value
+objects when they are longer than 64 bytes; key bindings and term entries
+are always in their buckets. `Posting` and `NamespaceState` answer
 `encoded_len` without encoding, so an insert does not hash the maps they
 hold. The state root is `digest("arkiv/state/v1",
-encode(StateHeader { format 1, catalog root and length, next_namespace,
+encode(StateHeader { format 3, catalog root and length, next_namespace,
 pricing, host root and length }))`. The layouts are specified in
 `docs/architecture.md`; `layout.rs` unit tests show the raw and term key
 orders equal the orders the engine used before (bytewise, and
 `(name, type, existence first, value bytes)`).
 
+Metering is logical and unchanged by the layout: an index insert or removal
+charges two `RootUpdate`s (the posting entry, an id in a direct posting or a
+container of a chunked one, and the term entry), and every posting id a
+query or proof reads is one `PostingEntry`. The physical visit counts of a
+read's `PhysicalTrace` follow the layout: a direct posting's ids are read
+with its term entry (no visit), a chunked posting's directory nodes and
+container objects are visits.
+
 Garbage collection counts the edges of every object from its space and
-bytes alone (`durable/gc.rs`): an RLP list is a node (its hash children
-and the value objects it references are strict edges, its inline values
-are searched for map handles), an RLP string is a value object (its value
-is searched the same way: a catalog value names the four roots of its
-namespace). The reachability report and the GC check walk the typed maps
-with `walk_stored`, which reports nodes and value objects with their kind.
+bytes alone (`durable/gc.rs`, `ENGINE_GRAPH_VERSION` 2): an RLP list is a
+node (its hash children and the value objects it references are strict
+edges, its inline values are searched for map handles), an RLP string is a
+value object (its value is searched the same way: a catalog value names
+the four roots of its namespace). In a namespace space, a value of 40 bytes
+whose first eight bytes read as a count of eight or more is a chunked
+posting, and its last 32 bytes a speculative edge to a directory root (a
+raw value, a row or a container of that length looks the same and names
+nothing, which only delays deletion); direct postings and containers
+reference nothing. The reachability report and the GC check walk the typed
+maps with `walk_stored`, which reports nodes and value objects with their
+kind, and the directories of chunked postings (`MapKind::Postings`).
 The proof verifier bounds every node of a metadata path by
 `max_node_len(TermKey::MAX_LEN)` and allows one more item on a path for the
 value object of a value held by hash.
@@ -676,26 +789,45 @@ engine's `try_` forms unchanged and poison a branch.
 Evidence in `crates/arkiv-db/tests`:
 
 - `roots.rs`: over a seeded 40-block history, every map root and the state
-  root equal an independent construction over leaves built by hand from a
+  root equal an independent construction over entries built by hand from a
   model: the reference construction of this crate's `tests/support`
-  (included by path) and a hand-encoded `StateHeader` digested with
-  keccak256. Identical content reached by different histories has one
+  (included by path), postings and containers encoded by hand
+  (`tests/support/postings.rs`), and a hand-encoded `StateHeader` digested
+  with keccak256. Identical content reached by different histories has one
   root; old snapshots keep their roots; every logical field (owner,
   pricing, record allocator, host entry, cell value, raw value) changes the
-  root.
+  root. A second history of 16,400 records covers every posting form and
+  transition (direct, one chunk and two, list and bitmap, seven/eight and
+  1,023/1,024 in both directions, a chunk emptying), with a rolled-back
+  transaction.
 - `storage_faults.rs`: a state staged into an object store and reopened
   reads nothing at open, loads nodes on demand and answers every read with
   the memory engine's values, receipts and node visits (visits do not
   depend on what was loaded or cached); failed, missing and corrupt nodes
-  are storage errors, never absent records or rejections.
+  are storage errors, never absent records or rejections; maps of one
+  entry crafted with the reference (a key binding and a row from different
+  states, a row with an attribute that cannot be indexed) are corrupt.
+- `durable_failures.rs`: content-addressed but malformed values (a host
+  blob, a row, direct ids out of order, a container of odd length, a sparse
+  bitmap, a chunk no record id has) are corruption.
+- `durable_gc.rs`: collection leaves exactly the objects the head reaches
+  through every posting form and transition, with rows held by hash and
+  shared across versions.
 - `rehash.rs`: per map, the nodes a block builds that carry a hash (every
   new map root and every new node of 32 bytes or more; computing the state
   root hashes each once, plus one state-header digest), against the
-  `RootUpdate`-charged entry writes times a per-update bound, and the
-  distinct objects the block stages, which a commit writes. Its fixtures
-  and figures are those of state layout 2 (crafted 67- and 175-node paths,
-  the bound `2L + 2`); they are not yet rebuilt for buckets, which the
-  chunked postings of the proposal's step 3 change again.
+  `RootUpdate`-charged entry writes times the per-update bound of the table
+  above (`2L + 16 + ℓ`, and one value object where values can be held by
+  hash), and the distinct objects the block stages, which a commit writes.
+  Crafted deep paths, derived by hand: a 66-node key-map path (the longest
+  33-byte keys allow: no sixteen keys outweigh a bucket, so nibble 65 never
+  branches), where an insert at the bottom rehashes 65 nodes, its removal 65
+  (restoring the earlier root) and a merge of the deepest branch 65; a
+  174-node term-map path, where a record added to its spine term rehashes
+  175 term nodes and two directory objects.
+- `trace_regression.rs`: the physical trace of every read stopped at every
+  charge, derived by hand from the bucket shapes, including chunked
+  postings whose directory visits a stopped run or pull must keep.
 
 ## Durable integration and remaining work
 

@@ -126,18 +126,33 @@ pub(super) async fn handle(
                     attribute,
                     tag,
                     value,
-                    root,
                     count,
+                    ids,
+                    directory,
                 }) => json!({
                     "attribute": attribute,
                     "valueType": tag.name(),
                     "value": value.as_ref().map(to_json),
                     "existence": value.is_none(),
-                    "postingRoot": hex(root.as_slice()),
                     "postingCount": count.to_string(),
+                    "postingForm": if directory.is_some() { "chunked" } else { "direct" },
+                    "postingIds": ids.iter().map(u64::to_string).collect::<Vec<_>>(),
+                    "directoryRoot": directory.map(|root| hex(root.as_slice())),
                     "termPath": q.path,
                 }),
                 Some(ExploredLeaf::RecordId(id)) => json!({"recordId":id.to_string()}),
+                Some(ExploredLeaf::Container {
+                    chunk,
+                    bitmap,
+                    count,
+                    ids,
+                }) => json!({
+                    "chunk": chunk.to_string(),
+                    "containerForm": if bitmap { "bitmap" } else { "list" },
+                    "idCount": count.to_string(),
+                    "recordIds": ids.iter().map(u64::to_string).collect::<Vec<_>>(),
+                    "idsTruncated": count > ids.len() as u64,
+                }),
                 Some(ExploredLeaf::Row { id, key, cells }) => {
                     let cell_count = cells.len();
                     let cells = cells

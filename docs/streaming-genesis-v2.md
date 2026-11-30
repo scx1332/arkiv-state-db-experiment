@@ -90,7 +90,8 @@ staged engine is capped at 256 MiB and 262,144 entries. Final copying uses two
 redb handles and one source decoded cache: a combined configured ceiling of
 768 MiB, excluding object buffers, traversal stacks, ordinary history/runtime
 caches and allocator overhead. A copy also uses a fixed 16,384-slot, 768 KiB
-cache of successfully traversed posting roots, namespaces and validated lengths.
+cache of successfully traversed posting directory roots, namespaces and
+validated id counts (the containers' ids add up to the term entry's count).
 Collisions repeat work without omitting validation. Existing node opens and
 history/header stores keep the default 8 MiB redb cache. The installing process
 retains its larger destination cache until exit.

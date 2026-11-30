@@ -102,10 +102,11 @@ fn commit_namespace(
     updated: NamespaceState,
     meter: &mut Meter<'_>,
 ) -> Result<(), Fault> {
+    // The replaced leaf is not read again: `put`, not `insert`.
     let mut probe = Probe::new();
     let inserted = state
         .catalog
-        .insert(&namespace, updated, &nodes.catalog(), &mut probe);
+        .put(&namespace, updated, &nodes.catalog(), &mut probe);
     meter.note_directory_nodes(probe.nodes);
     let (catalog, _) = inserted?;
     state.catalog = catalog;
@@ -216,22 +217,20 @@ pub(super) fn apply(
                 (OperationClass::RootUpdate, 2),
             ])?;
             let mut probe = Probe::new();
-            let inserted = existing.records.insert(
+            let inserted = existing.records.put(
                 &raw_key(&key),
                 Blob(Arc::from(value)),
                 &nodes.namespace(namespace).records,
                 &mut probe,
             );
             meter.note_record_nodes(probe.nodes);
-            let (records, previous) = inserted?;
+            let (records, replaced) = inserted?;
             let updated = NamespaceState {
                 records,
                 ..existing
             };
             commit_namespace(state, nodes, namespace, updated, meter)?;
-            Ok(Effect::Put {
-                replaced: previous.is_some(),
-            })
+            Ok(Effect::Put { replaced })
         }
         WriteOp::Delete { namespace, key } => {
             meter.charge(OperationClass::DirectoryLookup, 1)?;
@@ -246,21 +245,19 @@ pub(super) fn apply(
                 (OperationClass::RootUpdate, 2),
             ])?;
             let mut probe = Probe::new();
-            let removed = existing.records.remove(
+            let removed = existing.records.delete(
                 &raw_key(&key),
                 &nodes.namespace(namespace).records,
                 &mut probe,
             );
             meter.note_record_nodes(probe.nodes);
-            let (records, previous) = removed?;
+            let (records, existed) = removed?;
             let updated = NamespaceState {
                 records,
                 ..existing
             };
             commit_namespace(state, nodes, namespace, updated, meter)?;
-            Ok(Effect::Deleted {
-                existed: previous.is_some(),
-            })
+            Ok(Effect::Deleted { existed })
         }
         WriteOp::CreateRecord {
             namespace,

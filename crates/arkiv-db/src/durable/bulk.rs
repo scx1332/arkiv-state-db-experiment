@@ -1,6 +1,7 @@
 //! Bounded external-sort construction of one genesis namespace.
 use super::*;
-use crate::layout::{Blob, Member, NamespaceState, Posting, StoredRecord, TermKey};
+use crate::layout::{Blob, NamespaceState, StoredRecord, TermKey};
+use crate::posting::PostingBuilder;
 use crate::{
     Cell, CellName, Limits, NamespaceDescriptor, PriceSchedule, RecordId, RecordKey, STATE_FORMAT,
     StateHeader,
@@ -513,7 +514,7 @@ impl BulkGenesisBuilder {
         let mut terms = SortedTrieBuilder::<TermKey>::new();
         let mut input = self.terms.finish()?;
         let mut current: Option<Vec<u8>> = None;
-        let mut posting = SortedTrieBuilder::<RecordId>::new();
+        let mut posting = PostingBuilder::new();
         while let Some((key, _)) = read_entry(&mut input)? {
             progress.tick();
             if key.len() < 8 {
@@ -526,7 +527,9 @@ impl BulkGenesisBuilder {
             {
                 push_posting(&mut terms, &old, std::mem::take(&mut posting), &mut sink)?;
             }
-            posting.push(&key[split..], &Member.encode(), &mut sink)?;
+            let id = <RecordId as TrieKey>::decode(&key[split..])
+                .map_err(|_| io("invalid posting entry"))?;
+            posting.push(id, &mut sink)?;
         }
         if let Some(old) = current {
             push_posting(&mut terms, &old, posting, &mut sink)?;
@@ -611,16 +614,18 @@ impl BulkGenesisBuilder {
         })
     }
 }
-/// Seal one term's posting and add it to the term map.
+/// Seal one term's posting (its directory's last objects) and add its
+/// entry to the term map.
 fn push_posting(
     terms: &mut SortedTrieBuilder<TermKey>,
     term: &[u8],
-    posting: SortedTrieBuilder<RecordId>,
+    posting: PostingBuilder,
     sink: &mut Sink,
 ) -> Result<(), DurableError> {
-    let (root, len) = posting.finish(sink)?;
-    let posting = Posting(MerkleMap::from_root(root, len).map_err(io)?);
-    Ok(terms.push(term, &posting.encode(), sink)?)
+    let value = posting
+        .finish(sink)?
+        .ok_or_else(|| io("a term without ids"))?;
+    Ok(terms.push(term, &value, sink)?)
 }
 fn build_map<K: TrieKey>(
     sorter: Sorter,

@@ -7,6 +7,7 @@ use crate::{
     layout::{NamespaceState, Posting, TermKey},
     namespace::{NamespaceDescriptor, NamespaceId},
     nodes::corrupt,
+    posting::{Container, id_at},
     record::{Cell, CellName, RecordId},
 };
 
@@ -14,6 +15,9 @@ use super::Snapshot;
 
 /// Maximum traversal steps, derived from the selected state layout.
 pub const MAX_TREE_PATH: usize = <TermKey as TrieKey>::MAX_LEN * 2;
+/// Most record ids a decoded container lists; its `count` says how many it
+/// holds.
+pub const MAX_EXPLORED_IDS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub enum ExploredLeaf {
@@ -21,14 +25,25 @@ pub enum ExploredLeaf {
         descriptor: NamespaceDescriptor,
         maps: Vec<(&'static str, B256, u64)>,
     },
+    /// A term entry: its posting's id count and, for a direct posting, its
+    /// ids, or, for a chunked posting, its directory root.
     Term {
         attribute: String,
         tag: crate::TypeTag,
         value: Option<crate::Value>,
-        root: B256,
         count: u64,
+        ids: Vec<u64>,
+        directory: Option<B256>,
     },
     RecordId(u64),
+    /// A container of a posting directory: its chunk, its form (bitmap or
+    /// list), its id count and its first [`MAX_EXPLORED_IDS`] ids.
+    Container {
+        chunk: u64,
+        bitmap: bool,
+        count: u64,
+        ids: Vec<u64>,
+    },
     Row {
         id: u64,
         key: Vec<u8>,
@@ -38,6 +53,8 @@ pub enum ExploredLeaf {
 #[derive(Clone, Debug)]
 pub struct ExploredMap {
     pub root: B256,
+    /// The map's entry count; for a posting directory, the posting's id
+    /// count (its term entry records ids, not chunks).
     pub count: u64,
     pub node: Option<ExploreNode>,
     pub decoded: Option<ExploredLeaf>,
@@ -103,7 +120,15 @@ impl Snapshot {
                         .get(&key, &l.terms, &mut Probe::new())
                         .map_err(|e| e.0)?
                         .ok_or_else(|| corrupt("explored term disappeared"))?;
-                    view(&posting.0, path, &l.postings)?
+                    // A direct posting has no directory: its ids are in its
+                    // term entry.
+                    let Some(directory) = posting.directory() else {
+                        return Ok(None);
+                    };
+                    view(directory, path, &l.postings)?.map(|map| ExploredMap {
+                        count: posting.len(),
+                        ..map
+                    })
                 }
                 _ => return Ok(None),
             }
@@ -138,8 +163,12 @@ impl Snapshot {
                             .value
                             .as_ref()
                             .and_then(|v| crate::Value::from_term_bytes(t.tag, v)),
-                        root: p.0.root_hash(),
-                        count: p.0.len(),
+                        count: p.len(),
+                        ids: match &p {
+                            Posting::Direct(ids) => ids.iter().map(|id| id.ordinal()).collect(),
+                            Posting::Chunked { .. } => Vec::new(),
+                        },
+                        directory: p.directory_root(),
                     })
                 }
                 "keys" => Some(ExploredLeaf::RecordId(
@@ -147,11 +176,28 @@ impl Snapshot {
                         .map_err(|e| corrupt(e.to_string()))?
                         .ordinal(),
                 )),
-                "postings" => Some(ExploredLeaf::RecordId(
-                    <RecordId as TrieKey>::decode(key)
-                        .map_err(|e| corrupt(e.to_string()))?
-                        .ordinal(),
-                )),
+                "postings" => {
+                    let chunk =
+                        <u64 as TrieKey>::decode(key).map_err(|e| corrupt(e.to_string()))?;
+                    let container =
+                        Container::decode_strict(value).map_err(|e| corrupt(e.to_string()))?;
+                    let ids = container
+                        .lows()
+                        .into_iter()
+                        .take(MAX_EXPLORED_IDS)
+                        .map(|low| {
+                            id_at(chunk, low)
+                                .map(RecordId::ordinal)
+                                .ok_or_else(|| corrupt("a container names no record id"))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Some(ExploredLeaf::Container {
+                        chunk,
+                        bitmap: container.is_bitmap(),
+                        count: container.len() as u64,
+                        ids,
+                    })
+                }
                 "rows" => {
                     let r = crate::layout::StoredRecord::decode(value)
                         .map_err(|e| corrupt(e.to_string()))?;

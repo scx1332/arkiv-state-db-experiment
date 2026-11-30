@@ -370,11 +370,20 @@ impl PrefillLaunch {
             return Err("unsupported prefill version".into());
         };
         validate_launch_limits(streaming, self.limits)?;
+        // Decoding refuses another state format already; a launch built in
+        // memory is checked here too.
+        if self.state.format != arkiv_db::STATE_FORMAT {
+            return Err(format!(
+                "prefill state format {} is not this build's format {}",
+                self.state.format,
+                arkiv_db::STATE_FORMAT
+            )
+            .into());
+        }
         if self.row_count > self.limits.max_entities
             || self.canonical_bytes > self.limits.max_canonical_bytes
             || self.canonical_bytes < 20
             || self.storage_units > self.limits.max_storage_units
-            || self.state.format != arkiv_db::STATE_FORMAT
             || self.state.pricing != g.genesis.pricing
             || self.state.catalog_len != 1
             || self.state.next_namespace != 2

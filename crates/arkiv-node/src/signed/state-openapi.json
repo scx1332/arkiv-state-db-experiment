@@ -3766,7 +3766,7 @@
           },
           "termPath": {
             "$ref": "#/components/schemas/Path",
-            "description": "For postings, the path of a reachable term leaf in the namespace terms tree. Omit or use [] for other maps. An empty path is valid for postings only when the terms root is a leaf."
+            "description": "For postings, the path of a reachable term entry in the namespace terms tree whose posting is chunked; its directory (chunk number to container) is the map explored. A direct posting (at most seven ids, listed in the term entry) has no directory and is not found. Omit or use [] for other maps. An empty path selects the terms root bucket's only entry."
           }
         },
         "required": [
@@ -3934,11 +3934,33 @@
           "existence": {
             "type": "boolean"
           },
-          "postingRoot": {
-            "$ref": "#/components/schemas/Hash"
-          },
           "postingCount": {
             "$ref": "#/components/schemas/Decimal"
+          },
+          "postingForm": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "chunked"
+            ],
+            "description": "A posting of at most seven ids holds them in its term entry (direct); a larger one holds the root of its directory (chunked), explorable as the term's postings map."
+          },
+          "postingIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decimal"
+            },
+            "description": "A direct posting's record ids, ascending; empty for a chunked posting."
+          },
+          "directoryRoot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "termPath": {
             "$ref": "#/components/schemas/Path"
@@ -3949,8 +3971,10 @@
           "valueType",
           "value",
           "existence",
-          "postingRoot",
           "postingCount",
+          "postingForm",
+          "postingIds",
+          "directoryRoot",
           "termPath"
         ],
         "additionalProperties": false
@@ -3964,6 +3988,44 @@
         },
         "required": [
           "recordId"
+        ],
+        "additionalProperties": false
+      },
+      "ContainerLeaf": {
+        "type": "object",
+        "description": "One container of a chunked posting's directory: the record ids of one chunk (16,384 consecutive ids), as a list of their low 14 bits below 1,024 ids, else a 2,048-byte bitmap.",
+        "properties": {
+          "chunk": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "containerForm": {
+            "type": "string",
+            "enum": [
+              "list",
+              "bitmap"
+            ]
+          },
+          "idCount": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "recordIds": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/components/schemas/Decimal"
+            },
+            "description": "The container's first 256 record ids, ascending."
+          },
+          "idsTruncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chunk",
+          "containerForm",
+          "idCount",
+          "recordIds",
+          "idsTruncated"
         ],
         "additionalProperties": false
       },
@@ -4148,6 +4210,9 @@
               },
               {
                 "$ref": "#/components/schemas/RecordIdLeaf"
+              },
+              {
+                "$ref": "#/components/schemas/ContainerLeaf"
               },
               {
                 "$ref": "#/components/schemas/RowLeaf"
@@ -4344,7 +4409,8 @@
                 "$ref": "#/components/schemas/Hash"
               },
               "count": {
-                "$ref": "#/components/schemas/Decimal"
+                "$ref": "#/components/schemas/Decimal",
+                "description": "The map's entry count; for postings, the posting's record-id count (its term entry records ids, not chunks)."
               },
               "termPath": {
                 "$ref": "#/components/schemas/Path"
@@ -6455,13 +6521,35 @@
                   "included": {
                     "type": "boolean"
                   },
-                  "postingRoot": {
-                    "type": "string",
-                    "pattern": "^0x[0-9a-fA-F]{64}$"
-                  },
                   "postingCount": {
                     "type": "integer",
                     "minimum": 0
+                  },
+                  "postingForm": {
+                    "type": "string",
+                    "enum": [
+                      "direct",
+                      "chunked"
+                    ]
+                  },
+                  "postingIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$",
+                      "description": "Unsigned decimal string (not a JSON number)."
+                    }
+                  },
+                  "directoryRoot": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^0x[0-9a-fA-F]{64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -6470,8 +6558,10 @@
                   "valueType",
                   "value",
                   "included",
-                  "postingRoot",
-                  "postingCount"
+                  "postingCount",
+                  "postingForm",
+                  "postingIds",
+                  "directoryRoot"
                 ]
               }
           }
@@ -6773,22 +6863,86 @@
                 "properties": {
                   "method": {
                     "type": "string",
-                    "const": "complete-set-reconstruction"
+                    "enum": [
+                      "term-path",
+                      "term-entry",
+                      "complete-directory-interval"
+                    ],
+                    "description": "How the posting is proven: an absent term by its term path, a direct posting by its term entry, a chunked one by a complete interval walk of its directory."
                   },
-                  "authenticatedRoot": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "absent",
+                      "direct",
+                      "chunked"
+                    ]
+                  },
+                  "directory": {
                     "anyOf": [
                       {
-                        "type": "string",
-                        "pattern": "^0x[0-9a-fA-F]{64}$"
+                        "type": "object",
+                        "description": "The directory a chunked posting is proven by: its root, the witness items supplied and the nodes of the complete interval walk, each bucket's entries decoded as chunk and container.",
+                        "properties": {
+                          "map": {
+                            "type": "string",
+                            "const": "postings"
+                          },
+                          "root": {
+                            "type": "string",
+                            "pattern": "^0x[0-9a-fA-F]{64}$"
+                          },
+                          "suppliedNodeCount": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "nodes": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          }
+                        },
+                        "required": [
+                          "map",
+                          "root",
+                          "suppliedNodeCount",
+                          "nodes"
+                        ]
                       },
                       {
                         "type": "null"
                       }
                     ]
                   },
-                  "reconstructedRoot": {
-                    "type": "string",
-                    "pattern": "^0x[0-9a-fA-F]{64}$"
+                  "containers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "chunk": {
+                          "type": "string",
+                          "pattern": "^(0|[1-9][0-9]*)$",
+                          "description": "Unsigned decimal string (not a JSON number)."
+                        },
+                        "form": {
+                          "type": "string",
+                          "enum": [
+                            "list",
+                            "bitmap"
+                          ]
+                        },
+                        "idCount": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "chunk",
+                        "form",
+                        "idCount"
+                      ]
+                    }
                   },
                   "termPresent": {
                     "type": "boolean"
@@ -6839,8 +6993,9 @@
                 },
                 "required": [
                   "method",
-                  "authenticatedRoot",
-                  "reconstructedRoot",
+                  "form",
+                  "directory",
+                  "containers",
                   "termPresent",
                   "count",
                   "recordIds",
@@ -6859,22 +7014,86 @@
               "properties": {
                 "method": {
                   "type": "string",
-                  "const": "complete-set-reconstruction"
+                  "enum": [
+                    "term-path",
+                    "term-entry",
+                    "complete-directory-interval"
+                  ],
+                  "description": "How the posting is proven: an absent term by its term path, a direct posting by its term entry, a chunked one by a complete interval walk of its directory."
                 },
-                "authenticatedRoot": {
+                "form": {
+                  "type": "string",
+                  "enum": [
+                    "absent",
+                    "direct",
+                    "chunked"
+                  ]
+                },
+                "directory": {
                   "anyOf": [
                     {
-                      "type": "string",
-                      "pattern": "^0x[0-9a-fA-F]{64}$"
+                      "type": "object",
+                      "description": "The directory a chunked posting is proven by: its root, the witness items supplied and the nodes of the complete interval walk, each bucket's entries decoded as chunk and container.",
+                      "properties": {
+                        "map": {
+                          "type": "string",
+                          "const": "postings"
+                        },
+                        "root": {
+                          "type": "string",
+                          "pattern": "^0x[0-9a-fA-F]{64}$"
+                        },
+                        "suppliedNodeCount": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "nodes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        }
+                      },
+                      "required": [
+                        "map",
+                        "root",
+                        "suppliedNodeCount",
+                        "nodes"
+                      ]
                     },
                     {
                       "type": "null"
                     }
                   ]
                 },
-                "reconstructedRoot": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{64}$"
+                "containers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "chunk": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9][0-9]*)$",
+                        "description": "Unsigned decimal string (not a JSON number)."
+                      },
+                      "form": {
+                        "type": "string",
+                        "enum": [
+                          "list",
+                          "bitmap"
+                        ]
+                      },
+                      "idCount": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "chunk",
+                      "form",
+                      "idCount"
+                    ]
+                  }
                 },
                 "termPresent": {
                   "type": "boolean"
@@ -6925,8 +7144,9 @@
               },
               "required": [
                 "method",
-                "authenticatedRoot",
-                "reconstructedRoot",
+                "form",
+                "directory",
+                "containers",
                 "termPresent",
                 "count",
                 "recordIds",

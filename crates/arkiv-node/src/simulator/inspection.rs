@@ -6,8 +6,8 @@ use crate::value_json::to_json;
 use arkiv_db::{
     B256, MapKind, NamespaceRoots, StateHeader,
     proof::{
-        EqInspection, EqRequest, InspectedMapPath, InspectedPostingSet, RangeInspection,
-        RangeRequest,
+        EqInspection, EqRequest, InspectedContainer, InspectedMapPath, InspectedPostingSet,
+        RangeInspection, RangeRequest,
     },
 };
 use arkiv_db_trie::{IntervalDecision, NodeKind, PathChild, PathSource, PathTerminal};
@@ -149,17 +149,8 @@ fn common(
             })
         })
         .collect::<Vec<_>>();
-    let posting = posting_set.map(|posting| {
-        json!({
-            "method": "complete-set-reconstruction",
-            "authenticatedRoot": posting.authenticated_root.map(|root| hex(root.as_slice())),
-            "reconstructedRoot": hex(posting.reconstructed_root.as_slice()),
-            "termPresent": posting.authenticated_root.is_some(),
-            "count": posting.ids.len(),
-            "recordIds": ordinals(&posting.ids),
-            "selectedRecordIds": ordinals(&posting.selected_ids),
-        })
-    });
+    // An absent term has no ids.
+    let posting = posting_set.map(|posting| posting_json(posting, posting.len > 0));
     json!({
         "version": arkiv_db::LAYOUT_VERSION,
         "proofProfile": profile,
@@ -193,106 +184,36 @@ pub fn range_json(request: &RangeRequest, inspection: &RangeInspection) -> Value
         arkiv_db::proof::RANGE_PROOF_PROFILE,
     );
     let posting_sets = inspection.posting_sets.iter().map(|term| {
-        let p = &term.posting;
-        json!({
-            "termNodeIndex": term.term_node_index,
-            "termKey": hex(&term.term_key),
-            "termValue": to_json(&term.value),
-            "termType": term.value.tag().name(),
-            "method": "complete-set-reconstruction",
-            "authenticatedRoot": p.authenticated_root.map(|h| hex(h.as_slice())),
-            "reconstructedRoot": hex(p.reconstructed_root.as_slice()),
-            "termPresent": true,
-            "count": p.ids.len(),
-            "recordIds": ordinals(&p.ids),
-            "selectedRecordIds": ordinals(&p.selected_ids),
-        })
+        let mut value = posting_json(&term.posting, true);
+        value["termNodeIndex"] = json!(term.term_node_index);
+        value["termKey"] = json!(hex(&term.term_key));
+        value["termValue"] = to_json(&term.value);
+        value["termType"] = json!(term.value.tag().name());
+        value
     });
     result["postingSets"] = json!(posting_sets.collect::<Vec<_>>());
     result["interval"] = inspection
         .interval
         .as_ref()
         .map_or(Value::Null, |interval| {
-            // Build child links in one pass. A trace index differs from a supplied
-            // witness index when an embedded inline child is visited.
-            let mut links = vec![Vec::<(Option<u8>, usize)>::new(); interval.trace.nodes.len()];
-            for (index, node) in interval.trace.nodes.iter().enumerate() {
-                if let Some(parent) = node.parent_index {
-                    links[parent].push((node.parent_slot, index));
-                }
-            }
-            let nodes = interval
-                .trace
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(index, node)| {
-                    let n = &node.path_node;
-                    let kind = match n.kind {
-                        NodeKind::Branch => "branch",
-                        NodeKind::Extension => "extension",
-                        NodeKind::Bucket => "bucket",
-                    };
-                    let source = match n.source {
-                        PathSource::Root => "root",
-                        PathSource::Hash => "hash",
-                        PathSource::Inline => "inline",
-                    };
-                    let children = n
-                        .children
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, c)| {
-                            let edge = (n.kind == NodeKind::Branch).then_some(slot);
-                            let mut value = child(c, edge);
-                            value["decision"] = json!(match node.child_decisions[slot] {
-                                IntervalDecision::Open => "open",
-                                IntervalDecision::Outside => "outside",
-                                IntervalDecision::Empty => "empty",
-                            });
-                            value["childIndex"] = json!(
-                                links[index]
-                                    .iter()
-                                    .find(|(s, _)| *s == edge.map(|n| n as u8))
-                                    .map(|(_, i)| *i)
-                            );
-                            value
+            let nodes = interval_nodes(&interval.trace, &|index, _| {
+                interval.leaves[index]
+                    .iter()
+                    .map(|leaf| {
+                        json!({
+                            "key": hex(&leaf.key),
+                            "attribute": leaf.attribute.as_str(),
+                            "valueType": leaf.tag.name(),
+                            "value": leaf.value.as_ref().map(to_json),
+                            "included": leaf.included,
+                            "postingCount": leaf.posting_count,
+                            "postingForm": if leaf.directory_root.is_some() { "chunked" } else { "direct" },
+                            "postingIds": ordinals(&leaf.direct_ids),
+                            "directoryRoot": leaf.directory_root.map(|root| hex(root.as_slice())),
                         })
-                        .collect::<Vec<_>>();
-                    let entries = interval.leaves[index]
-                        .iter()
-                        .map(|leaf| {
-                            json!({
-                                "key": hex(&leaf.key),
-                                "attribute": leaf.attribute.as_str(),
-                                "valueType": leaf.tag.name(),
-                                "value": leaf.value.as_ref().map(to_json),
-                                "included": leaf.included,
-                                "postingRoot": hex(leaf.posting_root.as_slice()),
-                                "postingCount": leaf.posting_count,
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    json!({
-                        "index": index,
-                        "proofIndex": n.proof_index,
-                        "depth": n.depth,
-                        "source": source,
-                        "hash": hex(n.hash.as_slice()),
-                        "rlp": hex(&n.rlp),
-                        "kind": kind,
-                        "compressedPath": nibbles(&n.compressed_path),
-                        "selectedNibble": Value::Null,
-                        "children": children,
-                        "weight": n.weight.map(|w| w.to_string()),
-                        "valueBytes": n.value_bytes.to_string(),
-                        "parentIndex": node.parent_index,
-                        "parentSlot": node.parent_slot.map(|s| format!("{s:x}")),
-                        "prefix": nibbles(&node.prefix),
-                        "entries": entries,
                     })
-                })
-                .collect::<Vec<_>>();
+                    .collect()
+            });
             let empty_reason = if interval.range.is_empty() {
                 Some("reversed-bounds")
             } else if interval.root == arkiv_db_trie::EMPTY_ROOT_HASH {
@@ -320,4 +241,134 @@ pub fn range_json(request: &RangeRequest, inspection: &RangeInspection) -> Value
             "suppliedNodeCount":interval.supplied_nodes, "emptyReason":empty_reason, "nodes":nodes})
         });
     result
+}
+
+/// A verified posting: an absent term, a direct posting proven by its term
+/// entry, or a chunked posting proven by a complete walk of its directory,
+/// with the directory's nodes and containers.
+fn posting_json(posting: &InspectedPostingSet, term_present: bool) -> Value {
+    let (form, method) = match (term_present, posting.directory_root) {
+        (false, _) => ("absent", "term-path"),
+        (true, None) => ("direct", "term-entry"),
+        (true, Some(_)) => ("chunked", "complete-directory-interval"),
+    };
+    let containers: std::collections::BTreeMap<u64, &InspectedContainer> = posting
+        .containers
+        .iter()
+        .map(|container| (container.chunk, container))
+        .collect();
+    let directory = posting.directory.as_ref().map(|trace| {
+        let nodes = interval_nodes(trace, &|_, node| {
+            node.entries
+                .iter()
+                .map(|entry| {
+                    let chunk = <[u8; 8]>::try_from(entry.key.as_slice())
+                        .ok()
+                        .map(u64::from_be_bytes);
+                    let container = chunk.and_then(|chunk| containers.get(&chunk));
+                    json!({
+                        "key": hex(&entry.key),
+                        "chunk": chunk.map(|chunk| chunk.to_string()),
+                        "included": entry.included,
+                        "containerForm": container.map(|c| if c.bitmap { "bitmap" } else { "list" }),
+                        "idCount": container.map(|c| c.count),
+                    })
+                })
+                .collect()
+        });
+        json!({
+            "map": "postings",
+            "root": posting.directory_root.map(|root| hex(root.as_slice())),
+            "suppliedNodeCount": posting.supplied_nodes,
+            "nodes": nodes,
+        })
+    });
+    json!({
+        "method": method,
+        "termPresent": term_present,
+        "form": form,
+        "count": posting.ids.len(),
+        "directory": directory,
+        "containers": posting.containers.iter().map(|c| json!({
+            "chunk": c.chunk.to_string(),
+            "form": if c.bitmap { "bitmap" } else { "list" },
+            "idCount": c.count,
+        })).collect::<Vec<_>>(),
+        "recordIds": ordinals(&posting.ids),
+        "selectedRecordIds": ordinals(&posting.selected_ids),
+    })
+}
+
+/// The nodes of a verified interval walk, each with the decoded entries
+/// `entries` gives for it (none for a branch or extension).
+fn interval_nodes(
+    trace: &arkiv_db_trie::VerifiedInterval,
+    entries: &dyn Fn(usize, &arkiv_db_trie::IntervalNode) -> Vec<Value>,
+) -> Vec<Value> {
+    // Build child links in one pass. A trace index differs from a supplied
+    // witness index when an embedded inline child is visited.
+    let mut links = vec![Vec::<(Option<u8>, usize)>::new(); trace.nodes.len()];
+    for (index, node) in trace.nodes.iter().enumerate() {
+        if let Some(parent) = node.parent_index {
+            links[parent].push((node.parent_slot, index));
+        }
+    }
+    trace
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let n = &node.path_node;
+            let kind = match n.kind {
+                NodeKind::Branch => "branch",
+                NodeKind::Extension => "extension",
+                NodeKind::Bucket => "bucket",
+            };
+            let source = match n.source {
+                PathSource::Root => "root",
+                PathSource::Hash => "hash",
+                PathSource::Inline => "inline",
+            };
+            let children = n
+                .children
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| {
+                    let edge = (n.kind == NodeKind::Branch).then_some(slot);
+                    let mut value = child(c, edge);
+                    value["decision"] = json!(match node.child_decisions[slot] {
+                        IntervalDecision::Open => "open",
+                        IntervalDecision::Outside => "outside",
+                        IntervalDecision::Empty => "empty",
+                    });
+                    value["childIndex"] = json!(
+                        links[index]
+                            .iter()
+                            .find(|(s, _)| *s == edge.map(|n| n as u8))
+                            .map(|(_, i)| *i)
+                    );
+                    value
+                })
+                .collect::<Vec<_>>();
+            let entries = entries(index, node);
+            json!({
+                "index": index,
+                "proofIndex": n.proof_index,
+                "depth": n.depth,
+                "source": source,
+                "hash": hex(n.hash.as_slice()),
+                "rlp": hex(&n.rlp),
+                "kind": kind,
+                "compressedPath": nibbles(&n.compressed_path),
+                "selectedNibble": Value::Null,
+                "children": children,
+                "weight": n.weight.map(|w| w.to_string()),
+                "valueBytes": n.value_bytes.to_string(),
+                "parentIndex": node.parent_index,
+                "parentSlot": node.parent_slot.map(|s| format!("{s:x}")),
+                "prefix": nibbles(&node.prefix),
+                "entries": entries,
+            })
+        })
+        .collect()
 }

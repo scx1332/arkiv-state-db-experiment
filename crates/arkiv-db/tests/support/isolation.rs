@@ -14,7 +14,8 @@ use super::{
     vocab::{ledger, traced},
 };
 
-/// Any directory path of 8-byte keys: at most `2·8 + 1` nodes.
+/// Any directory path of 8-byte keys: at most `2·8 + 1` nodes (its bucket
+/// holds the namespace's leaf by hash, one visit more).
 pub const DIRECTORY_PATH_BOUND: u64 = 17;
 
 /// One executed step: its result, its receipts (one per metered operation)
@@ -213,12 +214,15 @@ pub fn assert_directory_nodes_equal<O>(baseline: &[Step<O>], rerun: &[Step<O>], 
     }
 }
 
-/// Directory work of each traced step, derived from the trie shape: none
-/// when nothing was charged (admission rejections, and a budget that does
-/// not cover `DirectoryLookup`, which precedes the lookup), twice the
-/// lookup path for an applied write (the lookup, then the insert of the
-/// updated catalog leaf along the same path), and the lookup path alone for
-/// every read and every write rejected after the lookup.
+/// Directory work of each traced step, derived from the trie shape, for a
+/// lookup path of `path` nodes ending at the bucket that holds the
+/// namespace's leaf (over 64 bytes, so held by hash in a value object of
+/// its own): none when nothing was charged (admission rejections, and a
+/// budget that does not cover `DirectoryLookup`, which precedes the
+/// lookup), the path and the value object for every read and every write
+/// rejected after the lookup, and for an applied write that lookup and then
+/// the path again, putting the updated leaf (the replaced one is not read
+/// again, and every leaf weighs the same, so the shape stays).
 pub fn assert_directory_nodes_follow_the_trie<O>(steps: &[Step<O>], path: u64, phase: &str) {
     for step in steps {
         let Some(physical) = step.physical else {
@@ -227,8 +231,8 @@ pub fn assert_directory_nodes_follow_the_trie<O>(steps: &[Step<O>], path: u64, p
         let receipt = step.receipt();
         let expected = match (receipt.kind, receipt.outcome) {
             _ if receipt.spent == Cost::ZERO => 0,
-            (ReceiptKind::Write, Outcome::Applied) => 2 * path,
-            _ => path,
+            (ReceiptKind::Write, Outcome::Applied) => 2 * path + 1,
+            _ => path + 1,
         };
         assert_eq!(
             physical.directory_nodes, expected,

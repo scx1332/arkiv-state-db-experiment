@@ -1497,7 +1497,9 @@ async fn range_inspection_exposes_only_complete_authenticated_branching_witnesse
 async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
     let mut source = host(true);
     source.produce().unwrap();
-    for nonce in 0..2 {
+    // Nine entities of `group = 1`: more than seven ids, so the term's
+    // posting is chunked and has a directory to explore.
+    for nonce in 0..9 {
         source.submit(create(2, nonce, nonce as u128)).unwrap();
     }
     source.produce().unwrap();
@@ -1593,7 +1595,10 @@ async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
         }
     }
     let term = term.unwrap();
-    let mut pending = vec![(json!([]), term["decoded"]["postingRoot"].clone())];
+    assert_eq!(term["decoded"]["postingCount"], "9");
+    assert_eq!(term["decoded"]["postingForm"], "chunked");
+    assert_eq!(term["decoded"]["postingIds"], json!([]));
+    let mut pending = vec![(json!([]), term["decoded"]["directoryRoot"].clone())];
     let mut ids = vec![];
     while let Some((path, expected)) = pending.pop() {
         let r = post(
@@ -1607,8 +1612,13 @@ async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
         let r: Value = r.json().await.unwrap();
         let n = &r["node"];
         assert_eq!(n["hash"], expected);
-        if let Some(id) = n["decoded"]["recordId"].as_str() {
-            ids.push(id.to_owned());
+        // One chunk: a list of nine low parts.
+        if let Some(listed) = n["decoded"]["recordIds"].as_array() {
+            assert_eq!(n["decoded"]["chunk"], "0");
+            assert_eq!(n["decoded"]["containerForm"], "list");
+            assert_eq!(n["decoded"]["idCount"], "9");
+            assert_eq!(n["decoded"]["idsTruncated"], false);
+            ids.extend(listed.iter().map(|id| id.as_str().unwrap().to_owned()));
         }
         for c in n["children"].as_array().unwrap() {
             if c["kind"] != "empty" {
@@ -1622,7 +1632,8 @@ async fn state_explorer_walks_pinned_real_nodes_and_nested_postings() {
         }
     }
     ids.sort();
-    assert_eq!(ids, ["1", "2"]);
+    ids.dedup();
+    assert_eq!(ids, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
     for request in [
         json!({"height":"999","map":"catalog"}),
         json!({"height":"2","map":"host"}),

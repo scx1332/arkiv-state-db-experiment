@@ -13,7 +13,7 @@ proposer = "0x1111111111111111111111111111111111111111"
 [profile]
 path = "profiles/fixed-glm-v2.toml"
 bytes = 1732
-sha256 = "1fc368aaa5e9c54a1675fdefe7472a2b2f28b0dfea3cee84c2f03e47d961e2f7"
+sha256 = "de464c4f665c5c406d3c028018fbfe96b0928cd6203be3c4ab4dc8f89676f628"
 
 [allocations]
 path = "allocations.toml"

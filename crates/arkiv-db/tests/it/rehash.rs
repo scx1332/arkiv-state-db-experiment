@@ -2,10 +2,12 @@
 //!
 //! Model 3 prepays root maintenance with one `RootUpdate` per logical map
 //! entry write. The cost that prepayment covers is the trie nodes a block
-//! builds and must hash: an entry write in a map with `L`-byte keys creates
-//! at most `2L + 2` nodes (`docs/state-trie.md`): catalog, rows and
-//! postings (8 bytes) 18, raw records (41) 84, host (32) 66, key bindings
-//! (33) 68, terms (164) 330.
+//! builds and must hash: an entry write in a map with `L`-byte keys, whose
+//! largest entry weight less one is `ℓ` times its smallest (rounded down),
+//! creates at most `2L + 16 + ℓ` nodes, and one value object when its value
+//! is held by hash (`docs/state-trie.md`, state layout 3): catalog 33, rows
+//! 37, posting directories 39, raw records 114, host 83, key bindings 85,
+//! terms 354.
 //!
 //! Measurement: every block runs on an engine reopened from the previous
 //! block's committed objects (`Engine::from_state` over an in-memory object
@@ -18,8 +20,8 @@
 //!   of them once; on top of them a block computes one state-header digest.
 //! - staged objects (`SealedCandidate::staged_objects`): the same nodes,
 //!   each `(space, map, id)` once, which is what a commit writes. Identical
-//!   nodes built by different writes of a block (the one-entry posting maps
-//!   of a new record's terms, say) are hashed once each but staged once, so
+//!   nodes built by different writes of a block (equal containers of two
+//!   postings, say) are hashed once each but staged once, so
 //!   staged objects never exceed hashed nodes.
 //!
 //! What this file establishes:
@@ -30,16 +32,17 @@
 //!   where the entry writes are read off each operation's `RootUpdate`
 //!   charge (checked against the ledger), plus the uncharged host writes.
 //! - Adversarial deep paths, with counts derived by hand from the crafted
-//!   key sets (derivations at each fixture): 66 crafted record keys force a
-//!   branch at every nibble a 33-byte key encoding can branch on; creating
-//!   one more key there rehashes exactly 66 key-map nodes, deleting the
-//!   deepest crafted key 66 again, and deleting the added key 65. 218 terms
-//!   force a 175-node path
-//!   through the term map, the longest a valid term allows (only the name
-//!   length and the high nibbles of the tag and presence bytes can never
-//!   differ while the bytes before them agree; the value length can, since
-//!   a `Str` value may end in zero bytes); adding a record to that term
-//!   rehashes exactly 176 term nodes.
+//!   key sets (derivations at each fixture). A branch exists only where the
+//!   entries below weigh more than 4,096 bytes, so a deep path needs a
+//!   heavy cluster at its bottom and one sibling at every nibble above:
+//!   159 crafted record keys give the key map a 66-node path, the longest
+//!   one of 33-byte keys can have (two nibbles short of `2L + 1`: no 16
+//!   keys outweigh a bucket); creating one more key at its bottom rehashes
+//!   exactly 65 key-map nodes, deleting it again 65 and restores the
+//!   earlier root, and deleting a cluster key so that the deepest branch
+//!   merges into a bucket 65. 254 terms give the term map a 174-node path;
+//!   adding a record to its spine term rehashes exactly 175 term nodes and
+//!   2 directory objects.
 //!
 //! The measured numbers are printed with `--nocapture` and reported in
 //! `docs/state-trie.md`. What this file does not establish: time, memory or
@@ -61,19 +64,53 @@ use crate::support::{
     },
 };
 
-/// Nodes one entry write can create in each map: `2L + 2`.
+/// Objects one entry write can create in each map: `2L + 16 + ℓ` nodes,
+/// and one value object where values can be held by hash (over 64 bytes).
+/// An entry weighs its key, its value (32 bytes when held by hash) and 2;
+/// `ℓ` is the largest weight less one divided by the smallest, rounded
+/// down.
 fn bound(map: MapKind) -> u64 {
-    let key_len: u64 = match map {
-        MapKind::Catalog | MapKind::Rows | MapKind::Postings => 8,
-        // Escaped raw keys: at most two bytes per key byte plus a terminator.
-        MapKind::Records => 41,
-        MapKind::Host => 32,
-        MapKind::Keys => 33,
+    // (L, smallest weight, largest weight, values held by hash)
+    let (key_len, lightest, heaviest, by_hash): (u64, u64, u64, bool) = match map {
+        // Namespace leaves are over 200 bytes: always by hash, 8 + 32 + 2.
+        MapKind::Catalog => (8, 42, 42, true),
+        // Rows: at least a key length, a one-byte key and a cell count (6
+        // bytes); at most 64 inline.
+        MapKind::Rows => (8, 8 + 6 + 2, 8 + 64 + 2, true),
+        // Directories: containers of 2 bytes to 2,048 (64 inline).
+        MapKind::Postings => (8, 8 + 2 + 2, 8 + 64 + 2, true),
+        // Escaped raw keys of 1 to 41 bytes (two bytes per key byte and a
+        // terminator); blobs of a 4-byte length and up to 60 bytes inline.
+        MapKind::Records => (41, 1 + 4 + 2, 41 + 64 + 2, true),
+        MapKind::Host => (32, 32 + 4 + 2, 32 + 64 + 2, true),
+        // `len ‖ bytes` of 2 to 33 bytes, and an 8-byte id.
+        MapKind::Keys => (33, 2 + 8 + 2, 33 + 8 + 2, false),
         // A name and its terminator, tag, presence, a default-limit `Str`
-        // and its terminator: 33 + 2 + 129.
-        MapKind::Terms => (CellName::MAX_LEN + 3 + Limits::DEFAULT_INDEXED_LEN + 1) as u64,
+        // and its terminator: 33 + 2 + 129 (the shortest key is 4 bytes);
+        // postings of 16 to 64 bytes, always inline.
+        MapKind::Terms => {
+            let longest = (CellName::MAX_LEN + 3 + Limits::DEFAULT_INDEXED_LEN + 1) as u64;
+            (longest, 4 + 16 + 2, longest + 64 + 2, false)
+        }
     };
-    2 * key_len + 2
+    let spread = (heaviest - 1) / lightest;
+    2 * key_len + 16 + spread + u64::from(by_hash)
+}
+
+#[test]
+fn the_bounds_are_those_of_the_layout_table() {
+    // `docs/state-trie.md`, "Nodes an update creates", and the value object.
+    for (map, nodes) in [
+        (MapKind::Catalog, 33),
+        (MapKind::Rows, 37),
+        (MapKind::Postings, 39),
+        (MapKind::Records, 114),
+        (MapKind::Host, 83),
+        (MapKind::Keys, 85),
+        (MapKind::Terms, 354),
+    ] {
+        assert_eq!(bound(map), nodes, "{map:?}");
+    }
 }
 
 /// One step of a block.
@@ -386,25 +423,38 @@ fn every_block_of_a_mixed_workload_stays_within_the_root_update_bound() {
     assert_eq!(measurement.total_staged(), 0);
 }
 
-/// 66 record keys that force a branch at every nibble a key encoding can
-/// branch on (a 32-byte key encodes as `len ‖ bytes`, 33 bytes, 66
-/// nibbles):
+/// 159 record keys whose key map has the longest path 33-byte encodings
+/// (`len ‖ bytes`, 66 nibbles) allow. A branch exists only where the
+/// entries below weigh more than 4,096 bytes; a key binding weighs
+/// 33 + 8 + 2 = 43, so 96 of them (4,128 bytes) need a branch and 95
+/// (4,085) fit a bucket.
 ///
 /// - the spine: 32 zero bytes, encoded `20 00 … 00`;
-/// - `00` (one byte), encoded `01 00`: first nibble 0 against the spine's
-///   2;
-/// - for each nibble j of the 32 key bytes (encoding nibbles 2 to 65), 32
-///   bytes that are zero except that nibble, which is 1.
+/// - the cluster: 31 zero bytes and a last byte of 1 to 95 (with the spine,
+///   96 keys sharing nibbles 0 to 63 and parting at nibble 64, the last
+///   byte's high nibble, 0 to 5, sixteen keys each but six);
+/// - for each nibble j of 2 to 63 (key bytes 0 to 30), the key that is
+///   zero except that nibble, which is 1;
+/// - `00` (one byte), encoded `01 00`: first nibble 0 against the spine's 2.
 ///
 /// Nibble 1 (the length's low nibble, 0 for 32) cannot differ: a length of
-/// 0x21 to 0x2f is above 32. The key trie is therefore a branch on nibble 0
-/// (the `00` leaf and the 32-byte keys), an extension over nibble 1, and a
-/// branch on each of nibbles 2 to 65 with the crafted key's leaf beside the
-/// spine: 1 + 1 + 64 + the spine's leaf = 67 nodes on the spine's path,
-/// `2·33 + 1`, the most any 33-byte key path holds.
+/// 0x21 to 0x2f is above 32. The key map is therefore a branch on nibble 0
+/// (the `00` bucket and the 32-byte keys), an extension over nibble 1, and
+/// a branch on each of nibbles 2 to 63 with the crafted key's bucket beside
+/// the spine's side, which holds the cluster and so weighs more than 4,096;
+/// then a branch on nibble 64 over the cluster, whose six children (16
+/// keys, 688 bytes, or fewer) are buckets. The spine's path is the root
+/// branch, the extension, the 63 branches on nibbles 2 to 64 and its
+/// bucket: 66 nodes. No path can be longer: a branch on nibble 65 needs 96
+/// keys agreeing on 65 nibbles, and only 16 do.
 fn crafted_keys() -> Vec<Vec<u8>> {
     let mut keys = vec![vec![0u8; 32], vec![0u8]];
-    for nibble in 0..64 {
+    for last in 1..=95u8 {
+        let mut key = vec![0u8; 32];
+        key[31] = last;
+        keys.push(key);
+    }
+    for nibble in 0..62 {
         let mut key = vec![0u8; 32];
         key[nibble / 2] = if nibble % 2 == 0 { 0x10 } else { 0x01 };
         keys.push(key);
@@ -417,51 +467,55 @@ fn a_deep_key_path_rehashes_its_whole_path() {
     let mut chain = Chain::new();
     let mut base = vec![write(create_namespace("keys"))];
     base.extend(crafted_keys().iter().map(|key| create(1, key, Vec::new())));
-    assert_eq!(base.len(), 67);
+    assert_eq!(base.len(), 160);
     let measurement = chain.block(&base);
     assert_within_bounds(&measurement, "base");
+    let keys_root = |chain: &Chain| {
+        let snapshot = chain.engine.head_snapshot();
+        snapshot.try_namespace_roots(ns(1)).unwrap().unwrap().keys
+    };
+    let base_keys = keys_root(&chain);
 
-    // One more key on the spine's path: 31 zero bytes and 02. It follows
-    // the spine to the branch on nibble 65, whose slot 2 is empty, and adds
-    // a leaf there. The block rebuilds the root branch, the extension and
-    // the 64 branches on nibbles 2 to 65 (66 nodes), and creates the leaf:
-    // 67 nodes. The leaf (an empty path and an 8-byte id: 11 bytes) is
-    // inline, and every rebuilt node is at least 32 bytes (each holds a
-    // 33-byte reference, or three 11-byte inline leaves in the deepest
-    // branch), so exactly 66 key-map nodes are hashed, all distinct, and
-    // staged.
+    // One more key at the bottom of the spine's path: 31 zero bytes and
+    // 0x60. It follows the spine to the branch on nibble 64, whose slot 6
+    // is empty, and adds a bucket of one entry there. Every branch above
+    // records the new weight, so the block rebuilds the root branch, the
+    // extension and the 63 branches on nibbles 2 to 64 (65 nodes) and
+    // creates the bucket: its whole remaining key (one nibble) as its
+    // shared path and one entry of an empty path and an 8-byte id, 14
+    // bytes, inline. Every rebuilt node is at least 32 bytes (each holds a
+    // 33-byte reference), so exactly 65 key-map nodes are hashed, all
+    // distinct, and staged.
     let mut deeper = vec![0u8; 31];
-    deeper.push(0x02);
+    deeper.push(0x60);
     let measurement = chain.block(&[create(1, &deeper, Vec::new())]);
     assert_within_bounds(&measurement, "insert on the deep path");
-    assert_eq!(measurement.hashed(MapKind::Keys), 66);
-    assert_eq!(measurement.staged(MapKind::Keys), 66);
-    assert_eq!(measurement.allowed(MapKind::Keys), 68);
-    report("one key inserted on the 67-node key path", &measurement);
-
-    // Removing the crafted key that parts at nibble 65 (last byte 01): the
-    // branch on nibble 65 keeps the spine's leaf and 02's leaf, so nothing
-    // collapses; the path is rebuilt (root, extension, branches 2 to 65: 66
-    // nodes).
-    let mut shallower = vec![0u8; 31];
-    shallower.push(0x01);
-    let measurement = chain.block(&[write(delete_record(ns(1), &shallower))]);
-    assert_within_bounds(&measurement, "removal on the deep path");
-    assert_eq!(measurement.hashed(MapKind::Keys), 66);
-    assert_eq!(measurement.staged(MapKind::Keys), 66);
-
-    // Removing 02 again leaves the branch on nibble 65 with the spine's leaf
-    // alone: it collapses into that leaf (path [0], 11 bytes, inline), so
-    // the rebuilt path is the root, the extension and the branches on
-    // nibbles 2 to 64: 65 objects, within the removal bound 2·33.
-    let measurement = chain.block(&[write(delete_record(ns(1), &deeper))]);
-    assert_within_bounds(&measurement, "collapse on the deep path");
     assert_eq!(measurement.hashed(MapKind::Keys), 65);
     assert_eq!(measurement.staged(MapKind::Keys), 65);
-    report(
-        "one key removed, collapsing the deepest branch",
-        &measurement,
-    );
+    assert_eq!(measurement.allowed(MapKind::Keys), 85);
+    report("one key inserted on the 66-node key path", &measurement);
+
+    // Removing it again empties slot 6: the same 65 nodes are rebuilt, and
+    // they are the base block's (one set of keys, one key map).
+    let measurement = chain.block(&[write(delete_record(ns(1), &deeper))]);
+    assert_within_bounds(&measurement, "removal on the deep path");
+    assert_eq!(measurement.hashed(MapKind::Keys), 65);
+    assert_eq!(measurement.staged(MapKind::Keys), 65);
+    assert_eq!(keys_root(&chain), base_keys, "history independence");
+
+    // Removing the cluster key with last byte 95 leaves 95 keys below the
+    // branch on nibble 64, 4,085 bytes: it merges into one bucket. The
+    // branch on nibble 63 still holds the cluster and its crafted key (96
+    // keys), so the rebuilt path is the root, the extension, the branches
+    // on nibbles 2 to 63 and the merged bucket (95 entries, hashed): 65
+    // nodes, within the removal bound 2·33.
+    let mut cluster = vec![0u8; 31];
+    cluster.push(95);
+    let measurement = chain.block(&[write(delete_record(ns(1), &cluster))]);
+    assert_within_bounds(&measurement, "merge on the deep path");
+    assert_eq!(measurement.hashed(MapKind::Keys), 65);
+    assert_eq!(measurement.staged(MapKind::Keys), 65);
+    report("one key removed, merging the deepest branch", &measurement);
 }
 
 /// A 20-character name of `a`s with `replacement` at `position`.
@@ -480,35 +534,39 @@ fn value_with(position: usize, replacement: char) -> String {
 
 #[test]
 fn a_deep_term_path_rehashes_its_whole_path() {
-    // The spine term S = (name `a`×20, Str, value `a`×62 ‖ NUL: 63 bytes).
-    // Its 87-byte key (state layout 2): name bytes 0x61 (nibbles 0–39: 6 1
-    // 6 1 …), the name terminator 00 (40, 41), tag Str = 02 (42, 43),
-    // presence 01 (44, 45), the value shifted by one: 0x62 ×62 (46–169),
-    // NUL as 0x01 (170, 171), and the value terminator 00 (172, 173).
+    // The spine term S = (name `a`×20, Str, value `a`×64). Its 88-byte key:
+    // name bytes 0x61 (nibbles 0–39), the name terminator 00 (40, 41), tag
+    // Str = 02 (42, 43), presence 01 (44, 45), the value shifted by one:
+    // 0x62 ×64 (46–173), and the value terminator 00 (174, 175). Every
+    // value term of that name and type below has a 64-character value, an
+    // 88-byte key and a posting of one id (16 bytes): it weighs 106, so 38
+    // of them fit a bucket (4,028 bytes) and 39 (4,134) need a branch.
     //
-    // Terms that part from S at a nibble force a branch there:
+    // The cluster: S and the values `a`×63 ‖ Y for Y in `b`–`z` and `A`–`O`
+    // (41 terms, 4,346 bytes) share nibbles 0–171 and part at nibble 172,
+    // the high nibble of Y + 1: 4 (`A`–`N`, 14), 5 (`O`, 1), 6 (S and
+    // `b`–`n`, 14) and 7 (`o`–`z`, 12), each a bucket.
+    //
+    // Terms that part from S at a nibble above force a branch there, with
+    // the cluster on S's side:
     // - nibbles 0–39: 40 other names, `q` (0x71) for a high nibble or `b`
-    //   (0x62) for a low one at each position of `a`×20;
+    //   (0x62) for a low one at each position of `a`×20 (each a bucket of
+    //   its value and existence terms);
     // - nibble 40: the name `a`×21 (0x61 against the terminator 00);
     // - nibble 42: the same name with type I64 (0x11 against 0x02);
     // - nibble 43: the same name with type Bool (0x01 against 0x02);
-    // - nibble 45: S's existence term (presence 00);
-    // - nibbles 46–169: 124 other values, `q` or `b` at each of the
-    //   positions 0–61 of `a`×64 (shifted 0x72 or 0x63 against 0x62);
-    // - nibbles 170, 171: `a`×62 ‖ `q` (0x72) and `a`×62 ‖ U+0001 (0x02)
-    //   against 0x01; `a`×62 itself (its terminator 00) also branches at 171;
-    // - nibbles 172, 173: `a`×62 ‖ NUL ‖ `q` (0x72) and `a`×62 ‖ NUL ‖ NUL
-    //   or ‖ U+0001 (0x01, 0x02) against S's terminator 00.
+    // - nibble 45: S's existence term (presence 00), alone in its bucket;
+    // - nibbles 46–171: 126 other values, `q` or `b` at each of the
+    //   positions 0–62 of `a`×64 (shifted 0x72 or 0x63 against 0x62).
     // Nibble 41 (the low nibble of the name terminator: names never contain
     // 0x01–0x0f) and nibble 44 (presence high nibble) cannot differ while
-    // every byte before them agrees. So S's path is 172 branches (nibbles
-    // 0–40, 42, 43 and 45–173), an extension over nibble 41, one over
-    // nibble 44, and S's leaf (empty path): 175 nodes, against the `2·87 +
-    // 1` = 175 of an unconstrained 87-byte key, minus the two fixed nibbles
-    // plus their two extensions.
+    // every byte before them agrees: an extension over each. S's path is
+    // 171 branches (nibbles 0–40, 42, 43 and 45–172), the two extensions
+    // and S's bucket (nibble 172 is 6): 174 nodes. None is deeper: a
+    // branch on nibble 173 needs 39 terms agreeing on 173 nibbles, and only
+    // sixteen do.
     let spine_name = "a".repeat(20);
-    let prefix = "a".repeat(62);
-    let spine_value = format!("{prefix}\0");
+    let spine_value = "a".repeat(64);
     let mut chain = Chain::new();
     let mut base = vec![write(create_namespace("terms"))];
     base.push(create(
@@ -543,18 +601,11 @@ fn a_deep_term_path_rehashes_its_whole_path() {
         b"longer",
         vec![(longer_name.as_str(), attr(Value::str("v")))],
     ));
-    let mut values: Vec<String> = (0..62)
+    let mut values: Vec<String> = (0..63)
         .flat_map(|position| [value_with(position, 'q'), value_with(position, 'b')])
         .collect();
-    values.extend([
-        format!("{prefix}q"),
-        format!("{prefix}\u{1}"),
-        format!("{prefix}\0q"),
-        format!("{prefix}\0\u{1}"),
-        format!("{prefix}\0\0"),
-        prefix,
-    ]);
-    assert_eq!(values.len(), 130);
+    values.extend(('b'..='z').chain('A'..='O').map(|y| value_with(63, y)));
+    assert_eq!(values.len(), 126 + 40);
     for (index, value) in values.iter().enumerate() {
         base.push(create(
             1,
@@ -564,23 +615,27 @@ fn a_deep_term_path_rehashes_its_whole_path() {
     }
     let measurement = chain.block(&base);
     assert_within_bounds(&measurement, "base");
-    // S, its existence term, 130 values, the I64 and Bool value and
-    // existence terms, and the 41 other names' value and existence terms.
+    // S, 166 other values and their existence term, the I64 and Bool value
+    // and existence terms, and the 41 other names' value and existence
+    // terms.
     let terms = chain
         .engine
         .head_snapshot()
         .term_count(ns(1))
         .expect("the namespace exists");
-    assert_eq!(terms, 1 + 1 + 130 + 2 + 2 + 2 * 41);
+    assert_eq!(terms, 1 + 166 + 1 + 2 + 2 + 2 * 41);
 
-    // One more record holding S: S's posting and S's existence posting
-    // gain its id, so both term leaves are rewritten. Rewriting S rebuilds
-    // its whole 175-node path; the existence leaf hangs directly off the
-    // presence branch (nibble 45) and adds one node: 176. Every one of them
-    // is at least 32 bytes (each branch and extension holds a 33-byte
-    // reference to the rest of the path, and both leaves hold 40-byte
-    // posting handles), and no two are equal (distinct leaves, and each
-    // path node references the next), so all 176 are hashed and staged.
+    // One more record holding S: S's posting (two ids, direct: 24 bytes)
+    // and S's existence posting (168 ids, chunked) gain its id, so both
+    // term entries are rewritten. Rewriting S rebuilds its whole 174-node
+    // path (S's bucket weighs 1,492 now, still one bucket); the existence
+    // term's bucket hangs off the presence branch (nibble 45) and adds one
+    // node: 175. Every one of them is at least 32 bytes (each branch and
+    // extension holds a 33-byte reference, S's bucket fourteen entries and
+    // the existence bucket a 40-byte posting), and no two are equal, so all
+    // 175 are hashed and staged. The existence posting's directory is one
+    // bucket of one entry, chunk 0, whose container lists 168 ids in 336
+    // bytes, a value object: two directory objects.
     let measurement = chain.block(&[create(
         1,
         b"another",
@@ -588,10 +643,12 @@ fn a_deep_term_path_rehashes_its_whole_path() {
     )]);
     assert_within_bounds(&measurement, "insert on the deep term path");
     assert_eq!(measurement.writes[&MapKind::Terms], 2);
-    assert_eq!(measurement.hashed(MapKind::Terms), 176);
-    assert_eq!(measurement.staged(MapKind::Terms), 176);
-    assert_eq!(measurement.allowed(MapKind::Terms), 2 * 330);
-    report("a record added to the 175-node term path", &measurement);
+    assert_eq!(measurement.hashed(MapKind::Terms), 175);
+    assert_eq!(measurement.staged(MapKind::Terms), 175);
+    assert_eq!(measurement.allowed(MapKind::Terms), 2 * 354);
+    assert_eq!(measurement.hashed(MapKind::Postings), 2);
+    assert_eq!(measurement.staged(MapKind::Postings), 2);
+    report("a record added to the 174-node term path", &measurement);
 }
 
 /// Zipf-distributed rank below `cardinality` (weight `1 / (rank + 1)`).

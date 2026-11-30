@@ -36,8 +36,8 @@ impl WorkingState {
                 &mut staging.sink(space, MapKind::Terms),
                 &mut |posting: &Posting| postings.push(posting.clone()),
             );
-            for posting in postings {
-                posting.0.stage(&mut staging.sink(space, MapKind::Postings));
+            for directory in postings.iter().filter_map(Posting::directory) {
+                directory.stage(&mut staging.sink(space, MapKind::Postings));
             }
         }
         self.host

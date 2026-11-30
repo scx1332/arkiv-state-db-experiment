@@ -57,7 +57,8 @@ inspector's separate 1 MiB raw-proof / 8 MiB JSON limits still apply.
 Larger proofs, independent of those transport and inspector limits, were
 measured directly on the engine: locally on 2026-09-27, one run per case,
 optimized build, in-memory records with one numeric attribute and an 8-byte
-key (no entity payload):
+key (no entity payload). These figures are of state layout 2, which sent
+every posting id; layout 3 has not been measured yet:
 
 | Rows | Distinct values | Binary proof bytes | Generate, including internal verification | Verify |
 | ---: | ---: | ---: | ---: | ---: |
@@ -79,9 +80,25 @@ scans the row table to select matches. An interval witness opens every hash
 child whose encoded-key prefix intersects the bounds, in depth-first key order.
 Out-of-range subtrees remain opaque. Empty gaps are authenticated by the same
 walk. The verifier rejects missing boundary/interior nodes, extra/reordered
-nodes, malformed paths and truncated proofs. It reconstructs each term's entire
-posting trie, rejects duplicate IDs across terms, authenticates every selected
-row and key binding, and checks the row's attribute against its exact term.
+nodes, malformed paths and truncated proofs. It proves each term's entire
+posting from the term entry the interval authenticates, whose first eight bytes
+are the term's id count: a direct posting (at most seven ids) holds the ids
+itself; a chunked one holds its directory's root, and the response carries,
+for that term, a complete interval witness of the directory (every chunk
+number), whose containers the verifier decodes strictly and whose ids must add
+up to the count. It rejects duplicate IDs across terms, authenticates every
+selected row and key binding, and checks the row's attribute against its exact
+term.
+
+The response, after the envelope (`u32` version 3, kind `3`, snapshot, query
+digest, state header) and the catalog path, is the terms interval witness,
+then one directory witness per matching term in term order (a count and its
+items; empty for a direct posting), then the rows: a count and, per row in
+record-id order, the id, its row path and its key-binding path. A directory
+witness holds at most `4 · len` items (a directory of `c ≤ len` chunks has at
+most `c` buckets, `c − 1` branches, as many extensions and `c` value objects),
+each at most `max(max_node_len(8), 2,051)` = 8,280 bytes; the verifier
+reserves its work and allocation before walking it.
 
 The query digest binds namespace, attribute, typed bounds, inclusivity, ordering
 and projection. The response also binds the caller-selected genesis, height,
@@ -152,9 +169,15 @@ outside the final bounds: for example, the exclusive boundary 20 may need to be
 opened for `10 <= price < 20`, but is not included in the result.
 
 `postingSets` links each included term node to its entire record-ID list and
-matching authenticated/reconstructed posting roots. These posting tries are
-rebuilt from the IDs; their nodes are not supplied separately. Empty gaps use
-parent-authenticated empty slots, divergent paths and excluded boundary leaves.
+how it was proven: `form` is `direct` (method `term-entry`: the ids are in the
+term entry) or `chunked` (method `complete-directory-interval`); a chunked
+posting's `directory` gives its root, the witness items supplied and the walk's
+nodes in the same form as `interval.nodes`, each bucket entry decoded as its
+chunk and container, and `containers` lists every chunk with its form (`list`
+or `bitmap`) and id count. Each `interval.nodes` entry decodes its term
+entries with their `postingCount`, `postingForm`, the direct `postingIds` and a
+chunked posting's `directoryRoot`. Empty gaps use parent-authenticated empty
+slots, divergent paths and excluded boundary entries.
 Missing intersecting hash children always fail verification.
 
 Inspection admits at most 1 MiB of binary proof and 16,384 visited interval nodes

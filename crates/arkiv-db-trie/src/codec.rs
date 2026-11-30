@@ -126,8 +126,9 @@ impl TrieKey for u64 {
 ///
 /// [`MerkleMap::insert`]: crate::MerkleMap::insert
 ///
-/// A value may contain nested maps (for example a posting map inside a term
-/// entry). Such a value encodes the nested map's root hash and length, which
+/// A value may contain nested maps (for example a chunked posting's
+/// directory inside a term entry). Such a value encodes the nested map's root
+/// hash (and whatever count it records), which
 /// is the hashing hook: hashing the outer map hashes the nested map's dirty
 /// nodes on demand. [`stage_nested`](Self::stage_nested) is the staging
 /// hook: the staging walk calls it for every value of a new bucket so the

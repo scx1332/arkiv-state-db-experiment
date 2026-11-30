@@ -203,6 +203,7 @@ fn genesis_versions_are_checked() {
             DecodeError::UnsupportedVersion {
                 kind: "block format",
                 version,
+                expected: 5,
             },
         );
     }
@@ -214,6 +215,7 @@ fn genesis_versions_are_checked() {
             DecodeError::UnsupportedVersion {
                 kind: "protocol",
                 version,
+                expected: 5,
             },
         );
     }
@@ -262,6 +264,7 @@ fn headers_and_block_hashes() {
             DecodeError::UnsupportedVersion {
                 kind: "header",
                 version,
+                expected: 5,
             },
         );
     }
@@ -307,8 +310,9 @@ fn genesis_block_header() {
 }
 
 /// The hash of `support::genesis()`, pinned so a change to any genesis or
-/// header byte is deliberate.
-const GENESIS_HASH: &str = "6fbcf06f2be7a43b79c920a23d772a6cbe9cfc8f48abb2b4097267a78704ad91";
+/// header byte is deliberate (re-pinned for state layout 3, whose empty
+/// state header carries format 3).
+const GENESIS_HASH: &str = "7267dddd4db3dc1c734707313aa8b4c3f67197c84fbab4f15e01876cbd8242ec";
 
 #[test]
 fn admin_inputs() {

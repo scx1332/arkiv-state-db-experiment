@@ -107,13 +107,16 @@ block of a 20-block mixed workload to an object store, reopens it, and counts
 per map the new nodes each block hashes (one keccak256 each when the root is
 computed) and the distinct objects it stages: each map's hashed nodes stay
 below its entry writes times its bound, and its staged objects never exceed
-its hashed nodes (identical nodes built by different writes, such as the
-one-entry posting maps of a new record's terms, are hashed each time and
-stored once). Crafted deep paths reach the bounds closely: 66 record keys
-that branch at every possible nibble make one more key rehash exactly 66
-key-map nodes (bound 68; the new leaf is inline), and 214 terms whose spine
-term branches at every nibble a valid term can branch on (a 175-node path)
-make one more record holding the spine term rehash exactly 176 term nodes.
+its hashed nodes (identical nodes built by different writes, such as equal
+containers of different postings, are hashed each time and stored once).
+The bounds are those of state layout 3, `2L + 16 + ℓ` nodes per entry
+write and one value object where values can be held by hash. Crafted deep
+paths (a branch exists only where more than 4,096 bytes of entries lie
+below): 159 record keys give the key map a 66-node path, the longest
+33-byte keys allow, and one more key at its bottom rehashes exactly 65
+key-map nodes (bound 85; its bucket is inline); 254 terms give the term map
+a 174-node path, and one more record holding the spine term rehashes
+exactly 175 term nodes and two directory objects.
 These are logical counts, not time: hashing cost per node grows with node
 size and no throughput is claimed.
 
@@ -416,8 +419,9 @@ Receipts and budgets:
   a removal also the sibling it loads when a branch collapses, and an
   iterator its seek path plus every node it steps into. `record_nodes`
   counts the selected namespace's byte map, key map and row map visits;
-  `index_nodes` counts its term map and posting map visits (term lookups,
-  run scans and posting traversals); a transfer visits zero record and
+  `index_nodes` counts its term map and posting directory visits (term
+  lookups, run scans and the traversals of chunked postings; a direct
+  posting's ids are read with its term entry); a transfer visits zero record and
   index nodes. Iterators are lazy: a posting or the row map is stepped first
   at its group's first head pull, a term run steps each qualifying posting
   once as it opens. A scan or posting traversal that runs out of budget at

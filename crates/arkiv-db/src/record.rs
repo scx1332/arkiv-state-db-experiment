@@ -63,6 +63,9 @@ impl fmt::Debug for RecordKey {
 pub struct RecordId(u64);
 
 impl RecordId {
+    /// The smallest record id, ordinal 1.
+    pub const MIN: Self = Self(1);
+
     /// Names the record with creation ordinal `ordinal`; zero is invalid.
     pub const fn from_ordinal(ordinal: u64) -> Option<Self> {
         if ordinal == 0 {

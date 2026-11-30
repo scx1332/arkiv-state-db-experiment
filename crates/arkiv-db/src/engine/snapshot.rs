@@ -173,7 +173,7 @@ impl Snapshot {
     /// Test aid: the objects of this state that exist only in memory, each
     /// once per space and map. Every map is walked from its root, stopping
     /// at nodes read from storage; the catalog's nested namespace maps and
-    /// the term leaves' posting maps are staged into their namespace's
+    /// the chunked postings' directories are staged into their namespace's
     /// space. For a memory engine that is every object of the state; for an
     /// engine from [`Engine::from_state`], the objects its blocks created.
     /// Committing them lets [`Engine::from_state`] reopen the state from

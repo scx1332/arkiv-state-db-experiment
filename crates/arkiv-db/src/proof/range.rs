@@ -1,6 +1,8 @@
 //! Index-only complete range proofs over any ordered (indexable) type, in
-//! term-byte order. This profile has no pagination: every matching term, its
-//! entire posting set and every matching row must fit.
+//! term-byte order. This profile has no pagination: every matching term, the
+//! evidence of its entire posting set (none beyond the term entry for a
+//! direct posting, a complete directory witness for a chunked one) and every
+//! matching row must fit.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -268,8 +270,13 @@ pub struct InspectedRangeLeaf {
     pub tag: TypeTag,
     pub value: Option<Value>,
     pub included: bool,
-    pub posting_root: B256,
+    /// The posting's id count.
     pub posting_count: u64,
+    /// A direct posting's ids, which are in the term entry (empty for a
+    /// chunked posting).
+    pub direct_ids: Vec<RecordId>,
+    /// A chunked posting's directory root.
+    pub directory_root: Option<B256>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedRangePosting {
@@ -285,7 +292,7 @@ struct RangeInspectionCollector {
     posting_sets: Vec<InspectedRangePosting>,
 }
 
-fn interval_reservation(
+pub(super) fn interval_reservation(
     bytes: usize,
     max_key_len: usize,
     meter: &mut VerifyMeter,
@@ -383,8 +390,12 @@ fn terms_inner<N: AsRef<[u8]>>(
                                 .as_ref()
                                 .and_then(|v| Value::from_term_bytes(term.tag, v)),
                             included: entry.included,
-                            posting_root: posting.0.root_hash(),
-                            posting_count: posting.0.len(),
+                            posting_count: posting.len(),
+                            direct_ids: match &posting {
+                                Posting::Direct(ids) => ids.to_vec(),
+                                Posting::Chunked { .. } => Vec::new(),
+                            },
+                            directory_root: posting.directory_root(),
                         })
                     })
                     .collect()
@@ -472,8 +483,12 @@ fn verify_range_inner(
     let mut meter = VerifyMeter::new(caps.common());
     meter.work(bytes.len())?;
     let mut d = Decoder::new(bytes);
-    if d.u32()? != RANGE_PROOF_VERSION || d.u8()? != 3 {
-        return Err(ProofError::UnsupportedVersion);
+    let found = d.u32()?;
+    if found != RANGE_PROOF_VERSION || d.u8()? != 3 {
+        return Err(ProofError::UnsupportedVersion {
+            found,
+            expected: RANGE_PROOF_VERSION,
+        });
     }
     let snapshot: SnapshotRef = d.get()?;
     let query_digest: B256 = d.get()?;
@@ -516,34 +531,24 @@ fn verify_range_inner(
     let mut selected = BTreeMap::new();
     let mut total = 0usize;
     for (value, posting) in &terms {
-        let count = bounded_count(&mut d, caps.max_posting_ids.saturating_sub(total), 8)?;
-        if count as u64 != posting.0.len() {
-            return Err(ProofError::InvalidProof);
-        }
+        // The term entry's authenticated count, before any evidence is read.
+        let count = usize::try_from(posting.len()).map_err(|_| ProofError::ProofLimitExceeded)?;
         total = total
             .checked_add(count)
             .ok_or(ProofError::ProofLimitExceeded)?;
-        if total > caps.max_rows {
+        if total > caps.max_posting_ids || total > caps.max_rows {
             return Err(ProofError::ProofLimitExceeded);
         }
         meter.allocate(count * (128 + size_of::<Value>()))?;
-        let mut ids = Vec::new();
         if inspection.is_some() {
             meter.allocate(count * size_of::<RecordId>() * 2)?;
-            ids.reserve(count);
         }
-        let collect_ids = inspection.is_some();
-        let rebuilt_root = rebuilt_posting_root(&mut d, count, &mut meter, |id| {
-            if selected.insert(id, value.clone()).is_some() {
+        let (ids, set) =
+            posting::proven_posting(&mut d, Some(posting), &mut meter, inspection.is_some())?;
+        for id in &ids {
+            if selected.insert(*id, value.clone()).is_some() {
                 return Err(ProofError::InvalidProof);
             }
-            if collect_ids {
-                ids.push(id);
-            }
-            Ok(())
-        })?;
-        if rebuilt_root != posting.0.root_hash() {
-            return Err(ProofError::InvalidProof);
         }
         if let Some(i) = inspection.as_deref_mut() {
             let term_key = TrieKey::encode(&TermKey::value(&request.query.attribute, value));
@@ -559,10 +564,8 @@ fn verify_range_inner(
                 term_key,
                 value: value.clone(),
                 posting: InspectedPostingSet {
-                    authenticated_root: Some(posting.0.root_hash()),
-                    reconstructed_root: rebuilt_root,
-                    selected_ids: ids.clone(),
-                    ids,
+                    selected_ids: ids,
+                    ..set.ok_or(ProofError::InvalidProof)?
                 },
             });
         }
@@ -689,13 +692,11 @@ pub(crate) fn generate_range(
                 .get(&key, &loaders.terms, &mut Probe::new())
                 .map_err(|_| ProofError::StorageUnavailable)?
                 .ok_or(ProofError::InvalidProof)?;
-            if posting.0.root_hash() != expected_posting.0.root_hash()
-                || posting.0.len() != expected_posting.0.len()
-            {
+            if posting.encode() != expected_posting.encode() {
                 return Err(ProofError::InvalidProof);
             }
             let count =
-                usize::try_from(posting.0.len()).map_err(|_| ProofError::ProofLimitExceeded)?;
+                usize::try_from(posting.len()).map_err(|_| ProofError::ProofLimitExceeded)?;
             posting_count = posting_count
                 .checked_add(count)
                 .ok_or(ProofError::ProofLimitExceeded)?;
@@ -703,20 +704,12 @@ pub(crate) fn generate_range(
                 return Err(ProofError::ProofLimitExceeded);
             }
             guard.allocate(count * 128)?;
-            serving.append(4)?;
-            e.length(count);
-            let mut postings = posting.0.iter(&loaders.postings);
-            for _ in 0..count {
-                serving.append(8)?;
-                serving.meter.charge(Op::PostingEntry, 1)?;
-                let (id, Member) = postings
-                    .next()
-                    .ok_or(ProofError::InvalidProof)?
-                    .map_err(|_| ProofError::StorageUnavailable)?;
+            let witness = serving.directory_witness(Some(&posting), &loaders.postings)?;
+            posting::write_witness(&mut e, &witness);
+            for id in serving.posting_ids(Some(&posting), &loaders.postings)? {
                 if !selected.insert(id) {
                     return Err(ProofError::InvalidProof);
                 }
-                e.put(&id);
             }
         }
         serving.append(4)?;

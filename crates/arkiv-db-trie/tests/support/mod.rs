@@ -390,6 +390,44 @@ pub mod reference {
         }
         proof
     }
+
+    /// The complete interval witness of the trie of `entries` (every key),
+    /// in depth-first key order: the root and every node of 32 bytes or
+    /// more, each bucket followed by the value objects of its entries held
+    /// by hash, in key order.
+    pub fn witness(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> {
+        fn push(out: &mut Vec<Vec<u8>>, encoding: Vec<u8>, root: bool) {
+            if root || encoding.len() >= 32 {
+                out.push(encoding);
+            }
+        }
+        fn visit(leaves: &[Leaf<'_>], depth: usize, root: bool, out: &mut Vec<Vec<u8>>) {
+            push(out, node(leaves, depth, &mut BTreeMap::new()), root);
+            if is_bucket(leaves) {
+                for leaf in leaves.iter().filter(|leaf| leaf.value.len() > V) {
+                    out.push(value_object(leaf.value));
+                }
+                return;
+            }
+            let shared = shared(leaves, depth);
+            let depth = depth + shared;
+            if shared > 0 {
+                // The extension's branch.
+                push(out, branch(leaves, depth, &mut BTreeMap::new()), false);
+            }
+            for nibble in 0..16 {
+                let group = select(leaves, depth, nibble);
+                if !group.is_empty() {
+                    visit(group, depth + 1, false, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if !entries.is_empty() {
+            visit(&leaves(entries), 0, true, &mut out);
+        }
+        out
+    }
 }
 
 /// Converts a model with array keys into the byte-keyed form the oracles take.

@@ -1,6 +1,6 @@
 //! Garbage collection of the durable engine, differential against an
 //! archive: two engines run the same random blocks over tiny value domains
-//! (so posting maps, rows and whole subtrees are shared between terms,
+//! (so postings, rows and whole subtrees are shared between terms,
 //! namespaces and blocks, and objects die and come back), one keeping
 //! everything and one pruning to a window with garbage collection. Inside
 //! the window every receipt, root, read, query page, count and proof must
@@ -415,4 +415,117 @@ fn archive_retention_is_refused_on_a_collecting_store() {
         store.commit(&batch),
         arkiv_db_storage::versioned::CommitOutcome::NotCommitted(_)
     ));
+}
+
+/// Collection keeps exactly the objects the head reaches, through every
+/// posting form and transition: rows over 64 bytes (value objects of their
+/// own, shared by identical rows and across versions), direct postings,
+/// chunked postings with lists and a bitmap (a value object of 2,048 bytes),
+/// a posting falling to seven ids (its directory dies) and rising to eight
+/// again (a directory comes back), and a bitmap falling to a list.
+#[test]
+fn collection_keeps_exactly_the_reachable_objects_of_every_posting_form() {
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut engine = initialize(store.clone(), options(Retention::Window(0), 1 << 20));
+    engine.enable_gc(None).unwrap();
+    let key = |n: u64| n.to_be_bytes();
+    let cells = |colour: &str| {
+        vec![
+            (name("colour"), attr(Value::str(colour))),
+            // 48 bytes: every row is over 64 bytes, held by hash, and rows
+            // of the same colour are the same value object but for the key.
+            (name("note"), field(Value::bytes(&[7; 48]))),
+        ]
+    };
+    let mut step = |what: &str, ops: Vec<WriteOp>| {
+        let mut branch = engine.begin(engine.head(), None).unwrap();
+        if engine.head() == snapshot_id(0) {
+            add_namespace(&mut branch, OWNER, "forms");
+        }
+        for op in ops {
+            branch.execute(OWNER, op, Budget::unlimited()).unwrap();
+        }
+        commit(&mut engine, branch.try_seal().unwrap());
+        gc::verify(store.as_ref()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let reach: u64 = engine.reachability(&[1]).unwrap().levels[0]
+            .per_space
+            .values()
+            .map(|reach| reach.objects)
+            .sum();
+        // The live objects (stored, less the dead ones queued for
+        // deletion at a later commit) are exactly the reachable ones.
+        let state = store.gc_state().unwrap().unwrap();
+        assert_eq!(
+            state.stored_objects - state.dead_objects,
+            reach,
+            "{what}: {state:?}"
+        );
+        check_snapshot(store.as_ref(), engine.head().sequence())
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        state
+    };
+    // Ten red records: a chunked posting of one list; the existence
+    // posting likewise.
+    step(
+        "ten red",
+        (1..=10)
+            .map(|n| create_record(ns(1), key(n), cells("red")))
+            .collect(),
+    );
+    // Three deleted: red falls to seven ids, direct, and its directory dies.
+    step(
+        "red falls to seven",
+        (1..=3).map(|n| delete_record(ns(1), key(n))).collect(),
+    );
+    // One more: eight ids, chunked again.
+    step(
+        "red rises to eight",
+        vec![create_record(ns(1), key(11), cells("red"))],
+    );
+    // 1,100 blue records: a bitmap container, a value object of its own.
+    step(
+        "a bitmap",
+        (100..1_200)
+            .map(|n| create_record(ns(1), key(n), cells("blue")))
+            .collect(),
+    );
+    // A hundred blue removed: the bitmap falls to a list of 1,000 ids.
+    step(
+        "the bitmap falls to a list",
+        (100..200).map(|n| delete_record(ns(1), key(n))).collect(),
+    );
+    // A patch that leaves a row as it was, and one back and forth: the
+    // value objects of earlier versions come back.
+    step(
+        "patches",
+        vec![
+            patch_record(ns(1), key(5), cells("red"), vec![]),
+            patch_record(ns(1), key(6), cells("blue"), vec![]),
+        ],
+    );
+    step(
+        "patched back",
+        vec![patch_record(ns(1), key(6), cells("red"), vec![])],
+    );
+    // Everything removed: only the catalog and the empty namespace remain.
+    step(
+        "all removed",
+        (4..=11)
+            .chain(200..1_200)
+            .map(|n| delete_record(ns(1), key(n)))
+            .collect(),
+    );
+    // Once the queue drains, nothing but the reachable objects is stored.
+    let mut state = step("drain", Vec::new());
+    for _ in 0..3 {
+        if state.dead_objects == 0 {
+            break;
+        }
+        state = step("drain", Vec::new());
+    }
+    assert_eq!(state.dead_objects, 0, "{state:?}");
+    assert!(
+        state.deleted_total > 0 && state.resurrected_total > 0,
+        "{state:?}"
+    );
 }

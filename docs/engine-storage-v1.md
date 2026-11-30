@@ -112,8 +112,8 @@ There are three separate identities:
    Equal states published twice still have different commit identities.
 
 Freeze a small canonical `EngineGenesisV1` with: engine-storage profile,
-six versions (engine layout 2, codec 1, state format 2, counting model 3,
-record-key encoding 2, proof version 2), caller-selected 32-byte deployment
+six versions (engine layout 3, codec 1, state format 3, counting model 3,
+record-key encoding 2, proof version 3), caller-selected 32-byte deployment
 identity, complete `Limits`, initial `PriceSchedule`, the persistent maximum
 encoded object size, and an optional initial `StateHeader`. Without the
 initial header the engine starts from the ordinary empty state
@@ -327,7 +327,7 @@ prepared root-only handle merely to produce the success result.
 Rollback/repeated overwrites contribute only final reachable objects;
 unchanged stored subtrees incur no staging loads. An empty successor has
 no object writes. A namespace owner transfer may update the catalog but
-must not rewrite its record/index/posting maps. Root preparation and
+must not rewrite its record/index maps or posting directories. Root preparation and
 staging may revisit new paths a bounded number of times, but never old
 state or history in proportion to its size.
 

@@ -150,6 +150,17 @@ domains, and any values needed for predicate/sort evaluation must be provable
 against the same root. A verifier must check that index membership agrees with
 the authenticated record data relevant to the answer.
 
+In the implemented equality profile (`eq-page-v1`, proof version 3, state
+layout 3) the posting's completeness comes from the proven term entry,
+whose first eight bytes are the posting's id count: a direct posting (at
+most seven ids) holds the ids in the entry itself, so the term path is the
+whole evidence; a chunked posting holds its directory's root, and the page
+carries a complete interval witness of that directory, every chunk number,
+which the verifier walks, decoding each container strictly and requiring
+the ids to add up to the count. Every page carries this evidence for the
+whole posting (at most 4,096 ids, checked against the count before any
+witness is read), then the rows and key bindings of the page's ids.
+
 An initial implementation may support a declared subset of predicates and
 ordering. If it cannot produce complete evidence for a requested operation,
 it must reject the proof request explicitly. It must not silently downgrade

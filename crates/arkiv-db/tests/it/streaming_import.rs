@@ -100,7 +100,7 @@ fn shared_postings_survive_copy_interruptions_and_reopen() {
         let namespace = add_namespace(&mut branch, OWNER, &format!("copy{ordinal}"));
         for i in 0..32u8 {
             // Both existence and value terms share the same tree, and the
-            // second namespace has identical posting roots.
+            // second namespace has identical posting directories.
             let cells = ["first", "second"]
                 .into_iter()
                 .map(|cell| (name(cell), attr(Value::U64(7))))

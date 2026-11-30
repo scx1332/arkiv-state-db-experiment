@@ -3,7 +3,8 @@ use super::prepare::ObjectBatch;
 use super::*;
 use crate::{
     StateHeader,
-    layout::{Catalog, HostMap, PostingMap},
+    layout::{Catalog, HostMap, Posting},
+    posting::walk_directory,
 };
 use arkiv_db_storage::versioned::{ObjectId, SpaceId};
 use arkiv_db_trie::{MerkleMap, NodeLoader, TrieError, TrieKey, TrieValue};
@@ -118,8 +119,12 @@ impl Copier<'_> {
         }
         Ok(())
     }
-    fn posting(&self, posting: &PostingMap, namespace: u64) -> Result<(), DurableError> {
-        let root = posting.root_hash().0;
+    fn posting(&self, posting: &Posting, namespace: u64) -> Result<(), DurableError> {
+        let Some(root) = posting.directory_root() else {
+            // A direct posting's ids are in its term entry.
+            return Ok(());
+        };
+        let root = root.0;
         if self
             .postings
             .borrow()
@@ -127,7 +132,15 @@ impl Copier<'_> {
         {
             return Ok(());
         }
-        self.map(posting, SpaceId::Namespace(namespace), |_, _| Ok(()))?;
+        let loader = CopyLoader {
+            copier: self,
+            space: SpaceId::Namespace(namespace),
+        };
+        let ids =
+            walk_directory(posting, &loader, |_, _| Ok::<_, WalkError>(())).map_err(|e| e.0)?;
+        if ids != posting.len() {
+            return Err(corrupt("import map entry count mismatch"));
+        }
         // Only a full successful traversal proves the count and every object.
         // Its bytes are either staged or retained in pending; state() still
         // flushes the final batch before publishing any destination metadata.
@@ -146,7 +159,7 @@ impl Copier<'_> {
             self.map(&ns.typed.keys, space, |_, _| Ok(()))?;
             self.map(&ns.typed.rows, space, |_, row| check_row(genesis, &row))?;
             self.map(&ns.typed.terms, space, |_, posting| {
-                self.posting(&posting.0, id.ordinal())
+                self.posting(&posting, id.ordinal())
             })
         })?;
         let host = HostMap::from_root(state.host_root, state.host_len)
@@ -287,34 +300,41 @@ impl DurableEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RecordId, layout::Member};
+    use crate::codec::B256;
+    use crate::{
+        CHUNK_IDS, RecordId,
+        posting::{Directory, Posting},
+    };
     use arkiv_db_memory::MemoryVersionedStore;
     use arkiv_db_storage::versioned::ObjectReader;
-    use arkiv_db_trie::{MemoryOnly, Probe, Staged};
+    use arkiv_db_trie::Staged;
 
-    fn posting(first: u64, count: u64) -> (PostingMap, Vec<(ObjectId, Vec<u8>)>) {
-        let mut map = PostingMap::new();
-        for ordinal in first..first + count {
-            map = map
-                .insert(
-                    &RecordId::from_ordinal(ordinal).unwrap(),
-                    Member,
-                    &MemoryOnly,
-                    &mut Probe::new(),
-                )
-                .unwrap()
-                .0;
-        }
+    /// A chunked posting of `count` ids, one per chunk from `first`'s chunk
+    /// on (a directory of `count` two-byte containers), as decoded from its
+    /// term entry, and its directory's objects.
+    fn posting(first: u64, count: u64) -> (Posting, Vec<(ObjectId, Vec<u8>)>) {
+        let ids: Vec<RecordId> = (0..count)
+            .map(|k| RecordId::from_ordinal(first + k * CHUNK_IDS as u64).unwrap())
+            .collect();
+        let built = Posting::from_sorted(&ids).unwrap();
         let mut staged = Staged::new();
-        map.stage(&mut staged);
+        built.directory().unwrap().stage(&mut staged);
         (
-            PostingMap::from_root(map.root_hash(), map.len()).unwrap(),
+            chunked(built.directory_root().unwrap(), count),
             staged
                 .into_objects()
                 .into_iter()
                 .map(|(id, bytes)| (id.0, bytes))
                 .collect(),
         )
+    }
+
+    /// The chunked posting a term entry `len ‖ root` decodes to.
+    fn chunked(root: B256, len: u64) -> Posting {
+        Posting::Chunked {
+            len,
+            directory: Directory::from_root(root, len).unwrap(),
+        }
     }
 
     fn stage(store: &MemoryVersionedStore, namespace: u64, objects: &[(ObjectId, Vec<u8>)]) {
@@ -349,7 +369,8 @@ mod tests {
             prepare_objects: 2,
             ..Options::default()
         };
-        // 1,024 ids weigh 11 bytes each, more than one bucket holds.
+        // 1,024 two-byte containers weigh 12 bytes each, more than one
+        // bucket holds.
         let (first, first_objects) = posting(1, 1024);
         let (second, second_objects) = posting(1025, 1024);
         stage(&source, 1, &first_objects);
@@ -428,8 +449,9 @@ mod tests {
         let (map, objects) = posting(1, 32);
         stage(&source, 1, &objects);
         let copy = copier(&source, &target, &options, 1);
+        let root = map.directory_root().unwrap();
         for len in [map.len() - 1, map.len() + 1] {
-            let invalid = PostingMap::from_root(map.root_hash(), len).unwrap();
+            let invalid = chunked(root, len);
             for _ in 0..2 {
                 let reads = source.stats().object_reads();
                 let error = copy.posting(&invalid, 1).unwrap_err();
@@ -440,7 +462,7 @@ mod tests {
         copy.posting(&map, 1).unwrap();
         let reads = source.stats().object_reads();
         for len in [map.len() - 1, map.len() + 1] {
-            let invalid = PostingMap::from_root(map.root_hash(), len).unwrap();
+            let invalid = chunked(root, len);
             let error = copy.posting(&invalid, 1).unwrap_err();
             assert!(error.to_string().contains("entry count mismatch"));
         }
@@ -453,12 +475,11 @@ mod tests {
         let source = MemoryVersionedStore::new();
         let target = MemoryVersionedStore::new();
         let options = Options::default();
-        // 1,024 ids weigh 11 bytes each: a branch over buckets.
+        // 1,024 two-byte containers weigh 12 bytes each: a branch over
+        // buckets.
         let (map, mut objects) = posting(1, 1024);
-        let missing = objects
-            .iter()
-            .position(|(id, _)| *id != map.root_hash().0)
-            .unwrap();
+        let root = map.directory_root().unwrap();
+        let missing = objects.iter().position(|(id, _)| *id != root.0).unwrap();
         let missing = objects.remove(missing);
         stage(&source, 1, &objects);
         let copy = copier(&source, &target, &options, 1);
@@ -470,7 +491,7 @@ mod tests {
                 !copy
                     .postings
                     .borrow()
-                    .contains(&map.root_hash().0, 1, map.len())
+                    .contains(&root.0, 1, map.len())
                     .unwrap()
             );
         }
@@ -484,12 +505,12 @@ mod tests {
         let bytes = vec![0x42; 40];
         let root = alloy_primitives::keccak256(&bytes);
         stage(&source, 1, &[(root.0, bytes)]);
-        let corrupt = PostingMap::from_root(root, 1).unwrap();
+        let corrupt = chunked(root, 8);
         for _ in 0..2 {
             let reads = source.stats().object_reads();
             assert!(copy.posting(&corrupt, 1).is_err());
             assert_eq!(source.stats().object_reads(), reads + 1);
-            assert!(!copy.postings.borrow().contains(&root.0, 1, 1).unwrap());
+            assert!(!copy.postings.borrow().contains(&root.0, 1, 8).unwrap());
         }
     }
 }

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::support::postings as posting_model;
 use crate::trie_support::{Rng, reference};
 use alloy_primitives::{B256, keccak256};
 use arkiv_db::{
@@ -212,6 +213,21 @@ fn handle(root: B256, len: usize) -> Vec<u8> {
     out
 }
 
+/// The ids of each term (value and existence) of one namespace's model.
+fn model_postings(ns: &NsModel) -> BTreeMap<Vec<u8>, BTreeSet<u64>> {
+    let mut postings: BTreeMap<Vec<u8>, BTreeSet<u64>> = BTreeMap::new();
+    for (id, (_, cells)) in &ns.rows {
+        for (name, cell) in cells.iter().filter(|(_, cell)| cell.attribute) {
+            let tag = cell.value.tag();
+            let value = term_bytes(&cell.value);
+            for key in [term_key(name, tag, Some(&value)), term_key(name, tag, None)] {
+                postings.entry(key).or_default().insert(*id);
+            }
+        }
+    }
+    postings
+}
+
 /// The roots of one namespace's maps, from its model.
 fn namespace_roots(ns: &NsModel) -> NamespaceRoots {
     let raw: BTreeMap<Vec<u8>, Vec<u8>> = ns
@@ -243,24 +259,14 @@ fn namespace_roots(ns: &NsModel) -> NamespaceRoots {
             (id.to_be_bytes().to_vec(), value)
         })
         .collect();
-    let mut postings: BTreeMap<Vec<u8>, BTreeSet<u64>> = BTreeMap::new();
-    for (id, (_, cells)) in &ns.rows {
-        for (name, cell) in cells.iter().filter(|(_, cell)| cell.attribute) {
-            let tag = cell.value.tag();
-            let value = term_bytes(&cell.value);
-            for key in [term_key(name, tag, Some(&value)), term_key(name, tag, None)] {
-                postings.entry(key).or_default().insert(*id);
-            }
-        }
-    }
+    let postings = model_postings(ns);
+    // Each term entry is its posting built by hand: `len ‖ ids` for at most
+    // seven ids, else `len ‖ directory root` over hand-built containers.
     let terms: BTreeMap<Vec<u8>, Vec<u8>> = postings
         .iter()
         .map(|(key, ids)| {
-            let members: BTreeMap<Vec<u8>, Vec<u8>> = ids
-                .iter()
-                .map(|id| (id.to_be_bytes().to_vec(), vec![1]))
-                .collect();
-            (key.clone(), handle(root(&members), members.len()))
+            let ids: Vec<u64> = ids.iter().copied().collect();
+            (key.clone(), posting_model::term_value(&ids))
         })
         .collect();
     let pair = |entries: &BTreeMap<Vec<u8>, Vec<u8>>| (root(entries), entries.len() as u64);
@@ -312,9 +318,9 @@ fn model_roots(model: &StateModel) -> Roots {
         .collect();
     let catalog = (root(&catalog), catalog.len() as u64);
     let host = (root(&host), host.len() as u64);
-    // StateHeader: format 2 ‖ catalog root ‖ catalog len ‖ next namespace
+    // StateHeader: format 3 ‖ catalog root ‖ catalog len ‖ next namespace
     // ‖ pricing (id ‖ 31 ‖ 31 weights) ‖ host root ‖ host len.
-    let mut header = 2u32.to_be_bytes().to_vec();
+    let mut header = 3u32.to_be_bytes().to_vec();
     header.extend(handle(catalog.0, catalog.1 as usize));
     header.extend(model.next_namespace.to_be_bytes());
     header.extend(model.pricing.0.to_be_bytes());
@@ -957,4 +963,92 @@ fn the_root_changes_with_every_logical_field_and_matches_the_model() {
     // The base snapshot kept its root through all the discarded branches.
     assert_eq!(engine.head_snapshot().state_root(), base.state_root());
     check(&base, &base_model, "base after the variants");
+}
+
+/// Postings of every form against the hand-built model: direct, chunked in
+/// one chunk and in several, list and bitmap containers, and each
+/// transition in both directions (seven and eight ids, 1,023 and 1,024 ids
+/// in a chunk, a chunk emptying), through creates, patches and deletes.
+#[test]
+fn postings_of_every_form_match_the_hand_built_model() {
+    let key = |id: u64| id.to_be_bytes().to_vec();
+    let set = |value: &str| vec![("c", C::attr(text(value)))];
+    // 16,400 records, so ids reach chunk 1 (16,384 and up): `c` is "a" for
+    // ids 1 to 1,100 (a bitmap in chunk 0) and 16,385 to 16,400 (a list in
+    // chunk 1), "x" for eight ids (one list), "y" for seven (direct), "z"
+    // for the other multiples of 500 (a list in each chunk: 32 multiples,
+    // four of them taken by "a", "x" and "y"), and a field otherwise.
+    let initial = |id: u64| -> Vec<(&'static str, C)> {
+        match id {
+            1..=1_100 | 16_385..=16_400 => set("a"),
+            2_000..=2_007 => set("x"),
+            3_000..=3_006 => set("y"),
+            _ if id.is_multiple_of(500) => set("z"),
+            _ => vec![("c", C::field(V::U64(id)))],
+        }
+    };
+    let mut engine = Engine::new(PriceSchedule::uniform(1, 1));
+    let mut model = StateModel::new((1, 1));
+    let mut ops = vec![Op::CreateNamespace("alpha")];
+    ops.extend((1..=16_400).map(|id| Op::Create(1, key(id), initial(id))));
+    produce(&mut engine, &mut model, &one(ops), "block 1");
+    let sizes = |model: &StateModel| -> BTreeMap<String, usize> {
+        ["a", "x", "y", "z"]
+            .into_iter()
+            .map(|value| {
+                let term = term_key("c", 2, Some(&term_bytes(&text(value))));
+                let ids = model_postings(&model.namespaces[&1])
+                    .get(&term)
+                    .map_or(0, BTreeSet::len);
+                (value.to_owned(), ids)
+            })
+            .collect()
+    };
+    assert_eq!(
+        sizes(&model),
+        BTreeMap::from([
+            ("a".into(), 1_116),
+            ("x".into(), 8),
+            ("y".into(), 7),
+            ("z".into(), 28)
+        ])
+    );
+    // Back over every threshold: chunk 0 of "a" falls to 1,023 ids (a
+    // list), its chunk 1 empties, "x" falls to seven ids (direct) and "y"
+    // rises to eight (chunked).
+    let mut ops: Vec<Op> = (1..=77).map(|id| Op::DeleteRecord(1, key(id))).collect();
+    ops.extend((16_385..=16_400).map(|id| Op::DeleteRecord(1, key(id))));
+    ops.push(Op::DeleteRecord(1, key(2_007)));
+    ops.push(Op::Patch(1, key(3_100), set("y"), vec![]));
+    produce(&mut engine, &mut model, &one(ops), "block 2");
+    assert_eq!(
+        sizes(&model),
+        BTreeMap::from([
+            ("a".into(), 1_023),
+            ("x".into(), 7),
+            ("y".into(), 8),
+            ("z".into(), 28)
+        ])
+    );
+    // And forward again: chunk 0 of "a" back to a bitmap, chunk 1 back,
+    // "x" chunked and "y" direct, in one transaction and rolled back once.
+    let ops = vec![
+        Op::Patch(1, key(1_101), set("a"), vec![]),
+        Op::Patch(1, key(16_384), set("a"), vec![]),
+        Op::Patch(1, key(2_008), set("x"), vec![]),
+        Op::Patch(1, key(3_100), set("z"), vec![]),
+    ];
+    let block = Block {
+        transactions: vec![(ops.clone(), true), (ops, false)],
+    };
+    produce(&mut engine, &mut model, &block, "block 3");
+    assert_eq!(
+        sizes(&model),
+        BTreeMap::from([
+            ("a".into(), 1_025),
+            ("x".into(), 8),
+            ("y".into(), 7),
+            ("z".into(), 29)
+        ])
+    );
 }

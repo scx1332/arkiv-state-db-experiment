@@ -5,7 +5,8 @@ Measured in the night of 2026-11-27 on rogue-one, on copies of the Kenobi state 
 window, 2 s blocks). A node at this size writes about 14 MiB to disk per
 block, about 590 GiB a day, while its state changes by a few KiB per block
 and the file does not grow. This page records what was tried against it,
-what each option costs, and what was chosen.
+what each option costs, and what was chosen. The measurement was repeated
+on [state layout 3](#state-layout-3-at-kenobis-size) on 2026-11-30.
 
 ## Result
 
@@ -307,6 +308,158 @@ has changed.
 The third row of the first table (4 KiB pieces instead of whole regions)
 needs a new layout of the table and was not tried.
 
+## State layout 3 at Kenobi's size
+
+Measured on 2026-11-30 on rogue-one, with main at `30796ab`.
+
+- **Layout 3:** a rehearsal of Kenobi's genesis, built from the same
+  Sourcify stream (16,767,511 records) with its own run ID and a throwaway
+  proposer, so it is not a chain. A producer ran on it on loopback, and a
+  full node installed from a snapshot of it synced its blocks.
+- **Layout 2, measured again the same day:** the snapshot of Kenobi at
+  block 167,734, installed with 0.1.0-alpha.11 and synced over 20,000 real
+  Kenobi blocks from the mirror's public endpoint.
+- **Traffic.** Kenobi's blocks could not be replayed on the rehearsal (it is
+  another chain), so its traffic was imitated: transactions that create
+  contract records with the attributes of real ones, read from the dataset,
+  each usually followed by a record with one indexed hash and 4.5 KiB of
+  content (`scripts/soak/mirror.ts`). Kenobi's own traffic is sparse: in
+  the measured windows one block in 17 to 47 is not empty and holds 2.2 to
+  3.5 records of about 9 KiB each; over the chain's life it is 0.17 records
+  per block.
+
+### Building and starting
+
+| | Layout 2 | Layout 3 |
+| --- | ---: | ---: |
+| `genesis stream-build` | 5 h 47 min | 2 h 38 min |
+| Of it, building the indexes | 4 h 14 min | 1 h 12 min |
+| Peak memory of the build | 395 MiB | 389 MiB |
+| State file | 106 GiB | 82.3 GiB |
+| Stored objects | 138.6 million | 24.6 million |
+| redb regions | 27 | 21 |
+| First start of the producer, until it serves | about 1.5 h | 50 min |
+| `snapshot create`, `snapshot install` | 135 s, 131 s | 124 s, 112 s |
+
+The layout-2 file is the snapshot's, after 167,734 blocks; the layout-3
+file is the one the build left. The first start adopts the built state:
+its verification walk took 5.9 minutes and the collector's first count
+17.6 minutes (24,595,126 objects, 48.6 GiB); the rest is four passes over
+the 42 GiB stream. The full node on layout 3 reached the producer's head
+with the same block hash and state root.
+
+### What a block writes to the state file
+
+From a system-call trace of a full node while it syncs
+(`scripts/state-write-trace.py`). A page is counted once between two syncs
+of the file: redb writes a saved allocator page up to three times within one
+commit and reuses pages across the 63 non-durable commits between two
+durable ones, so the bytes in write calls are 2.3 to 2.7 times these.
+
+| | Layout 2 | Layout 3 |
+| --- | ---: | ---: |
+| Saved allocator state per durable commit | 13.25 MiB | 10.25 MiB |
+| The same per block, at one durable commit in 64 | 0.21 MiB | 0.16 MiB |
+| Tree pages per record, at Kenobi's rate | 2.5 MiB (1.8 to 3.4 in seven windows) | 2.7 MiB |
+| Tree pages per block that is not empty | 7.1 MiB (2.8 records) | 8.6 MiB (3.2 records) |
+| Tree pages per record, 1.8 records in every block | not measured | 2.4 MiB |
+| Tree objects written per record | 101 to 124 (25 to 29 KiB) | 126 (49 KiB) |
+| Pages per tree object written | 21 to 26 KiB | 20 to 22 KiB |
+
+- **A record costs the same to write in both layouts**, about 2.5 MiB of
+  pages, half when it is written and half when its predecessors are
+  collected 256 blocks later (layout 3 at Kenobi's rate: 4.3 MiB per
+  transaction when written, 4.4 MiB when collected; a window with
+  collection only wrote as much as the inserts had).
+- **Why layout 3 does not help here.** At this size it writes as many tree
+  objects per record as layout 2: about six per index entry in both, by the
+  counts above. The maps are deep (582 million posting entries in the
+  dataset), an update rewrites one node per level, and most levels are
+  branch nodes, which layout 3 kept. Buckets replaced the leaves: 82% fewer
+  objects are stored, but a path lost only its last node or two. In the
+  load benchmark, at 136,000 records, paths are short and the same change
+  halves the objects per block.
+- **What sets the cost** is the store, not the layout: each object written
+  costs 20 to 26 KiB of pages, five or six pages, whatever its size.
+  Objects are keyed by their hash, so each lands on a page of its own and
+  dirties the branch page above it, when written and again when deleted
+  ([load benchmark](golem-db-load-benchmark.md#what-a-commit-writes)).
+- **The records differ.** The imitated ones are 56% to 59% contracts,
+  Kenobi's 41%, so they carry about a fifth more index entries each (18
+  against 15, estimated from the attribute lists). Per index entry layout 3
+  may write a tenth less; that is within the spread of the layout-2 windows.
+  The imitated records also belong to a new owner and expire, where the
+  mirror's belong to the dataset's owner and are permanent.
+
+### The node as a whole
+
+Bytes from `/proc/PID/io`, as in the rest of this page.
+
+| Full node syncing | Layout 2 | Layout 3 |
+| --- | ---: | ---: |
+| Records per block in the window | 0.047 to 0.21 | 0.046 |
+| Written per block | 0.64 to 0.87 MiB | 0.50 MiB |
+| At 0.047 records per block: allocator state, tree pages, history (trace) | 0.21, 0.16, 0.28 MiB | 0.17, 0.13, 0.14 MiB |
+| State commit, mean, under the trace | 7.2 ms | 5.1 ms |
+| Blocks per second, under the trace | 44 | 58 |
+
+The history figures are not comparable: Kenobi's `history.redb` was
+0.84 GiB, the rehearsal's 36 MiB. With the same history the two layouts
+differ by the allocator state, 0.05 MiB per block.
+
+| Producer on layout 3, at 2 s blocks | Written per block | State commit, mean |
+| --- | ---: | ---: |
+| Empty blocks (300) | 0.25 MiB | 1.8 ms |
+| Kenobi's rate: 3.4 records every 59 blocks (1,600 blocks) | 0.43 MiB | 2.6 ms |
+| 1.8 records in every block (900 blocks) | 5.5 MiB | 134 ms |
+
+At the head a durable commit comes every 128 s and the kernel writes dirty
+pages in between, so a page can reach the disk more than once: the producer
+wrote about 3 MiB per record by this count. The 134 ms were measured with a
+page cache that the layout-2 install had partly emptied, so they are an
+upper figure. There is no layout-2 producer to compare with: Kenobi's
+proposer key signs only on Kenobi.
+
+For Kenobi this means about the same write volume after the rebuild as
+before: at 0.17 records per block, 0.6 to 0.7 MiB of state per block in
+either layout (26 to 30 GiB a day), plus the history.
+
+### Reads at this size
+
+The same reads on the layout-2 copy (Kenobi's data at block 188,214) and on
+the layout-3 node (the same dataset and 1,750 imitated records), p50 of 20
+after a first pass, through the SDK (`scripts/soak/sourcify-reads.ts`). The
+SDK adds the record kind to every query, so each count is an AND.
+
+| Read | Rows | Layout 2 | Layout 3 |
+| --- | ---: | ---: | ---: |
+| One contract by key | 1 | 0.67 ms | 0.73 ms |
+| Count: `language = Vyper` | 5,800 | 122 ms | 5.1 ms |
+| Count: `language = Vyper AND evmversion = paris` | 315 | 79 ms | 3.2 ms |
+| Count: `compilerversion = 0.8.17… AND match = exact_match` | 72,000 | 1,731 ms | 144 ms |
+| Count: `evmversion = paris AND optimizer = true` | 165,000 | 3,316 ms | 263 ms |
+| Count: `matchid` in a window of 50,000 | 5,500 | 63 ms | 8.0 ms |
+| Count: `language = Vyper AND matchid` in a window of 5,000,000 | 276 | 541 ms | 525 ms |
+| Page of 100: `language = Vyper` | 100 | 4.9 ms | 4.8 ms |
+| Page of 100: `evmversion = paris AND optimizer = true` | 100 | 4.8 ms | 4.7 ms |
+
+Counts over terms are 8 to 25 times faster. The count that combines a term
+with a wide range, the pages of 100 and the single record did not change.
+Two reads fail the same way on both:
+`language = Solidity AND match = match` exhausts the read budget, and a
+count over a `matchid` window of 5,000,000 does not answer within the
+client's 10 s.
+
+### Not covered
+
+- A transaction of ten contracts and their companions (about 75 KiB) was
+  refused by the rehearsal producer with `Execution error`, so there is no
+  phase heavier than 1.8 records per block. Why was not looked into.
+- A kill and replay on layout 3 at this size. The replay does not depend on
+  the layout and has its tests; it was run at this size on layout 2 only.
+- The databases were deleted after the measurements. The scripts, logs and
+  per-commit tables are on the measuring machine (`~/scx1332/l3-rehearsal`).
+
 ## What was added
 
 - `RedbConfig::durable_every`, `RedbConfig::two_phase_commit`,
@@ -351,8 +504,16 @@ Tests:
   history commit per block instead of two would halve the cost, and the
   patch of option 3 would bound it to the regions that change once the file
   is larger than one region.
-- **The 0.44 MiB of data pages per block**, the random page writes per tree
-  node described in the [load benchmark](golem-db-load-benchmark.md).
+- **The pages written per record**, about 2.5 MiB at Kenobi's size in
+  either layout: some five pages for each tree object written
+  ([above](#what-a-block-writes-to-the-state-file)). Two things would
+  lower it, and neither is built. Fewer objects per update: storing two or
+  three levels of branches as one object, a change to the store alone that
+  keeps the tree, the state root and the proofs
+  ([proposal](proposals/2026-11-29-state-layout-3.md#what-is-left)); at
+  this size most of a path is branches, so it should remove a large part
+  of the objects (not measured). Fewer pages per object: objects stored in the order they
+  are written instead of by hash.
 - A producer was tested as local processes and in unit tests, not on a
   chain of Kenobi's size. Kenobi itself was not touched; it is a test
   chain, and its run on 0.1.0-alpha.11 is that test.
@@ -368,3 +529,9 @@ to `try_save_allocator_state` and is not in the repository; the prototype
 of option 3 is (`docs/proposals/redb-changed-regions.patch`; build the
 node with `--config 'patch.crates-io.redb.path="<patched redb 4.3.0>"'`).
 The raw results are on the measuring machine (`~/scx1332/wv-test/out`).
+
+The layout-3 section used, besides that script's method:
+`scripts/state-write-trace.py` on an `strace` of the node for the bytes per
+durable commit, `scripts/soak/mirror.ts` for the imitated traffic (it sends
+transactions: a test node only) and `scripts/soak/sourcify-reads.ts` for
+the reads.

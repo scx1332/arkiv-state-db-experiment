@@ -452,9 +452,12 @@ The 10,000 fill blocks (170,000 records), durable every 64:
   to 8 times faster, with layout 3 only the 50% range and the term-and-range
   query gain (1.6 and 2.9 times).
 
-Not measured again on layout 3: the store's page writes per object
-([what a commit writes](#what-a-commit-writes)), and the write volume of
-the node at Kenobi's size.
+The write volume of a node at Kenobi's size was measured on layout 3 the
+same day ([state write volume](state-write-volume.md#state-layout-3-at-kenobis-size)):
+it does not change. At 16.8 million records both layouts write about six
+tree objects per index entry, and the store spends five or six pages on
+each ([what a commit writes](#what-a-commit-writes)). The halved object
+count above belongs to this benchmark's size, where paths are short.
 
 ## The longer run, as far as it went
 

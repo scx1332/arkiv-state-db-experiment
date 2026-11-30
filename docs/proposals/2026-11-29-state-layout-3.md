@@ -1,7 +1,7 @@
 # Proposal: state layout 3, leaf buckets and chunked postings
 
-Status: accepted 2026-11-29; built 2026-11-30 (plan steps 1 to 4), not yet
-measured under load or released. Decided by the user on 2026-11-29: the
+Status: accepted 2026-11-29; built and measured 2026-11-30 (plan steps 1
+to 5), not released. Decided by the user on 2026-11-29: the
 two changes are made together, as one new state layout; both chains (the
 mirror and its follower) start again from scratch on a new version, and
 compatibility with layout 2 is not needed. This reverses "no bitmap
@@ -18,8 +18,14 @@ postings for now" (2026-11-27,
 - **Load benchmark** (2026-11-30): blocks take 38% to 44% less time than
   under layout 2, and wide range queries are at golem-db's level
   ([results](../golem-db-load-benchmark.md#state-layout-3)).
-- **Not done yet:** the write-volume run at Kenobi's size (the rest of step
-  5), and the release (step 6).
+- **At Kenobi's size** (2026-11-30, a rehearsal build of its genesis): the
+  build takes 2 h 38 min instead of 5 h 47 min, the state file is 82 GiB
+  instead of 106 GiB, counts over terms are 8 to 25 times faster. **The
+  write volume does not change:** a record costs about 2.5 MiB of pages in
+  either layout, because at that size both write about six tree objects
+  per index entry and the store spends five or six pages on each
+  ([results](../state-write-volume.md#state-layout-3-at-kenobis-size)).
+- **Not done yet:** the release (step 6).
 - The text below is the proposal as accepted, corrected where building it
   showed it wrong; [Changes made while building](#changes-made-while-building)
   lists the corrections.
@@ -308,6 +314,11 @@ tree needs several levels whatever the bottom looks like. Storing two or
 three levels of branches as one object removes most of these. That is a
 change to the store alone: the tree, the state root and the proofs stay as
 they are, so it can follow later without another rebuild.
+
+At Kenobi's size this matters more than at the benchmark's. With 16.8
+million records a path is mostly branches, and layout 3 writes about six
+objects per index entry, as layout 2 did
+([measured 2026-11-30](../state-write-volume.md#what-a-block-writes-to-the-state-file)).
 
 ## Changes made while building
 

@@ -42,8 +42,15 @@
     every 64: 189 s instead of 303 s, golem-db 128 s), 38% to 52% fewer
     bytes are written, an AND of two large terms takes 9 ms instead of 59
     ms, and a range over 10% of the records 7 ms instead of 203 ms
-    (golem-db: 27 ms). The write-volume run at Kenobi's size has not been
-    repeated yet.
+    (golem-db: 27 ms).
+  - At Kenobi's size (16.8 million records, a rehearsal build of its
+    genesis, [state write volume](docs/state-write-volume.md#state-layout-3-at-kenobis-size)):
+    the genesis build takes 2 h 38 min instead of 5 h 47 min, the state
+    file is 82 GiB instead of 106 GiB, a producer's first start 50 minutes
+    instead of about 1.5 hours, and counts over terms are 8 to 25 times
+    faster. The write volume does not change: a record costs about 2.5 MiB
+    of pages in either layout, because at that size both write about six
+    tree objects per index entry.
   - `scripts/state-layout-3-vectors.py` is a second implementation of the
     encoding; tests pin its map roots and posting values.
   - The default `prepare_visits` is 1,700,000 (was 1,000,000).

@@ -6,13 +6,10 @@
 # the test suites that are written against golem-db's API, points them at
 # that crate by renaming one dependency, and checks their results.
 #
-#   ci.sh setup <golem-db-ref> [<harness-ref>]
+#   ci.sh setup <golem-db-ref>
 #       Check out golem-db at <golem-db-ref> (a full commit SHA or a branch)
 #       into work/golemdb, for its crates/conformance, and point that crate
-#       at golem-api. With <harness-ref>, also check out
-#       golem-db-conformance-testing into work/harness, apply
-#       external-harness.patch and point its two crates at golem-api. Fails
-#       clearly when a step no longer applies.
+#       at golem-api. Fails clearly when a step no longer applies.
 #   ci.sh track <golem-db-ref>
 #       Rewrite golem-api/Cargo.toml to build against golem-db at
 #       <golem-db-ref> instead of the pinned revision. For runs that follow
@@ -24,14 +21,6 @@
 #       golem-db's crates/conformance: on golem-db's own engine through
 #       golem-api (nothing may fail), then on the arkiv engine, checked
 #       against expected-failures/in-repo.txt.
-#   ci.sh external
-#       The external harness's conformance crate, spec suite and SQLite
-#       oracle: on golem-db's engine (expected-failures/external-golemdb.txt)
-#       and on the arkiv engine (expected-failures/external.txt).
-#   ci.sh smoke
-#       The external harness's load tool on small scenarios, on golem-db and
-#       on both arkiv backends. Only the exit status matters; this is not a
-#       benchmark.
 #   ci.sh setup-bench <golem-db-ref>
 #       Check out golem-db at <golem-db-ref>, one that has crates/bench (the
 #       load benchmarks of golem-db pull request 182), into work/bench, apply
@@ -47,6 +36,11 @@
 #
 # CONFORMANCE_COUNTS=any skips the comparison of how many tests ran and were
 # ignored (for runs that follow upstream branches, where tests are added).
+#
+# Until 2026-11-30 the kit also ran the external harness
+# (golem-db-conformance-testing: a spec suite, an SQLite oracle and a load
+# tool). Upstream moved its conformance tests into golem-db and that
+# repository is gone; README.md has the last results.
 set -euo pipefail
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,20 +49,14 @@ API="$REPO/golem-api"
 # Checkouts and build output, ignored by git.
 WORK="$KIT/work"
 GOLEM_DB_URL=https://github.com/Arkiv-Network/golemdb.git
-HARNESS_URL=https://github.com/golemfactory/golem-db-conformance-testing.git
 export CARGO_TARGET_DIR="$WORK/target"
 
 # Tests run and ignored at the pinned revisions (.github/workflows/golem-conformance.yml).
 IN_REPO_RUN=100
 IN_REPO_IGNORED=8
-EXTERNAL_RUN=186 # 184 spec, 2 oracle
-EXTERNAL_IGNORED=15
 if [ "${CONFORMANCE_COUNTS:-pinned}" = any ]; then
-    IN_REPO_RUN=any IN_REPO_IGNORED=any EXTERNAL_RUN=any EXTERNAL_IGNORED=any
+    IN_REPO_RUN=any IN_REPO_IGNORED=any
 fi
-
-SMOKE_SCENARIOS=(scenarios/block-size/2-blocks-of-100.toml scenarios/commit-growth.toml "$KIT/scenarios-scaled/queries-small.toml")
-SMOKE_BACKENDS=(golemdb arkiv arkiv-memory)
 
 die() {
     echo "::error::$*" >&2
@@ -98,28 +86,14 @@ need() { # <dir> <what>
 }
 
 setup() {
-    local golem_ref="$1" harness_ref="${2:-}"
+    local golem_ref="$1"
     mkdir -p "$WORK"
     checkout "$WORK/golemdb" "$GOLEM_DB_URL" "$golem_ref"
     echo "golem-db: $(git -C "$WORK/golemdb" log -1 --format='%H %s')"
     if [ -f "$WORK/golemdb/crates/conformance/Cargo.toml" ]; then
         use_kit_crate "$WORK/golemdb/crates/conformance/Cargo.toml" "golemdb-api.workspace = true"
     else
-        echo "golem-db $golem_ref has no crates/conformance: only 'kit', 'external' and 'smoke' apply"
-    fi
-
-    rm -rf "$WORK/harness"
-    if [ -n "$harness_ref" ]; then
-        checkout "$WORK/harness" "$HARNESS_URL" "$harness_ref"
-        echo "harness:  $(git -C "$WORK/harness" log -1 --format='%H %s')"
-        git -C "$WORK/harness" apply --check "$KIT/external-harness.patch" ||
-            die "conformance/golem-db/external-harness.patch no longer applies to harness $harness_ref; the kit must be ported"
-        git -C "$WORK/harness" apply "$KIT/external-harness.patch"
-        local crate
-        for crate in conformance harness; do
-            use_kit_crate "$WORK/harness/crates/$crate/Cargo.toml" \
-                'golemdb-api = { path = "../../golem-db/crates/api" }'
-        done
+        echo "golem-db $golem_ref has no crates/conformance: only 'kit' applies"
     fi
 }
 
@@ -167,35 +141,6 @@ in_repo() {
     check "golem-db crates/conformance on arkiv" arkiv in-repo.txt \
         "$IN_REPO_RUN" "$IN_REPO_IGNORED" -- "${test[@]}" || status=1
     return "$status"
-}
-
-external() {
-    need "$WORK/harness" "the external harness checkout"
-    cd "$WORK/harness"
-    local test=(cargo test -p golemdb-conformance --no-fail-fast)
-    "${test[@]}" --no-run
-    local status=0
-    check "external harness on golem-db (control)" golemdb external-golemdb.txt \
-        "$EXTERNAL_RUN" "$EXTERNAL_IGNORED" -- "${test[@]}" || status=1
-    check "external harness on arkiv" arkiv external.txt \
-        "$EXTERNAL_RUN" "$EXTERNAL_IGNORED" -- "${test[@]}" || status=1
-    return "$status"
-}
-
-smoke() {
-    need "$WORK/harness" "the external harness checkout"
-    cd "$WORK/harness"
-    cargo build --release -p golemdb-harness
-    local db_dir backend scenario
-    db_dir="$(mktemp -d)"
-    for backend in "${SMOKE_BACKENDS[@]}"; do
-        for scenario in "${SMOKE_SCENARIOS[@]}"; do
-            echo "::group::$backend $scenario"
-            GOLEMDB_BACKEND="$backend" GOLEMDB_DB_DIR="$db_dir" cargo load "$scenario"
-            echo "::endgroup::"
-        done
-    done
-    rm -rf "$db_dir"
 }
 
 # The golem-db revision golem-api builds against.
@@ -263,15 +208,14 @@ bench_smoke() {
 }
 
 usage() {
-    echo "usage: $0 setup <golem-db-ref> [<harness-ref>] | track <golem-db-ref> | kit | in-repo | external | smoke | setup-bench <golem-db-ref> | bench-smoke | bench <scenario> <backend> <out-dir> <db-dir>" >&2
+    echo "usage: $0 setup <golem-db-ref> | track <golem-db-ref> | kit | in-repo | setup-bench <golem-db-ref> | bench-smoke | bench <scenario> <backend> <out-dir> <db-dir>" >&2
     exit 2
 }
 
 case "${1:-}" in
     setup)
-        shift
-        [ $# = 1 ] || [ $# = 2 ] || usage
-        setup "$@"
+        [ $# = 2 ] || usage
+        setup "$2"
         ;;
     track)
         [ $# = 2 ] || usage
@@ -279,8 +223,6 @@ case "${1:-}" in
         ;;
     kit) kit ;;
     in-repo) in_repo ;;
-    external) external ;;
-    smoke) smoke ;;
     setup-bench)
         [ $# = 2 ] || usage
         setup_bench "$2"

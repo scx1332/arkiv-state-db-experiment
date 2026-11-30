@@ -28,8 +28,6 @@ env:
   # crates/conformance. golem-api/Cargo.toml pins the golem-db it builds
   # against, f6dae1d. Bump both together (conformance/golem-db/README.md).
   GOLEM_DB_REV: ef6269afc03acd1b6eec5e53506216446663eca0
-  # golem-db-conformance-testing, branch develop.
-  HARNESS_REV: a1b6b6b6b7b6f6c5af3578df4d2e647fc443520c
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -54,19 +52,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: golem-api -> ../conformance/golem-db/work/target
-          key: pinned-${{ env.GOLEM_DB_REV }}-${{ env.HARNESS_REV }}
+          key: pinned-${{ env.GOLEM_DB_REV }}
 
       - name: Fetch the suites
-        run: conformance/golem-db/ci.sh setup "$GOLEM_DB_REV" "$HARNESS_REV"
+        run: conformance/golem-db/ci.sh setup "$GOLEM_DB_REV"
 
       - name: golem-api (rustfmt, clippy, its own tests)
         run: conformance/golem-db/ci.sh kit
 
       - name: golem-db crates/conformance (gated by expected-failures/in-repo.txt)
         run: conformance/golem-db/ci.sh in-repo
-
-      - name: External harness, spec suite and oracle (gated by expected-failures/external.txt)
-        run: conformance/golem-db/ci.sh external
-
-      - name: Load tool smoke run (golemdb, arkiv, arkiv-memory)
-        run: conformance/golem-db/ci.sh smoke

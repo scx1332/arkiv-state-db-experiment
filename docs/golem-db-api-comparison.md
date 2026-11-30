@@ -33,7 +33,11 @@ What the owner decided, and what the crate does:
   golem-db `main`'s semantics
   ([design](../golem-api/README.md#immutable-data)).
 
-Results at the pinned revisions (run through `conformance/golem-db/ci.sh`):
+Results at the pinned revisions (run through `conformance/golem-db/ci.sh`).
+The external harness was retired on 2026-11-30: upstream moved its
+conformance tests into golem-db and the harness's repository is no longer
+reachable, so its rows are the last results, not something CI still runs
+([kit README](../conformance/golem-db/README.md#the-external-harness-retired)):
 
 | Suite | golem-db `main`, through the crate | Our engine, scratch adapter | Our engine, `golem-api` |
 | --- | --- | --- | --- |

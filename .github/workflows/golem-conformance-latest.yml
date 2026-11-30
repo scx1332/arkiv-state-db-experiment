@@ -1,11 +1,11 @@
 name: golem-db conformance (latest upstream)
 
 # The same checks as golem-conformance.yml, against what upstream has now:
-# golem-db main, the tip of its conformance pull-request stack, and the
-# external harness's default branch. Not a gate for this repository's
-# commits, so it is a workflow of its own: when upstream moves in a way the
-# kit does not follow, this run is red. Nothing here is allowed to fail
-# quietly. conformance/golem-db/README.md says what to do then.
+# golem-db main and the tip of its conformance pull-request stack. Not a
+# gate for this repository's commits, so it is a workflow of its own: when
+# upstream moves in a way the kit does not follow, this run is red. Nothing
+# here is allowed to fail quietly. conformance/golem-db/README.md says what
+# to do then.
 
 on:
   workflow_dispatch:
@@ -35,19 +35,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # golem-db main with the external harness's default branch.
+          # golem-api against golem-db main, and the conformance crate once
+          # main has it.
           - name: golem-db main
             golem-db: main
-            harness: HEAD
           # The conformance crate while it is still a pull-request stack.
           # When the stack merges this branch goes away and the fetch fails:
           # move the in-repo suite to the entry above.
           - name: golem-db conformance stack
             golem-db: ev/conformance-errors
-            harness: ""
     env:
       GOLEM_DB_REF: ${{ matrix.golem-db }}
-      HARNESS_REF: ${{ matrix.harness }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -71,12 +69,7 @@ jobs:
         run: conformance/golem-db/ci.sh track "$GOLEM_DB_REF"
 
       - name: Fetch the suites
-        run: |
-          if [ -n "$HARNESS_REF" ]; then
-            conformance/golem-db/ci.sh setup "$GOLEM_DB_REF" "$HARNESS_REF"
-          else
-            conformance/golem-db/ci.sh setup "$GOLEM_DB_REF"
-          fi
+        run: conformance/golem-db/ci.sh setup "$GOLEM_DB_REF"
 
       - name: golem-api (rustfmt, clippy, its own tests)
         run: conformance/golem-db/ci.sh kit
@@ -88,11 +81,3 @@ jobs:
           else
             echo "::notice::golem-db $GOLEM_DB_REF has no crates/conformance yet"
           fi
-
-      - name: External harness, spec suite and oracle
-        if: ${{ matrix.harness != '' }}
-        run: conformance/golem-db/ci.sh external
-
-      - name: Load tool smoke run (golemdb, arkiv, arkiv-memory)
-        if: ${{ matrix.harness != '' }}
-        run: conformance/golem-db/ci.sh smoke

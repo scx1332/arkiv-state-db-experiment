@@ -12,7 +12,8 @@
 > that time.
 
 This report checks our engine against
-[golemfactory/golem-db-conformance-testing](https://github.com/golemfactory/golem-db-conformance-testing).
+`golemfactory/golem-db-conformance-testing` (no longer reachable since
+2026-11-30).
 That repository is a load harness written against golem-db's public
 `golemdb-api` crate. We use golem-db `57c48ca`: `feature/golem-db-api`
 rebased onto golem-db `main` `9dfd120`, which adds the one-pass trie update

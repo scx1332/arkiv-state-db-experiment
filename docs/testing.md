@@ -38,10 +38,11 @@ scripts under `scripts/` are not run.
 [`golem-api`](../golem-api/README.md) (golem-db's API on our engine, a crate
 outside the node's workspace) and runs the
 [golem-db conformance kit](../conformance/golem-db/README.md#ci) at the
-revisions pinned in the workflow: the crate's own tests, golem-db's
-conformance crate and the external harness's, each compared with a list of
-expected failures in `conformance/golem-db/expected-failures/`, and a smoke
-run of the load tool on each backend. An unexpected failure and an
+revisions pinned in the workflow: the crate's own tests and golem-db's
+conformance crate, compared with a list of expected failures in
+`conformance/golem-db/expected-failures/`. (The external harness that ran
+here too was retired on 2026-11-30, when upstream moved its conformance
+tests into golem-db.) An unexpected failure and an
 unexpected pass both fail it. `golem-conformance-latest.yml` repeats this
 weekly against upstream's current branches, as a workflow of its own so that
 a failure shows. Results are in the

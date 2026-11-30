@@ -32,8 +32,9 @@ echo "BENCH_WORK=$BENCH_WORK $REPO/scripts/bench-compare.sh --all \
 Environment: `BENCH_WORK` is required and names the work directory (exports,
 builds, databases and results). `BENCH_REPO` is the repository the revisions
 are taken from (default: the checkout the script is in). `BENCH_CONF_SEED`
-optionally names a local clone of `golem-db-conformance-testing` to copy
-instead of cloning. `GITHUB_TOKEN`, if set, is used only when an anonymous
+names a local clone of `golem-db-conformance-testing` to copy instead of
+cloning; since 2026-11-30 it is needed, because that repository is no longer
+reachable (upstream moved its conformance tests into golem-db). `GITHUB_TOKEN`, if set, is used only when an anonymous
 fetch fails.
 
 Options: `--all` (default) | `--quick` | `--scenarios LIST`

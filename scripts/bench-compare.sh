@@ -16,8 +16,9 @@
 #   BENCH_WORK       required: work directory (exports, builds, databases,
 #                    results); needs tens of GiB on a real disk, not tmpfs
 #   BENCH_REPO       repository to take revisions from (default: this checkout)
-#   BENCH_CONF_SEED  optional local clone of golem-db-conformance-testing to
-#                    copy instead of cloning
+#   BENCH_CONF_SEED  local clone of golem-db-conformance-testing to copy
+#                    instead of cloning (needed since 2026-11-30: the
+#                    repository is no longer reachable)
 #   GITHUB_TOKEN     optional; used only if an anonymous fetch fails
 #
 # Exit codes: 0 all runs succeeded; 1 some runs failed (summary still

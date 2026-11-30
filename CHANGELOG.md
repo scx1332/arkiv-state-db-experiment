@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Conformance kit: the external harness (`golem-db-conformance-testing`) is
+  retired. Upstream moved its conformance tests into golem-db and the
+  repository stopped being reachable on 2026-11-30, which failed the gating
+  workflow at "Fetch the suites". `ci.sh external` and `ci.sh smoke`,
+  `external-harness.patch` and the two expected-failure lists are removed;
+  both workflows run `golem-api`'s own checks and golem-db's
+  `crates/conformance` (100 tests run, 94 pass on our engine, 6 expected
+  failures), as before. The harness's 186 tests (178 passed on our engine)
+  and its load-tool smoke run no longer run; its last results are in the
+  kit's README.
 - Fixed: `GET /signed/v1/status` answered `429 {"error":"ServerBusy"}` while
   a block import held the node lock for more than a second, and a follower
   that catches up imports block after block. Seen on the Kenobi follower

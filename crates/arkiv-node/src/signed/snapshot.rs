@@ -455,9 +455,8 @@ pub struct Stopped {
 impl Stopped {
     /// Opens `dir/node.redb` and `dir/history.redb`. With `expected` the
     /// stored genesis must be that one; without, the stored one is used, as
-    /// a producer does on restart. Refuses a directory a node runs on, one
-    /// without a head, and files from before the height index (start the
-    /// node once, or run `state migrate-records`).
+    /// a producer does on restart. Refuses a directory a node runs on and
+    /// one without a head.
     pub fn open(dir: &Path, expected: Option<&SignedGenesis>) -> Result<Self> {
         let state = open_store(&dir.join(DATABASE_FILES[0]))?;
         let history_store = open_store(&dir.join(DATABASE_FILES[1]))?;
@@ -465,16 +464,6 @@ impl Stopped {
             return Err(refuse(
                 ErrorCode::InvalidRequest,
                 format_args!("{}: the node database has no head", dir.display()),
-            ));
-        }
-        if super::migrate::needs_migration(history_store.as_ref())? {
-            return Err(refuse(
-                ErrorCode::InvalidRequest,
-                format_args!(
-                    "{}: files from before the height index; run `arkiv-proposer state \
-                     migrate-records --run-dir DIR` first",
-                    dir.display()
-                ),
             ));
         }
         let genesis = match expected {

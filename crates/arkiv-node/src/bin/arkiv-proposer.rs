@@ -751,16 +751,6 @@ fn state_command() -> Result<()> {
     if sub == "migrate" {
         return migrate_state(&run_dir, &flags);
     }
-    if sub == "migrate-records" {
-        let state = RedbStore::open(&path, RedbConfig::default())?;
-        let history = RedbStore::open(run_dir.join("history.redb"), RedbConfig::default())?;
-        let started = std::time::Instant::now();
-        let report = arkiv_node::signed::migrate::migrate_records(&state, &history)?;
-        let mut out = serde_json::json!(report);
-        out["seconds"] = serde_json::json!(started.elapsed().as_secs_f64());
-        println!("{out}");
-        return Ok(());
-    }
     if flags.contains_key("--state-retention") {
         return Err(ErrorCode::InvalidRequest.into());
     }
@@ -819,8 +809,8 @@ fn state_command() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "state gc-enable|gc-status|gc-verify|table-stats|migrate-records \
-                 --run-dir DIR | state migrate --run-dir DIR --state-retention N"
+                "state gc-enable|gc-status|gc-verify|table-stats --run-dir DIR | \
+                 state migrate --run-dir DIR --state-retention N"
             );
             return Err(ErrorCode::InvalidRequest.into());
         }
@@ -981,25 +971,6 @@ async fn snapshot_command() -> Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-/// Writes the indexes that record expiry needs into files written before
-/// it (`arkiv_node::signed::migrate`), once, before the node opens them.
-fn migrate_records_if_needed(state: &RedbStore, history: &RedbStore) -> Result<()> {
-    if state.head()?.is_none() || !arkiv_node::signed::migrate::needs_migration(history)? {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let report = arkiv_node::signed::migrate::migrate_records(state, history)?;
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "event": "records_migrated",
-            "report": report,
-            "seconds": started.elapsed().as_secs_f64(),
-        })
-    );
     Ok(())
 }
 
@@ -1201,8 +1172,7 @@ fn help() {
         "--request-id 0xHEX64 --to 0xADDRESS --amount-wei DECIMAL --out FILE [--gas-limit ",
         "21000]\n",
         "arkiv-proposer submit --peer URL --transaction-file FILE\n",
-        "arkiv-proposer state gc-enable|gc-status|gc-verify|table-stats|migrate-records ",
-        "--run-dir DIR ",
+        "arkiv-proposer state gc-enable|gc-status|gc-verify|table-stats --run-dir DIR ",
         "(node stopped)\n",
         "arkiv-proposer state migrate --run-dir DIR --state-retention N (node stopped)\n",
         "arkiv-proposer snapshot create --run-dir DIR --out SNAPSHOT [--no-pin | --keep-pin] ",
@@ -1218,7 +1188,7 @@ fn help() {
         "The private listener uses ARKIV_PROPOSER_TOKEN (at least 32 bytes). A full node ",
         "syncs up to 64 blocks per poll from its peer's public GET /signed/v1/blocks and ",
         "needs no token; with --replication-peer it fetches each body from that private ",
-        "listener with the token instead (peers older than 0.1.0-alpha.8). A peer is ",
+        "listener with the token instead. A peer is ",
         "https://HOST[/PREFIX], or http:// to loopback; --allow-http-peers true accepts ",
         "http:// to any host (headers and blocks are verified either way; a replication ",
         "token would cross the network in clear text). ",
@@ -1240,8 +1210,8 @@ fn help() {
         "always been an archive stays one. A pruned floor never moves back. A window node that creates or ",
         "adopts its state turns on garbage collection in node.redb: objects no snapshot ",
         "from the floor up (or open reader) reaches are deleted inside block commits, so ",
-        "the file stays bounded. An older state file keeps everything until `state ",
-        "gc-enable` counts it offline. ",
+        "the file stays bounded. An archive given a window later keeps everything until ",
+        "`state gc-enable` counts it offline. ",
         "A window node also expires its per-height records with the state (feeds, ",
         "blocks, receipts, request inclusions, transaction and block hash lookups): ",
         "below the record floor they answer HistoryPruned (hash lookups: null), and ",
@@ -1252,18 +1222,14 @@ fn help() {
         "from genesis and transactions by block number and index (and block ",
         "transaction counts) are served at every height; window deletes them with the records, which bounds history.redb ",
         "but leaves followers that start from genesis without a source: new full nodes ",
-        "are then installed from a snapshot. Files from ",
-        "before record expiry are indexed once at start (or with `state ",
-        "migrate-records`). ",
+        "are then installed from a snapshot. ",
         "--state-durable-every N (1-1024, at most the state window; default 64, or the ",
         "window when it is smaller) makes only every N-th state commit durable; every ",
         "block is durable in history.redb before it is served. After a crash node.redb ",
         "is up to N-1 blocks behind, and the node executes those blocks again from ",
         "history.redb before it serves, produces or syncs. Stop the node with SIGTERM: ",
         "a clean stop leaves nothing to replay. 1 commits the state durably with every ",
-        "block (far more disk writes on a large state file). A producer of ",
-        "0.1.0-alpha.9 or earlier must not open a run directory this node was killed ",
-        "on. ",
+        "block (far more disk writes on a large state file). ",
         "Entity queries and counts, proofs and the state tree explorer run outside the ",
         "node lock against a pinned snapshot: at most --read-concurrency (1-64) at once, ",
         "others refused with ServerBusy (HTTP 429), each stopped after ",
@@ -1857,7 +1823,6 @@ fn producer_node(env: &NodeEnv<'_>, adopt: bool) -> Result<Node> {
     };
     let state = store(&path.join("node.redb"), streaming_import)?;
     let history_store = store(&path.join("history.redb"), false)?;
-    migrate_records_if_needed(&state, &history_store)?;
     let mut host = if state.head()?.is_some() {
         reopen_producer(env, state, history_store, signer)?
     } else {
@@ -2161,7 +2126,6 @@ async fn follower_node(env: &NodeEnv<'_>, light: bool) -> Result<Node> {
         };
         let state = store(&path.join("node.redb"), streaming(&genesis))?;
         let hs = store(&path.join("history.redb"), false)?;
-        migrate_records_if_needed(&state, &hs)?;
         let history = if hs.head()?.is_some() {
             History::open(hs, genesis.hash())?
         } else {

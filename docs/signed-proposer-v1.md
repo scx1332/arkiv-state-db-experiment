@@ -118,11 +118,9 @@ target/debug/arkiv-proposer full \
 A full follower started this way needs no token. Every 50 ms it asks its
 peer's public `GET /signed/v1/blocks` for up to 64 blocks after its head,
 authenticates each header against the pinned proposer and re-executes each
-block. The peer must run a build that serves `GET blocks` (later than
-0.1.0-alpha.7). With `--replication-peer http://127.0.0.1:9501` and
+block. With `--replication-peer http://127.0.0.1:9501` and
 `ARKIV_PROPOSER_TOKEN` the follower instead reads one header per poll from
-`GET headers` and its body from the private listener, as every release up
-to 0.1.0-alpha.7 does; this still works against older and newer peers.
+`GET headers` and its body from the private listener.
 
 A full node does not have to start from genesis. `arkiv-proposer snapshot
 install` turns a copy of another full node's databases into a run directory,

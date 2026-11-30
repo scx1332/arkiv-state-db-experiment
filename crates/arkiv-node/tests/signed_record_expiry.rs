@@ -373,71 +373,25 @@ fn archive_keeps_every_record_and_lookup() {
     );
 }
 
-/// A file written before record expiry (no inclusion lists, no history
-/// height index) is indexed by the migration, after which its records
-/// expire like a new file's.
+/// An archive keeps every record; reopened with a window, expiry drains
+/// the whole backlog, inclusion rows and bodies included.
 #[test]
-fn migration_indexes_an_old_file_and_expiry_then_drains_it() {
+fn an_archive_reopened_with_a_window_drains_its_records() {
     use arkiv_db_redb::{RedbConfig, RedbStore};
-    use arkiv_node::signed::migrate::{migrate_records, needs_migration};
-    let dir = std::env::temp_dir().join(format!("record-migration-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("record-archive-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let open = || {
-        (
-            Arc::new(RedbStore::open(dir.join("node.redb"), RedbConfig::default()).unwrap()),
-            Arc::new(RedbStore::open(dir.join("history.redb"), RedbConfig::default()).unwrap()),
-        )
-    };
-    let (head, floor) = {
-        let state =
-            Arc::new(RedbStore::create(dir.join("node.redb"), RedbConfig::default()).unwrap());
-        let history =
-            Arc::new(RedbStore::create(dir.join("history.redb"), RedbConfig::default()).unwrap());
+    let state = Arc::new(RedbStore::create(dir.join("node.redb"), RedbConfig::default()).unwrap());
+    let history =
+        Arc::new(RedbStore::create(dir.join("history.redb"), RedbConfig::default()).unwrap());
+    let floor = {
         let stores = Stores {
             state: state.clone(),
             history: history.clone(),
         };
-        // Written as an archive: every record is kept.
         let (host, _, _) = chain(&stores, Retention::Archive);
-        let head = host.head.height;
-        drop((host, stores));
-        // Strip what an older binary did not write.
-        let mut lists = Vec::new();
-        let mut rows = Vec::new();
-        for height in 0..=head {
-            let name = arkiv_db::durable::records::inclusion_list_key(height);
-            if state
-                .read_record(Table::Meta, name.as_bytes())
-                .unwrap()
-                .is_some()
-            {
-                lists.push((Table::Meta, name.into_bytes()));
-            }
-            rows.push((Table::Blocks, height.to_be_bytes().to_vec()));
-        }
-        // The bootstrap block and block 2 included one transaction each.
-        assert_eq!(lists.len(), 2);
-        rows.push((
-            Table::Meta,
-            arkiv_node::signed::history::INDEXED_KEY.to_vec(),
-        ));
-        state.rewrite_records_offline(&lists, &[]).unwrap();
-        history.rewrite_records_offline(&rows, &[]).unwrap();
-        assert!(needs_migration(history.as_ref()).unwrap());
-        (head, head + 1 - REQUEST_IDENTITY_WINDOW)
+        host.head.height + 1 - REQUEST_IDENTITY_WINDOW
     };
-    let (state, history) = open();
-    let report = migrate_records(&state, &history).unwrap();
-    assert_eq!(report.inclusion_lists, 2);
-    assert_eq!(report.inclusions, 2);
-    assert_eq!(report.index_rows, head + 1);
-    assert_eq!(report.unindexed, 0);
-    assert!(!needs_migration(history.as_ref()).unwrap());
-    // Idempotent.
-    let again = migrate_records(&state, &history).unwrap();
-    assert_eq!((again.inclusion_lists, again.index_rows), (0, 0));
-    // Expiry now drains the whole backlog, inclusion rows included.
     let stores = Stores {
         state: state.clone(),
         history: history.clone(),

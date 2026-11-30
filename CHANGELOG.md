@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Removed: the upgrade of files written before 0.1.0-alpha.9 (no inclusion
+  lists, no height index in `history.redb`). `state migrate-records`, the
+  same step at a node's start (`records_migrated`) and the refusal of such
+  files by the snapshot commands are gone, with the store functions only
+  they used. No such file can reach this version: it reads state layout 3
+  only, and every layout-3 file has both indexes from its first block.
+- `history.redb` no longer gets the marker record
+  `signed-history/height-index`. Nothing else stored changed, and a node
+  of 0.2.0-alpha.1 is opened as before. Going back: 0.2.0-alpha.1 given a
+  run directory that this version created runs its record migration once
+  at start (it finds nothing to write and sets the marker), and its
+  snapshot commands refuse the directory until then.
+- Help and documents no longer describe releases before 0.2.0 as peers or
+  as owners of a run directory. `state gc-enable` and `state migrate` stay:
+  they turn an archive of this version into a window node.
+
 ## 0.2.0-alpha.1 — 2026-11-30
 
 State layout 3. **Not a drop-in upgrade.** The same content has another

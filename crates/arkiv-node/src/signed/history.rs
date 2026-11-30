@@ -28,9 +28,6 @@ const CONFLICT_CAP: usize = 1024;
 const CERTIFICATE_LEN: usize = 4 + 32 + 156 + 65;
 const ENTRY_CAP: usize = 1 + 8 + 32;
 const PRUNED_KEY: &[u8] = b"signed-history/pruned";
-/// Present when every persisted block body has its height index row: in
-/// stores created with the index, and after [`crate::signed::migrate`].
-pub const INDEXED_KEY: &[u8] = b"signed-history/height-index";
 const INDEX_CAP: usize = 36 + 8 + CERTIFICATE_LEN;
 
 /// What the height index holds for one block.
@@ -103,7 +100,6 @@ impl History {
         batch
             .put_record(Table::Meta, PROFILE_KEY, PROFILE)
             .put_record(Table::Meta, ID_KEY, identity)
-            .put_record(Table::Meta, INDEXED_KEY, vec![1])
             .put_record(Table::Manifests, 0u64.to_be_bytes(), vec![0]);
         match store.commit(&batch) {
             CommitOutcome::Committed => {}
@@ -659,19 +655,11 @@ impl History {
 }
 
 /// A height index row: body reference ‖ entry sequence ‖ certificate.
-pub fn index_row(body: &BodyRef, entry: u64, certificate: &SignedHeader) -> Vec<u8> {
+fn index_row(body: &BodyRef, entry: u64, certificate: &SignedHeader) -> Vec<u8> {
     let mut row = encode(body);
     row.extend_from_slice(&entry.to_be_bytes());
     row.extend_from_slice(&encode(certificate));
     row
-}
-
-/// The body reference of a history entry that persisted a body.
-pub fn entry_body(entry: &[u8]) -> Option<BodyRef> {
-    match entry {
-        [1, bytes @ ..] => decode_exact(bytes).ok(),
-        _ => None,
-    }
 }
 
 fn check_identity(store: &dyn VersionedStore, genesis_hash: B256) -> Result<()> {

@@ -68,8 +68,7 @@ Stop it cleanly: by default only every 64th state commit is durable
 new as its history. After a kill the state file is up to N-1 blocks behind;
 a snapshot of it is still correct, at the lower height, and the node that
 installs it replays the missing blocks from the snapshot's `history.redb`
-when it starts. Only a build with the replay does that: a snapshot of a
-killed node is not for 0.1.0-alpha.9 and earlier producers.
+when it starts.
 
 ```sh
 arkiv-proposer snapshot create --run-dir /srv/follower --out /srv/snapshots/71494
@@ -387,14 +386,6 @@ snapshot you publish.
 A snapshot belongs to one state layout. 0.2.0 reads state layout 3:
 `snapshot install` refuses a snapshot of a 0.1.x node (state layout 2) with
 `UnsupportedVersion` before it copies anything, and there is no conversion.
-The rest of this section is about the 0.1.x releases among themselves.
-
-Nothing stored changed. `node.redb` and `history.redb` have the layout of
-0.1.0-alpha.8, the pin is a side file, and blocks validate the same. A
-snapshot of a 0.1.0-alpha.8 node's files can be created and installed by
-0.1.0-alpha.9, the first release with the snapshot commands. 0.1.0-alpha.8 also opens an installed run directory, but it
-ignores the pin and, on a chain with a prefill, still downloads and audits
-the prefill before it starts.
 
 `scripts/snapshot-smoke.py` runs the whole procedure with the real binary
 on a local chain: a `window` producer, a follower that is stopped,

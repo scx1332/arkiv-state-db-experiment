@@ -105,7 +105,8 @@ pub fn gc_mode(engine: &DurableEngine) -> &'static str {
 /// nodes and files that already collect are left alone. A file that is
 /// past genesis without garbage collection is only reported: counting it
 /// is an offline step (`arkiv-proposer state gc-enable`), not something a
-/// restart should start unasked.
+/// restart should start unasked. Such a file was an archive: a window node
+/// collects from its genesis on.
 pub fn collect_new_state(engine: &mut DurableEngine, run_dir: &Path) -> Result<()> {
     if engine.retention_status().retention.window().is_none() || engine.collects_garbage() {
         return Ok(());
@@ -115,7 +116,7 @@ pub fn collect_new_state(engine: &mut DurableEngine, run_dir: &Path) -> Result<(
             "{}",
             json!({
                 "event": "state_gc_off",
-                "reason": "the state file predates garbage collection and keeps every object; \
+                "reason": "the state file was an archive and keeps every object; \
                            stop the node and run `arkiv-proposer state gc-enable --run-dir DIR`",
             })
         );

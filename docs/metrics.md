@@ -120,7 +120,7 @@ engine, without the node lock if it is busy):
 - `state_record_floor`: the lowest height (above 0) whose per-height records
   (feed, block, request inclusions) are kept; `state_record_backlog_heights`:
   expired heights whose records commits have not deleted yet (it drains by
-  at least a sixteenth per block after a migration).
+  at least a sixteenth per block when an archive is given a window).
 
 A `node.redb` with garbage collection (`database="state"`) also exports, from
 the GC state the store keeps in each commit:

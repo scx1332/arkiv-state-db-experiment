@@ -33,7 +33,7 @@
 //!   `record_delete_budget + 1` heights, and at least a sixteenth of the
 //!   backlog, from the deletion cursor up to `R` ([`deletion_count`]). The
 //!   budget is a floor: the backlog shrinks while `R` advances one height
-//!   per block, and a migrated file drains geometrically.
+//!   per block, and an archive given a window drains geometrically.
 //! - **Durability.** Each commit with a non-zero record floor or cursor
 //!   writes `engine/record-floor/<S> = R ‖ cursor` (16 bytes) in its batch;
 //!   opening reads the head's record only. A crash anywhere leaves either
@@ -44,10 +44,7 @@
 //! - **Inclusions.** A stored identity may be included again once its
 //!   inclusion is older than the inclusion window: the new block's batch
 //!   replaces the row. Deleting height `h` therefore removes only the rows
-//!   whose stored height is still `h`. A height without an inclusion list
-//!   (written by a binary that predates it) leaves its inclusion rows on
-//!   disk, answered as absent; `arkiv-proposer state migrate-records`
-//!   writes the missing lists.
+//!   whose stored height is still `h`.
 
 use super::*;
 use crate::{DecodeError, Decoder};

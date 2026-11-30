@@ -41,22 +41,6 @@ pub struct HeaderRecord {
 }
 
 impl HeaderRecord {
-    /// The certificate and body reference at the start of a stored record,
-    /// without the feed or any authentication: offline migrations.
-    pub fn parts(bytes: &[u8]) -> Result<(SignedHeader, BodyRef)> {
-        let parse = || -> std::result::Result<(SignedHeader, BodyRef), DecodeError> {
-            let mut d = Decoder::new(bytes);
-            if d.array::<8>()? != *b"ARKSGNR1" {
-                return Err(DecodeError::Invalid {
-                    kind: "SignedRecord",
-                    reason: "version",
-                });
-            }
-            Ok((d.get()?, d.get()?))
-        };
-        parse().map_err(|_| ErrorCode::StorageCorrupt.into())
-    }
-
     pub fn bytes(&self) -> Result<Vec<u8>> {
         let mut e = Encoder::new();
         e.fixed(b"ARKSGNR1");

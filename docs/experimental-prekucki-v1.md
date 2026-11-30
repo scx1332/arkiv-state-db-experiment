@@ -1,6 +1,8 @@
 # Trie keys: variable-length and prefix-free (state layout 2)
 
-This is the key layout of the engine (`LAYOUT_VERSION = 2`). It implements
+This is the key layout of the engine, introduced as `LAYOUT_VERSION = 2`
+and kept by [state layout 3](state-trie.md), which changed how maps store
+their entries and postings but not their keys. It implements
 GitHub issue #1 ("Support variable-length trie keys and remove term-value
 padding") with a deliberately different trie design, developed under the
 name `prekucki-v1`.

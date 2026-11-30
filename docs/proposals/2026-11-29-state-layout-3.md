@@ -1,7 +1,7 @@
 # Proposal: state layout 3, leaf buckets and chunked postings
 
 Status: accepted 2026-11-29; built and measured 2026-11-30 (plan steps 1
-to 5), not released. Decided by the user on 2026-11-29: the
+to 5); released as 0.2.0-alpha.1 on 2026-11-30. Decided by the user on 2026-11-29: the
 two changes are made together, as one new state layout; both chains (the
 mirror and its follower) start again from scratch on a new version, and
 compatibility with layout 2 is not needed. This reverses "no bitmap
@@ -25,7 +25,8 @@ postings for now" (2026-11-27,
   either layout, because at that size both write about six tree objects
   per index entry and the store spends five or six pages on each
   ([results](../state-write-volume.md#state-layout-3-at-kenobis-size)).
-- **Not done yet:** the release (step 6).
+- **Released** as 0.2.0-alpha.1 (2026-11-30). Not done yet: the Kenobi
+  rebuild on the mirror host, and the follower and snapshot after it.
 - The text below is the proposal as accepted, corrected where building it
   showed it wrong; [Changes made while building](#changes-made-while-building)
   lists the corrections.

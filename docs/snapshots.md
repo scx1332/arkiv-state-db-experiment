@@ -384,6 +384,11 @@ snapshot you publish.
 
 ## Compatibility
 
+A snapshot belongs to one state layout. 0.2.0 reads state layout 3:
+`snapshot install` refuses a snapshot of a 0.1.x node (state layout 2) with
+`UnsupportedVersion` before it copies anything, and there is no conversion.
+The rest of this section is about the 0.1.x releases among themselves.
+
 Nothing stored changed. `node.redb` and `history.redb` have the layout of
 0.1.0-alpha.8, the pin is a side file, and blocks validate the same. A
 snapshot of a 0.1.0-alpha.8 node's files can be created and installed by

@@ -399,6 +399,11 @@ impl GenesisResponse {
         let genesis: SignedGenesis = unpack(&self.genesis_bytes, 65536)?;
         genesis.validate()?;
         let certificate: SignedHeader = unpack(&self.certificate_bytes, 512)?;
+        // A build of another state layout offers a genesis whose hash this
+        // build computes differently: say so instead of a bare mismatch.
+        if let Ok(named) = hash(&self.identity.genesis_hash) {
+            genesis.same_hash_as("genesis of the peer, trust.json or snapshot", named)?;
+        }
         certificate.authenticate(&genesis)?;
         if genesis.hash() != expected_hash
             || genesis.proposer != proposer

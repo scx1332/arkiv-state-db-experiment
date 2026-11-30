@@ -1,6 +1,6 @@
 //! Closed, payload-free explorer DTOs. Canonical bodies and proofs use separate endpoints.
 
-use super::{Error, ErrorCode, Result};
+use super::{ErrorCode, Result};
 use arkiv_db::{B256, Decode, Encode, decode_exact, encode};
 use serde::{Deserialize, Serialize};
 
@@ -26,11 +26,12 @@ pub fn pack(v: &impl Encode) -> String {
 }
 
 pub fn unpack<T: Decode>(s: &str, cap: usize) -> Result<T> {
-    decode_exact(&unhex(s, cap)?).map_err(|e| {
-        Error::from(match e {
-            arkiv_db::DecodeError::UnsupportedVersion { .. } => ErrorCode::UnsupportedVersion,
-            _ => ErrorCode::InvalidRequest,
-        })
+    decode_exact(&unhex(s, cap)?).map_err(|e| match e {
+        // The cause names the version found and the one this build reads.
+        arkiv_db::DecodeError::UnsupportedVersion { .. } => {
+            ErrorCode::UnsupportedVersion.caused_by(e)
+        }
+        _ => ErrorCode::InvalidRequest.into(),
     })
 }
 

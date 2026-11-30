@@ -115,6 +115,24 @@ fn signed_genesis_bounds_native_state_and_reserves_complete_outcomes() {
     );
 }
 
+#[test]
+fn a_genesis_recorded_under_another_hash_is_refused_with_the_layout_named() {
+    let g = genesis();
+    g.same_hash_as("node.redb", g.hash()).unwrap();
+    let other = B256::from([0x5a; 32]);
+    let error = g.same_hash_as("node.redb", other).unwrap_err();
+    assert_eq!(error.code, arkiv_node::error::ErrorCode::IdentityMismatch);
+    let cause = error.cause.unwrap();
+    for part in [
+        "node.redb".to_string(),
+        other.to_string(),
+        g.hash().to_string(),
+        format!("state layout {}", arkiv_db::LAYOUT_VERSION),
+    ] {
+        assert!(cause.contains(&part), "{cause}");
+    }
+}
+
 fn independent_digest(domain: &str, bytes: &[u8]) -> B256 {
     let mut h = Keccak256::new();
     h.update([domain.len() as u8]);

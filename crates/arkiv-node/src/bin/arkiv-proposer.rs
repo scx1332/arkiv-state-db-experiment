@@ -1915,6 +1915,7 @@ fn reopen_producer(
     let id = DurableEngine::read_simulator_identity(state.as_ref())?;
     let genesis: SignedGenesis =
         decode_exact(&id.metadata).map_err(|_| ErrorCode::IdentityMismatch)?;
+    genesis.same_hash_as("node.redb", id.node_genesis_hash)?;
     let fixed = [
         ("--chain-id", genesis.genesis.chain_id.to_string()),
         (

@@ -261,6 +261,23 @@ impl SignedGenesis {
         self.header().hash()
     }
 
+    /// Refuses a genesis that `source` records under another hash than this
+    /// build computes for it. A build of another state layout hashes the
+    /// same genesis differently (the state root in it differs), so this is
+    /// what a run directory, peer or snapshot of such a build looks like.
+    pub fn same_hash_as(&self, source: &str, recorded: B256) -> Result<()> {
+        let computed = self.hash();
+        if recorded == computed {
+            return Ok(());
+        }
+        Err(ErrorCode::IdentityMismatch.caused_by(format_args!(
+            "{source}: the genesis is recorded as {recorded}, and this build (state layout {}) \
+             hashes it to {computed}. The usual cause is a build of another state layout \
+             (0.1.x wrote layout 2), which this build cannot open, follow or install",
+            arkiv_db::LAYOUT_VERSION
+        )))
+    }
+
     /// The earliest timestamp a block at `height` may carry: the genesis
     /// start plus `height` block periods. A chain that never stopped stamps
     /// its blocks close to this; after downtime they are later.

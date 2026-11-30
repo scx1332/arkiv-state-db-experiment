@@ -554,7 +554,7 @@ about 0.44 MiB per block whatever N is.
 - **Reversed on 2026-11-29**: chunked postings and leaf buckets are to be
   made together as [state layout 3](proposals/2026-11-29-state-layout-3.md),
   with the mirror chain rebuilt on a new version. Built and measured on
-  2026-11-30 ([results](#state-layout-3)); not released yet.
+  2026-11-30 ([results](#state-layout-3)); released as 0.2.0-alpha.1.
 - Carried over: no metering, no Blake3
   ([comparison](golem-db-api-comparison.md)).
 

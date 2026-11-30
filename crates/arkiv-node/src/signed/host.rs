@@ -596,8 +596,8 @@ impl Host {
         let genesis: SignedGenesis =
             decode_exact(&durable.metadata).map_err(|_| ErrorCode::IdentityMismatch)?;
         genesis.validate()?;
+        genesis.same_hash_as("node.redb", durable.node_genesis_hash)?;
         if encode(&genesis) != encode(expected)
-            || durable.node_genesis_hash != genesis.hash()
             || durable.run_id != genesis.run_id
             || signer
                 .as_ref()

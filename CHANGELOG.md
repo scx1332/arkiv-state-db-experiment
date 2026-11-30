@@ -1,6 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-alpha.1 — 2026-11-30
+
+State layout 3. **Not a drop-in upgrade.** The same content has another
+state root under layout 3, so a 0.2 node cannot open a 0.1.x run directory,
+follow a 0.1.x chain, install a 0.1.x snapshot or read a 0.1.x genesis
+bundle, and nothing converts one into the other. A chain moves by being
+built again from its genesis, which gives it a new genesis hash. Block and
+transaction formats, the JSON-RPC and REST interfaces and the node's flags
+are as in 0.1.0-alpha.11; proofs have a new version.
+
+- Moving a chain with a streaming prefill, as Kenobi has:
+  1. Stop the 0.1.x node. Its run directory can stay until the new chain
+     serves: 0.2 refuses it and leaves it usable for 0.1.x.
+  2. `genesis lock CHAIN --refresh`, then `genesis build CHAIN --out BASE
+     --locked`. The chain file needs no change; the lock then records
+     `state_layout = 3`, a new state root and a new genesis hash.
+  3. `genesis stream-build BASE/genesis.bin --prefill FILE --out BUNDLE
+     --sponsor 0xADDRESS --state-out DIR`. The converted prefill stream
+     (`prefill.bin`) does not depend on the layout and is used as it is.
+  4. Start the producer on an empty run directory with `--bundle BUNDLE
+     --prebuilt-state DIR --genesis-install adopt`.
+  5. Full and light nodes start on empty run directories with the new
+     `--genesis-hash`. Snapshots are taken again from a 0.2 node.
+- At Kenobi's size, in the rehearsal on the build machine: step 3 took 2 h
+  38 min (5 h 47 min on 0.1.x), step 4 took 50 minutes until the node
+  served (about 1.5 hours), and the state file is 82 GiB (106 GiB).
+- What a 0.2 node answers to files of 0.1.0-alpha.11, as run for this
+  release. Each refusal exits with status 1 and leaves the files usable:
+
+  | Given | Answer |
+  | --- | --- |
+  | `producer` on a 0.1.x run directory | `IdentityMismatch`, after a line that names the genesis hash `node.redb` records, the hash this build computes and "state layout 3" |
+  | `full` on a 0.1.x run directory, `full` or `light` with a 0.1.x peer | `IdentityMismatch`, after the same line for the peer's genesis |
+  | `snapshot install` of a 0.1.x snapshot of Kenobi | `UnsupportedVersion`, after `unsupported StateHeader version 2: this build reads version 3` |
+  | `genesis verify` of a 0.1.x bundle | `InvalidGenesisBundle`, after the same line |
+  | `genesis build --locked` with a 0.1.x `genesis.lock.toml` | `stale or incomplete genesis.lock.toml; explicitly run genesis lock --refresh` |
+
+  The 0.1.0-alpha.11 producer and full node opened their run directories
+  again after the refusal and went on with their chain.
+- The line before `IdentityMismatch` is new in this release: until now a
+  node given files of another state layout printed the code alone.
+- `scripts/upgrade-smoke.py` does not apply between 0.1.x and 0.2.0: it
+  tests a drop-in upgrade.
 
 - [Write volume](docs/state-write-volume.md): the run with the release
   binaries of 0.1.0-alpha.9 and 0.1.0-alpha.11 on a copy of the Kenobi
@@ -22,10 +64,9 @@
   layouts (`scripts/index-layout-model.py`, within 2% of the engine on
   today's layout) gives about half the objects per load-benchmark block
   (666 to 310) for a quarter more bytes.
-- **State layout 3** (`LAYOUT_VERSION = 3`), the proposal built. Breaking:
-  a store, genesis, prefill bundle, snapshot or proof of layout 2 is
-  refused with an error naming both versions, and there is no migration;
-  chains start again from genesis.
+- **State layout 3** (`LAYOUT_VERSION = 3`), the proposal built. Breaking,
+  as described above: a store, genesis, bundle, snapshot or proof of layout
+  2 is refused, and there is no migration.
   - Maps keep their entries in buckets of at most 4,096 bytes of entry
     weight; values over 64 bytes are objects of their own
     ([state trie](docs/state-trie.md)).

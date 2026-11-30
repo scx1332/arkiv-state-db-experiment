@@ -39,7 +39,7 @@ tree for rechecking its contents.
 `PrefillLaunch` is present. It uses the one native block format (version 5),
 protocol version 5 (user-defined columns with live permanent entities, capped
 rent per second charged outside gas, and a per-block storage cap), state
-layout 2 and codec 1, and
+layout 3 and codec 1, and
 the `glm-v2` gas profile with rent rule `glm-rent-v3`. A chain without a
 prefill uses the same signed genesis layout with the prefill absent and creates
 its entity namespace in block 1 instead. Prefills require a new chain/run

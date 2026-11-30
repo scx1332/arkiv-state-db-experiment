@@ -47,6 +47,10 @@
   - `scripts/state-layout-3-vectors.py` is a second implementation of the
     encoding; tests pin its map roots and posting values.
   - The default `prepare_visits` is 1,700,000 (was 1,000,000).
+- `ed25519-dalek` 3.0.0 (was 2.2.0), which brings `curve25519-dalek` 5.1.0,
+  the fix for RUSTSEC-2026-0620. It signs and checks headers in the
+  single-producer demo only. The exception for the advisory, added on
+  2026-11-29, is removed.
 - `golem-api`: `ArkivOptions::redb_durable_every`
   (`ARKIV_REDB_DURABLE_EVERY`), default 1. A measurement switch: the
   adapter has nothing to redo commits from after a crash.

@@ -433,7 +433,7 @@ does not require changing production proof verification.
 
 ## Implementation choices
 
-`ed25519-dalek` 2.2.0 with strict verification, axum/tokio HTTP with streamed
+`ed25519-dalek` 3.0.0 with strict verification, axum/tokio HTTP with streamed
 byte caps and deadlines, and reqwest bounded polling. JSON carries canonical
 binary objects as lowercase hex; read receipt model 4 is scoped to proof
 generation, with model-3 writes intact. The terminal launcher is the UI. The

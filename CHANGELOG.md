@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fixed: `GET /signed/v1/status` answered `429 {"error":"ServerBusy"}` while
+  a block import held the node lock for more than a second, and a follower
+  that catches up imports block after block. Seen on the Kenobi follower
+  (16.8 million records) catching up 240 blocks with transactions after a
+  restart with a cold page cache, at about two blocks per second: about
+  half of ten status requests came back without a head (their bodies were
+  not kept; a test with write sections of 1.5 s reproduces the refusal).
+  The status is now answered at once
+  with what the writer found when it took the lock (the head before the
+  block in progress). Other REST requests are still refused after a second
+  in that situation, and JSON-RPC requests wait.
 - Removed: the upgrade of files written before 0.1.0-alpha.9 (no inclusion
   lists, no height index in `history.redb`). `state migrate-records`, the
   same step at a node's start (`records_migrated`) and the refusal of such

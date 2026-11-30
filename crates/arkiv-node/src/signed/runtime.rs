@@ -111,6 +111,10 @@ pub struct Runtime {
     read_turn: Mutex<()>,
     /// Queues JSON-RPC requests for their turn to poll the node lock.
     rpc_turn: Mutex<()>,
+    /// The status as the writer holding the node lock found it, and whether
+    /// one holds it ([`Self::status_now`]).
+    held_status: Mutex<Option<HeldStatus>>,
+    writer_holds: AtomicBool,
     pub peer: Option<String>,
     pub replication_peer: Option<String>,
     token: Option<String>,
@@ -177,6 +181,8 @@ impl Runtime {
             next: AtomicU8::new(ANY),
             read_turn: Mutex::new(()),
             rpc_turn: Mutex::new(()),
+            held_status: Mutex::new(None),
+            writer_holds: AtomicBool::new(false),
             peer,
             replication_peer,
             token,
@@ -240,11 +246,74 @@ impl Runtime {
     /// on the mutex: reads and JSON-RPC requests poll it and yield while a
     /// writer waits, so a read load delays a writer by at most the request
     /// holding the lock.
-    pub fn write_node(&self) -> Result<MutexGuard<'_, Node>> {
+    ///
+    /// A writer may hold the lock for seconds (a block imported into a large
+    /// state file read from a cold disk). The status as the writer found the
+    /// node is kept while it holds the lock, and [`Self::status_now`]
+    /// answers it instead of waiting.
+    pub fn write_node(&self) -> Result<WriteGuard<'_>> {
         let _writer = Count::new(&self.writers);
-        self.node
+        let node = self
+            .node
             .lock()
-            .map_err(|_| Error::from(ErrorCode::StorageUnavailable))
+            .map_err(|_| Error::from(ErrorCode::StorageUnavailable))?;
+        let key = HeldStatus::key(&node);
+        let mut held = self
+            .held_status
+            .lock()
+            .map_err(|_| ErrorCode::StorageUnavailable)?;
+        // Built again only when the node changed since the last writer: an
+        // idle follower takes this lock at every poll.
+        if held.as_ref().is_none_or(|held| held.key != key) {
+            *held = Some(HeldStatus {
+                key,
+                status: status(&node),
+            });
+        }
+        drop(held);
+        self.writer_holds.store(true, Ordering::SeqCst);
+        Ok(WriteGuard {
+            node,
+            holds: &self.writer_holds,
+        })
+    }
+
+    /// The node's status, for `GET status`; from a blocking thread only.
+    /// While a writer holds the node lock the answer is the status that
+    /// writer found, which is what every other read of the node would still
+    /// see: the request neither waits for the writer nor is refused with
+    /// `ServerBusy` when the writer takes longer than [`READ_LOCK_WAIT`].
+    /// Otherwise it takes the lock as [`Self::read_node`] does.
+    pub(super) fn status_now(&self) -> Result<Json> {
+        let deadline = Instant::now() + READ_LOCK_WAIT;
+        if let Some(status) = self.status_under_writer() {
+            return Ok(status);
+        }
+        let _turn = self
+            .read_turn
+            .lock()
+            .map_err(|_| ErrorCode::StorageUnavailable)?;
+        loop {
+            if let Some(status) = self.status_under_writer() {
+                return Ok(status);
+            }
+            // A writer may take the lock while this read polls it: look
+            // again every few milliseconds.
+            let slice = (Instant::now() + STATUS_POLL).min(deadline);
+            match self.poll_node(Some(slice), READ) {
+                Ok(node) => return Ok(status(&node)),
+                Err(error) if error.code == ErrorCode::ServerBusy && slice < deadline => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn status_under_writer(&self) -> Option<Json> {
+        if !self.writer_holds.load(Ordering::SeqCst) {
+            return None;
+        }
+        let held = self.held_status.lock().ok()?;
+        held.as_ref().map(|held| held.status.clone())
     }
 
     /// Takes the node lock for a read that must not fail just because the
@@ -323,6 +392,51 @@ impl Runtime {
     }
 }
 
+/// The node lock held by a writer ([`Runtime::write_node`]).
+pub struct WriteGuard<'a> {
+    node: MutexGuard<'a, Node>,
+    holds: &'a AtomicBool,
+}
+
+impl std::ops::Deref for WriteGuard<'_> {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        &self.node
+    }
+}
+
+impl std::ops::DerefMut for WriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Node {
+        &mut self.node
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        // Cleared while the lock is still held (the guard is released after
+        // this): the kept status is never answered for a later state.
+        self.holds.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The status a writer found when it took the node lock, and what it was
+/// built from: the head, the health and the pause.
+struct HeldStatus {
+    key: (arkiv_db::B256, Health, bool),
+    status: Json,
+}
+
+impl HeldStatus {
+    fn key(node: &Node) -> (arkiv_db::B256, Health, bool) {
+        let (health, paused) = match node {
+            Node::Full(h) => (h.health, h.paused),
+            Node::Light { light, .. } => (light.health, false),
+        };
+        (node.head().hash(), health, paused)
+    }
+}
+
 /// Whose turn the node lock is ([`Runtime::poll_node`]): either kind's, a
 /// read's or a JSON-RPC request's.
 const ANY: u8 = 0;
@@ -331,6 +445,9 @@ const RPC: u8 = 2;
 /// How long a read in [`Runtime::read_node`] waits out a held node lock:
 /// far longer than producing or importing a block holds it.
 const READ_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How long [`Runtime::status_now`] polls the node lock before it looks
+/// again for a writer holding it.
+const STATUS_POLL: Duration = Duration::from_millis(5);
 /// How long a poller of the node lock yields before it starts sleeping:
 /// most holders release it within microseconds.
 const YIELD_FOR: Duration = Duration::from_micros(50);
@@ -928,6 +1045,11 @@ async fn http_read(
         let permit = admit(&rt.slots)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            // The status is answered while a block is produced or imported,
+            // however long that takes.
+            if path == "status" {
+                return worker.status_now();
+            }
             // Followers poll headers and accounts here: wait out a momentary
             // holder instead of refusing them.
             let node = worker.read_node()?;

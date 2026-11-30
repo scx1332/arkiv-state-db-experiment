@@ -831,6 +831,61 @@ async fn waiting_reads_and_requests_yield_to_a_waiting_writer() {
     assert_eq!(request.await.unwrap()["result"], "0x2");
 }
 
+/// A follower that catches up imports block after block, each in its own
+/// write section with nothing between them. An import into a large state
+/// file read from a cold disk holds the node lock for longer than a read
+/// waits for it, and `GET status` then answered `ServerBusy` (HTTP 429) for
+/// as long as the catch-up lasted: seen on a follower of a chain with 16.8
+/// million records. It now answers the status the writer found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_is_answered_while_a_writer_holds_the_node_lock() {
+    let (producer, public, _light, _local) = light_chain().await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/signed/v1/status", public.url);
+    let before: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(before["head"]["height"], "2");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // As `sync_blocks` does: one blocking task per block, awaited in turn.
+    let catch_up = tokio::spawn({
+        let (rt, stop) = (producer.clone(), stop.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let rt = rt.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _node = rt.write_node().unwrap();
+                    std::thread::sleep(Duration::from_millis(1500));
+                })
+                .await
+                .unwrap();
+            }
+        }
+    });
+    until("the first import", || producer.node.try_lock().is_err()).await;
+    for round in 0..8 {
+        let started = std::time::Instant::now();
+        let response = client.get(&url).send().await.unwrap();
+        let (code, text) = (response.status(), response.text().await.unwrap());
+        assert_eq!(code, reqwest::StatusCode::OK, "round {round}: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), before);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "round {round}: {took:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    catch_up.await.unwrap();
+    // With the lock free the status is read from the node again.
+    let after: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after, before);
+    let held = hold_node(&producer);
+    let refused = client.get(&url).send().await.unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "a holder that is not a writer may have changed the node"
+    );
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sustained_reads_never_hold_up_production_or_light_sync() {
     let (producer, public, light, local) = light_chain().await;

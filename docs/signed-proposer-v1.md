@@ -276,7 +276,14 @@ request (status, headers, feed, accounts, transaction admission, control, a
 full follower's body fetch, prefill chunks), detached reads pinning their
 snapshot, and a light node's verified reads (`query/verified`,
 `query/inspect`, `query/text`, `query/range/*`, `query/account`,
-`query/resolve`). A JSON-RPC request waits without a limit. No read load
+`query/resolve`). A JSON-RPC request waits without a limit. `GET status` is
+the exception: while a writer holds the lock it is answered at once with the
+status that writer found when it took the lock, which is what any other read
+would still see. A block imported into a large state file from a cold disk
+can hold the lock for longer than a second, and a catching-up follower
+imports block after block: its status (and a container health check built on
+it) used to answer `ServerBusy` for most of such a catch-up. The other REST
+requests are still refused after a second in that situation. No read load
 therefore holds up production or sync by more than the request holding the
 lock, as long as their tasks can start: both run on Tokio's blocking pool (at
 most 512 threads), where each waiting JSON-RPC request occupies a thread, so

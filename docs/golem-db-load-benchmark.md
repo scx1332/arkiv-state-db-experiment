@@ -7,6 +7,11 @@ on, and queries run between blocks. This page records how it runs on our
 engine through [`golem-api`](../golem-api/README.md), what it measured, and
 what was decided from it.
 
+The latest numbers are under [State layout 3](#state-layout-3)
+(2026-11-30): blocks take about 40% less time than in the sections before
+it, and wide range queries went from 7 to 24 times golem-db's time to
+between 0.3 and 1.2 times.
+
 ## Running it
 
 The benchmark is not written against the API alone. It reaches into MDBX in
@@ -332,6 +337,125 @@ adapter's default caches (redb 256 MiB, objects 8 MiB), and with
   ones, as in [the earlier run](#two-settings-of-our-engine).
 - All 15 queries return golem-db's counts in both runs.
 
+## State layout 3
+
+Measured 2026-11-30 on the engine at `34e2203`
+([state layout 3](proposals/2026-11-29-state-layout-3.md): leaf buckets and
+chunked postings), with the same machine, scenarios, seed and adapter
+settings as the two sections above. golem-db ran again on the same day and
+repeated its 2026-11-28 times within 1%. The layout-2 columns are the
+2026-11-28 runs. The Kenobi follower was not running this time.
+
+Every query matched and returned the same number of records as golem-db in
+all four layout-3 runs.
+
+The 10,000-commit scenario (8,000 fill blocks, 2,000 mixed):
+
+| | golem-db | Layout 2, every commit durable | Layout 3, every commit durable | Layout 2, durable every 64 | Layout 3, durable every 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Fill, 8,000 blocks** | | | | | |
+| Time in blocks | 128 s | 499 s | 298 s | 303 s | 189 s |
+| Operations per second | 1,060 | 273 | 457 | 449 | 719 |
+| Commit p50 | 8.1 ms | 59.3 ms | 32.7 ms | 28.5 ms | 14.7 ms |
+| Commit mean | 10.3 ms | 56.4 ms | 30.9 ms | 32.0 ms | 17.5 ms |
+| Commit p99 | 84.5 ms | 78.9 ms | 40.0 ms | 344.5 ms | 261.7 ms |
+| Block p50 | 14.1 ms | 65.3 ms | 38.9 ms | 34.5 ms | 20.8 ms |
+| Written per commit, mean | 1.6 MiB | 28.3 MiB | 14.7 MiB | 4.6 MiB | 2.8 MiB |
+| **Mixed, 2,000 blocks** | | | | | |
+| Time in blocks | 61 s | 275 s | 153 s | 194 s | 108 s |
+| Operations per second | 846 | 189 | 339 | 268 | 480 |
+| Commit p50 | 14.9 ms | 121.0 ms | 62.9 ms | 70.8 ms | 33.2 ms |
+| Commit mean | 19.3 ms | 121.4 ms | 62.9 ms | 80.6 ms | 40.5 ms |
+| Commit p99 | 107.3 ms | 150.1 ms | 78.2 ms | 613.2 ms | 443.9 ms |
+| Block p50 | 26.3 ms | 137.3 ms | 76.8 ms | 88.1 ms | 47.3 ms |
+| Written per commit, mean | 3.4 MiB | 54.8 MiB | 26.2 MiB | 9.7 MiB | 5.8 MiB |
+
+Queries after commit 10,000 (136,000 records), p50, every commit durable,
+default caches:
+
+| Query | Matches | golem-db | Layout 2 | Layout 3 | Layout 3 / golem-db |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `status` (25%) | 34,245 | 0.89 ms | 0.43 ms | 0.46 ms | 0.51 |
+| `status`, limit 10 | 34,245 | 0.50 ms | 0.050 ms | 0.053 ms | 0.11 |
+| top `project` | 30,218 | 0.83 ms | 0.42 ms | 0.44 ms | 0.53 |
+| top `project` and `status` | 7,423 | 1.30 ms | 59.2 ms | 8.52 ms | 6.5 |
+| `project` 40 and `status` | 187 | 0.91 ms | 13.7 ms | 1.09 ms | 1.2 |
+| random `project` and random `status` | 2,522 | 1.11 ms | 42.2 ms | 9.10 ms | 8.2 |
+| random `project` and random `entityType` | 735 | 0.87 ms | 29.8 ms | 9.46 ms | 11 |
+| top `$owner` | 13,904 | 0.64 ms | 0.40 ms | 0.40 ms | 0.62 |
+| random `$owner` | 171 | 0.55 ms | 3.31 ms | 3.25 ms | 5.9 |
+| random `ref` | 453 | 0.54 ms | 2.75 ms | 2.30 ms | 4.3 |
+| random `id` (one record) | 1 | 0.009 ms | 0.11 ms | 0.092 ms | 10 |
+| `$expiresAt` > (1%) | 1,354 | 1.72 ms | 2.06 ms | 1.11 ms | 0.65 |
+| `$expiresAt` > (10%) | 13,486 | 27.4 ms | 203 ms | 7.05 ms | 0.26 |
+| `$expiresAt` > (50%) | 67,857 | 68.0 ms | 1,610 ms | 57.6 ms | 0.85 |
+| random `project` and `$expiresAt` > (10%) | 340 | 27.6 ms | 289 ms | 129 ms | 4.7 |
+
+The 10,000 fill blocks (170,000 records), durable every 64:
+
+| | golem-db | Layout 2 | Layout 3 | Layout 2, large caches | Layout 3, large caches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Time in blocks | 167 s | 398 s | 246 s | 392 s | 241 s |
+| Operations per second | 1,017 | 427 | 690 | 434 | 707 |
+| Commit p50 | 8.3 ms | 30.3 ms | 15.3 ms | 26.9 ms | 13.9 ms |
+| Commit mean | 10.9 ms | 33.8 ms | 18.3 ms | 32.7 ms | 17.7 ms |
+| Commit p99 | 90.7 ms | 367.7 ms | 268.2 ms | 496.9 ms | 314.0 ms |
+| Commit p50, first and last 1,000 blocks | 5.5 / 9.0 ms | 11.1 / 35.0 ms | 6.0 / 17.3 ms | 11.1 / 30.1 ms | 5.6 / 15.9 ms |
+| Block p50 | 14.3 ms | 36.4 ms | 21.5 ms | 33.8 ms | 20.3 ms |
+| Written per commit, mean | 1.7 MiB | 4.8 MiB | 3.0 MiB | 4.8 MiB | 2.9 MiB |
+| Commits over 200 ms | 0 | 147, mean 396 ms | 140, mean 285 ms | 146, mean 536 ms | 140, mean 338 ms |
+
+| Query at 10,000 fill blocks (p50) | golem-db | Layout 2 | Layout 3 | Layout 2, large caches | Layout 3, large caches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `status` (25%) | 0.99 ms | 0.41 ms | 0.47 ms | 0.67 ms | 0.60 ms |
+| `status`, limit 10 | 0.60 ms | 0.047 ms | 0.055 ms | 0.068 ms | 0.064 ms |
+| top `project` | 0.93 ms | 0.40 ms | 0.46 ms | 0.72 ms | 0.58 ms |
+| top `project` and `status` | 1.50 ms | 67.6 ms | 10.6 ms | 36.0 ms | 10.3 ms |
+| `project` 40 and `status` | 1.01 ms | 19.6 ms | 1.18 ms | 2.42 ms | 1.26 ms |
+| random `project` and random `status` | 1.26 ms | 52.5 ms | 10.8 ms | 26.9 ms | 11.6 ms |
+| random `project` and random `entityType` | 0.95 ms | 36.4 ms | 10.9 ms | 23.9 ms | 11.4 ms |
+| top `$owner` | 0.67 ms | 0.43 ms | 0.43 ms | 0.64 ms | 0.89 ms |
+| random `$owner` | 0.55 ms | 4.62 ms | 4.22 ms | 3.07 ms | 3.11 ms |
+| random `ref` | 0.52 ms | 1.88 ms | 1.62 ms | 1.41 ms | 1.37 ms |
+| random `id` (one record) | 0.009 ms | 0.11 ms | 0.099 ms | 0.10 ms | 0.099 ms |
+| `$expiresAt` > (1%) | 2.04 ms | 2.48 ms | 1.30 ms | 3.13 ms | 1.84 ms |
+| `$expiresAt` > (10%) | 32.8 ms | 262 ms | 9.73 ms | 46.6 ms | 11.3 ms |
+| `$expiresAt` > (50%) | 74.8 ms | 1,122 ms | 92.8 ms | 139 ms | 58.5 ms |
+| random `project` and `$expiresAt` > (10%) | 33.0 ms | 349 ms | 141 ms | 78.3 ms | 48.5 ms |
+
+- **Blocks take 38% to 44% less time than under layout 2**, in every
+  setting. With a durable commit every 64, the fill is 1.5 times golem-db's
+  time (was 2.4) and the mixed phase 1.8 times (was 3.2).
+- **Commit p50 halves** (28.5 to 14.7 ms in the fill with a durable commit
+  every 64; golem-db 8.1 ms, durable every commit). It still grows with
+  the database: 6 ms over the first 1,000 fill blocks and 17 ms over the
+  last, where golem-db goes from 5.5 to 9.0 ms.
+- **Bytes written fall by 38% to 52%**: 2.8 MiB per commit in the fill with
+  a durable commit every 64, 1.8 times golem-db's (was 2.9 times).
+- **Wide ranges are at golem-db's level with default caches**: at 136,000
+  records, 7 ms against 27 ms for 10% of the records and 58 ms against
+  68 ms for half of them (layout 2: 203 ms and 1,610 ms). At 170,000
+  records the 10% range is 10 ms against 33 ms and the 50% range 93 ms
+  against 75 ms (59 ms with the large caches). A range reads whole term
+  buckets and each term's ids from its entry.
+- **AND of two large terms: 8.5 to 10.9 ms instead of 30 to 68 ms**, still
+  6.5 to 11 times golem-db's. The time no longer follows the number of
+  matches: the join still steps through the ids one at a time and seeks
+  the other posting for each, where golem-db intersects bitmaps. The
+  containers now allow the same; the planner does not use them that way
+  yet.
+- **A term and a range together** is 129 to 141 ms (was 289 to 349 ms),
+  4.3 to 4.7 times golem-db's. Not investigated.
+- **Rare terms and single records did not change** (random `$owner`, random
+  `ref`, one record by `id`): 3 to 11 times golem-db's, as before.
+- **The large caches matter much less**: with layout 2 they made ranges 5
+  to 8 times faster, with layout 3 only the 50% range and the term-and-range
+  query gain (1.6 and 2.9 times).
+
+Not measured again on layout 3: the store's page writes per object
+([what a commit writes](#what-a-commit-writes)), and the write volume of
+the node at Kenobi's size.
+
 ## The longer run, as far as it went
 
 The full `arkiv.toml` (75,000 commits, the file ends at twice the memory
@@ -407,7 +531,7 @@ Random pages per tree node (grows with traffic and with the file):
 | Option | Effect | Price |
 | --- | --- | --- |
 | Durable commit every N blocks (as above) | Pages dirtied by several blocks are written once; estimated 45% fewer pages at N = 10, not measured | As above |
-| Fewer, larger tree nodes | The store's cost is per object, not per byte | An engine format change; a model gives about half the objects ([state layout 3](proposals/2026-11-29-state-layout-3.md)) |
+| Fewer, larger tree nodes | The store's cost is per object, not per byte | An engine format change. Built as [state layout 3](proposals/2026-11-29-state-layout-3.md): 309 objects per block instead of 650, [commits twice as fast](#state-layout-3) |
 | A log-structured store for the objects, behind the store interface | A commit becomes a sequential append of about 250 KiB, plus compaction in the background | A new store crate; the crash and recovery validation done for redb has to be repeated |
 | Key tree nodes by position instead of by hash | Nodes written together are stored together; writes approach the logical size | Engine, store, garbage collection and on-disk format all change, and it interacts with the 256-block history |
 
@@ -426,7 +550,8 @@ about 0.44 MiB per block whatever N is.
   wide-range gap above. It may make sense later.
 - **Reversed on 2026-11-29**: chunked postings and leaf buckets are to be
   made together as [state layout 3](proposals/2026-11-29-state-layout-3.md),
-  with the mirror chain rebuilt on a new version. Proposed, not built.
+  with the mirror chain rebuilt on a new version. Built and measured on
+  2026-11-30 ([results](#state-layout-3)); not released yet.
 - Carried over: no metering, no Blake3
   ([comparison](golem-db-api-comparison.md)).
 
@@ -435,7 +560,12 @@ about 0.44 MiB per block whatever N is.
 - Why the kernel counts up to twice the bytes the store hands to the file.
 - How the page writes per object continue to grow past 4 GiB with
   collection on (the 46,000-commit run was made with collection off).
-- Why one-record and rare-term lookups are 6 to 14 times slower.
+- Why one-record and rare-term lookups are 4 to 14 times slower (layout 3
+  did not change them).
+- What an AND costs when the planner intersects containers instead of
+  stepping through ids, and why a term with a range is still 4 to 5 times
+  slower than golem-db's.
+- The page writes per object under layout 3.
 - The same queries without the total.
 - Which of the two caches helps the wide queries, and what larger caches
   cost the node in memory at Kenobi size.

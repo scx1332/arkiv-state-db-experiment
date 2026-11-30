@@ -36,8 +36,14 @@
     ids; a posting of up to 7 ids needs nothing beyond its term entry.
     Proof versions follow the layout.
   - A block of 17 creates at 136,000 records stores 309 objects (183 KiB)
-    instead of 650; the load benchmark and the write-volume run have not
-    been repeated yet.
+    instead of 650.
+  - [golem-db's load benchmark](docs/golem-db-load-benchmark.md#state-layout-3)
+    on it: blocks take 38% to 44% less time (the fill with a durable commit
+    every 64: 189 s instead of 303 s, golem-db 128 s), 38% to 52% fewer
+    bytes are written, an AND of two large terms takes 9 ms instead of 59
+    ms, and a range over 10% of the records 7 ms instead of 203 ms
+    (golem-db: 27 ms). The write-volume run at Kenobi's size has not been
+    repeated yet.
   - `scripts/state-layout-3-vectors.py` is a second implementation of the
     encoding; tests pin its map roots and posting values.
   - The default `prepare_visits` is 1,700,000 (was 1,000,000).

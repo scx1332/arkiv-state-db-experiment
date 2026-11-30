@@ -15,8 +15,11 @@ postings for now" (2026-11-27,
   `docs/state-trie.md` describes the layout as it is.
 - **Measured so far:** objects per block of the load benchmark's shape,
   [below](#engine-against-the-model).
-- **Not done yet:** the load benchmark and the write-volume run on the new
-  layout (step 5), and the release (step 6).
+- **Load benchmark** (2026-11-30): blocks take 38% to 44% less time than
+  under layout 2, and wide range queries are at golem-db's level
+  ([results](../golem-db-load-benchmark.md#state-layout-3)).
+- **Not done yet:** the write-volume run at Kenobi's size (the rest of step
+  5), and the release (step 6).
 - The text below is the proposal as accepted, corrected where building it
   showed it wrong; [Changes made while building](#changes-made-while-building)
   lists the corrections.

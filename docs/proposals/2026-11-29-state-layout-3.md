@@ -25,8 +25,12 @@ postings for now" (2026-11-27,
   either layout, because at that size both write about six tree objects
   per index entry and the store spends five or six pages on each
   ([results](../state-write-volume.md#state-layout-3-at-kenobis-size)).
-- **Released** as 0.2.0-alpha.1 (2026-11-30). Not done yet: the Kenobi
-  rebuild on the mirror host, and the follower and snapshot after it.
+- **Released** as 0.2.0-alpha.1 (2026-11-30). Kenobi was rebuilt on it the
+  same day from the unchanged prefill (16,767,511 rows; genesis hash
+  `0x548a035e0b2dba1622a0b23fafbfe13af4ff7153d77eef14efc83abc2f5d8818`),
+  and the follower was seeded from a copy of the stopped producer's files at
+  block 995 and follows it. Not done yet: the daily snapshot of the
+  follower.
 - The text below is the proposal as accepted, corrected where building it
   showed it wrong; [Changes made while building](#changes-made-while-building)
   lists the corrections.

@@ -14,6 +14,10 @@
   run directory that this version created runs its record migration once
   at start (it finds nothing to write and sets the marker), and its
   snapshot commands refuse the directory until then.
+- [golem-db's load benchmark](docs/golem-db-load-benchmark.md#repeated-on-020-alpha1)
+  repeated on the released engine: block times within 1% of the layout-3
+  runs of the same day, queries within 10%, every query count equal to
+  golem-db's.
 - Help and documents no longer describe releases before 0.2.0 as peers or
   as owners of a run directory. `state gc-enable` and `state migrate` stay:
   they turn an archive of this version into a window node.

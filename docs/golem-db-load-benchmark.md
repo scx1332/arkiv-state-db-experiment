@@ -452,6 +452,49 @@ The 10,000 fill blocks (170,000 records), durable every 64:
   to 8 times faster, with layout 3 only the 50% range and the term-and-range
   query gain (1.6 and 2.9 times).
 
+### Repeated on 0.2.0-alpha.1
+
+The same six runs were made again on 2026-11-30 on the released engine
+(main at `8f8fae3`, which is 0.2.0-alpha.1 without the code for files of
+older releases), golem-db first. Every query matched golem-db's counts in
+all four of our runs. Nothing moved: block times are within 1% of the runs
+above, golem-db's too, and query p50 times within 10%.
+
+| | golem-db | Every commit durable | Durable every 64 |
+| --- | ---: | ---: | ---: |
+| **Fill, 8,000 blocks** | | | |
+| Time in blocks | 127 s | 300 s | 188 s |
+| Operations per second | 1,071 | 453 | 724 |
+| Commit p50 | 8.0 ms | 32.8 ms | 14.6 ms |
+| Commit p99 | 83.0 ms | 49.3 ms | 262.6 ms |
+| Written per commit, mean | 1.6 MiB | 14.7 MiB | 2.8 MiB |
+| **Mixed, 2,000 blocks** | | | |
+| Time in blocks | 61 s | 153 s | 108 s |
+| Operations per second | 855 | 341 | 481 |
+| Commit p50 | 14.4 ms | 62.8 ms | 33.1 ms |
+| Commit p99 | 105.4 ms | 77.0 ms | 446.2 ms |
+| Written per commit, mean | 3.4 MiB | 26.2 MiB | 5.7 MiB |
+
+| 10,000 fill blocks, durable every 64 | golem-db | Default caches | Large caches |
+| --- | ---: | ---: | ---: |
+| Time in blocks | 166 s | 247 s | 238 s |
+| Operations per second | 1,025 | 689 | 714 |
+| Commit p50 | 8.2 ms | 15.2 ms | 13.8 ms |
+| Commit p99 | 89.2 ms | 271.4 ms | 314.5 ms |
+| Commit p50, first and last 1,000 blocks | 5.5 / 9.1 ms | 5.7 / 17.3 ms | 5.4 / 16.0 ms |
+| Written per commit, mean | 1.7 MiB | 3.0 MiB | 2.9 MiB |
+
+| Query after commit 10,000 of the mixed scenario (p50) | golem-db | 0.2.0-alpha.1 | Ours / golem-db |
+| --- | ---: | ---: | ---: |
+| `status` (25%) | 0.90 ms | 0.42 ms | 0.46 |
+| top `project` and `status` | 1.32 ms | 7.89 ms | 6.0 |
+| random `project` and random `entityType` | 0.88 ms | 9.30 ms | 11 |
+| random `$owner` | 0.56 ms | 3.54 ms | 6.3 |
+| random `id` (one record) | 0.009 ms | 0.093 ms | 10 |
+| `$expiresAt` > (10%) | 25.7 ms | 7.78 ms | 0.30 |
+| `$expiresAt` > (50%) | 68.7 ms | 58.4 ms | 0.85 |
+| random `project` and `$expiresAt` > (10%) | 25.8 ms | 130 ms | 5.0 |
+
 The write volume of a node at Kenobi's size was measured on layout 3 the
 same day ([state write volume](state-write-volume.md#state-layout-3-at-kenobis-size)):
 it does not change. At 16.8 million records both layouts write about six

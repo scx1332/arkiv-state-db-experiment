@@ -19,8 +19,8 @@ which nothing is below. Different types, fields, and missing attributes do
 not match. All cells and keys of matching rows are returned in RecordId
 order.
 
-The proof walks a term-key interval with the query's own inclusivity (state
-layout 2, `docs/experimental-prekucki-v1.md`). Within the value run `P =
+The proof walks a term-key interval with the query's own inclusivity (term
+keys came with state layout 2, `docs/experimental-prekucki-v1.md`). Within the value run `P =
 bytes⁰(name) ‖ tag ‖ 01`, the lower endpoint is `P` (unbounded) or the
 bound's term key, included or excluded as requested; the upper endpoint is
 `prefix_successor(P)`, excluded (unbounded), or the bound's term key with
@@ -28,7 +28,7 @@ its inclusivity. Term keys are prefix-free and preserve value order, so an
 excluded endpoint excludes exactly that value; no successor or predecessor
 key is computed. The producer and the verifier share the interval and its
 pruning rule (`KeyRange::may_hold`), and the response envelope carries the
-layout version (2).
+layout version (3 today; a proof of another layout is refused).
 
 There is **no pagination**: no query limit, offset, cursor or continuation.
 An oversized result returns `ProofLimitExceeded` or `BudgetExceeded`; it never

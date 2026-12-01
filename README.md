@@ -102,10 +102,11 @@ Followers, transaction signing, limits and recovery are described in the
 | Unsigned simulator | `arkiv-simulator` | durable, restarts without replay | nothing (explicitly pinned roots) | equality pages |
 | Full/light demo | `arkiv-demo` | in memory; a restart needs a new genesis | Ed25519 development key | equality pages |
 
-Not implemented: consensus and finality, physical pruning (`--state-retention`
-only limits which heights are served; see the
-[pruning design](docs/pruning-design.md)), and proofs for query shapes other
-than equality and single-attribute ranges. Queries without a proof run on the
+Not implemented: consensus and finality, and proofs for query shapes other
+than equality and single-attribute ranges. A producer or full node keeps the
+state of its last 256 blocks by default and deletes what only older blocks
+reach (`--state-retention archive|N`; see the
+[pruning design](docs/pruning-design.md)). Queries without a proof run on the
 full node only. Prices in the engine's fixture schedule are not calibrated;
 the node's gas profile is described in [GLM gas](docs/glm-gas-v1.md).
 

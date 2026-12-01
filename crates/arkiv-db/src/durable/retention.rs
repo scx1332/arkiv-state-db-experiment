@@ -23,8 +23,8 @@
 //! its sequence here until its last clone (including branches built on it)
 //! is dropped. Pins do not hold the logical floor back (answers stay a pure
 //! function of head and window), and a handle opened before the floor passed
-//! keeps reading until it is dropped. Physical deletion, which is not
-//! implemented yet, must not remove anything at or above
+//! keeps reading until it is dropped. Physical deletion (`durable::gc`)
+//! removes nothing at or above
 //! `min(durable floor, lowest pinned sequence)`.
 
 use std::{

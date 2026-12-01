@@ -68,7 +68,8 @@ is unchanged by this feature.
 - Opening with a smaller window raises the floor at once for reads. The raised
   floor becomes durable with the next commit.
 - Opening with a larger window keeps the durable floor: history once declared
-  pruned stays pruned, even though the data is still on disk in phase 1.
+  pruned stays pruned (since phase 2 its objects are deleted). The history
+  then grows block by block until it is as deep as the new window.
   Restarting before the next commit returns to the durable floor (never
   lower).
 - Opening a file whose durable floor is above zero with `Archive` is refused
@@ -273,9 +274,11 @@ commit transaction, with deletion deferred by death height.**
 
 ## Node roles
 
-- **Archive** (default): every snapshot, body and header; serves any height,
-  replication from genesis and, later, snapshot export.
-- **Pruned full or producer**: `--state-retention <W>`. Serves state reads at
+- **Archive** (`--state-retention archive`; the default of the engine and
+  the simulator): every snapshot, body and header; serves any height and
+  replication from genesis.
+- **Pruned full or producer** (the default of `arkiv-proposer`, with a
+  window of 256): `--state-retention <W>`. Serves state reads at
   `[floor, head]`, receipts and logs at `[floor + 1, head]`, and, while
   bodies are kept, headers and transactions by block at every height. Producers and full followers need only the head to
   execute, so a window does not affect block production or replay. The window
@@ -289,7 +292,7 @@ commit transaction, with deletion deferred by death height.**
 0. Reachability report (done).
 1. Retention floor, pins, explicit errors and status advertisement (done; no
    data deleted).
-2. Physical deletion of trie objects block by block (designed above).
+2. Physical deletion of trie objects block by block (done, see above).
 3. Later: file shrink by copy-migrate or redb compaction; separate body and
    receipt retention with their own floors (advance the floor durably in
    `node.redb` first, then sweep `history.redb`; rebuild the hash index from

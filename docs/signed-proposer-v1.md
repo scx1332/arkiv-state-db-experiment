@@ -351,11 +351,13 @@ stop (SIGTERM) makes every commit durable. N is at most the state window:
 the bodies of the blocks to replay must still be kept. See the
 [write volume measurements](state-write-volume.md).
 Missing or corrupt committed body references fail closed. Backups must include
-compatible state and history files. All bodies and snapshots remain stored.
-`--state-retention <N>` (producer and full) only limits which state heights
-are served (older ones are `HistoryPruned`, see the
-[pruning design](pruning-design.md)); there is no physical pruning,
-compaction or key rotation. A full node can start from a database snapshot
+compatible state and history files. `--state-retention archive|<N>`
+(producer and full, 256 by default) sets how many blocks of state history
+the node keeps: older heights are answered `HistoryPruned`, and the tree
+objects and records only they reach are deleted (see the
+[pruning design](pruning-design.md)). Bodies are all kept unless
+`--body-retention window` is given. It is an option of one node, not of the
+chain. There is no key rotation. A full node can start from a database snapshot
 of another one instead of from genesis ([snapshots](snapshots.md)).
 
 ## Validation

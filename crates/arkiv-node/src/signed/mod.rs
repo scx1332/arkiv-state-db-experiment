@@ -9,6 +9,7 @@ pub mod host;
 pub mod light;
 pub mod pool;
 pub mod protocol;
+pub mod read_trace;
 pub mod reads;
 pub mod runtime;
 pub mod snapshot;

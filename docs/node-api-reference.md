@@ -105,7 +105,9 @@ about a second while pinning its snapshot (JSON-RPC detached reads used to
 wait for the lock up to their deadline). One running past `--read-deadline-secs` answers
 `503` with `{"error":"ReadDeadlineExceeded"}` (JSON-RPC: code `-32000`, message
 `ReadDeadlineExceeded`). Both are safe to retry; a deadline usually means the
-read itself is too large for the node's limit.
+read itself is too large for the node's limit. A node started with
+`--read-trace FILE` writes one line per detached read to that file
+([read trace](read-trace.md)); responses do not change.
 
 `arkiv_query` and `arkiv_getEntityCount` use planned evaluation: each
 AND-group is driven by its smallest index posting and checks the other

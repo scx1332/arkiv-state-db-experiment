@@ -23,7 +23,8 @@ serde_json = "1"
 toml = "=0.8.23"
 sha2 = "0.10"
 base64 = "0.22"
-rustix = { version = "1", features = ["fs"] }
+# `time`: per-thread CPU time of traced reads (`--read-trace`).
+rustix = { version = "1", features = ["fs", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

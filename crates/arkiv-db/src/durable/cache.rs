@@ -21,13 +21,18 @@
 //! eviction re-queues a referenced entry once, clearing the mark, before it
 //! evicts an unreferenced one. Upper trie levels that every operation
 //! passes through therefore stay resident while scans churn the leaves.
+//!
+//! Loads run on the caller's thread, store reads included, so a read trace
+//! armed there ([`arkiv_db_storage::trace`]) sees every hit, every miss and
+//! every raw read of its request, by map. Unarmed, each costs a flag check.
 use super::{DurableError, Options};
 use crate::state::MapKind;
 use alloy_primitives::map::HashMap;
-use arkiv_db_storage::versioned::{
-    Health, ObjectId, SpaceId, StorageError, StorageErrorKind, VersionedStore,
+use arkiv_db_storage::{
+    trace,
+    versioned::{Health, ObjectId, SpaceId, StorageError, StorageErrorKind, VersionedStore},
 };
-use arkiv_db_trie::{NodeBox, TrieError, TrieValue};
+use arkiv_db_trie::{NodeBox, NodeKind, TrieError, TrieValue};
 use std::{
     any::Any,
     collections::VecDeque,
@@ -306,6 +311,15 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// A node's kind as a read trace reports it.
+fn traced_kind(kind: NodeKind) -> trace::Object {
+    match kind {
+        NodeKind::Branch => trace::Object::Branch,
+        NodeKind::Extension => trace::Object::Extension,
+        NodeKind::Bucket => trace::Object::Bucket,
+    }
+}
+
 impl Context {
     pub(crate) fn new(
         store: Arc<dyn VersionedStore>,
@@ -427,6 +441,9 @@ impl Context {
                 Ok(node) => {
                     counters.hits.fetch_add(1, Relaxed);
                     counters.hits_by_map[map.index()].fetch_add(1, Relaxed);
+                    if trace::active() {
+                        trace::cache_hit(map.traced(), traced_kind(node.kind()));
+                    }
                     return Ok(Some(node));
                 }
                 // A map kind always decodes to one node type.
@@ -435,6 +452,7 @@ impl Context {
         }
         counters.misses.fetch_add(1, Relaxed);
         counters.misses_by_map[map.index()].fetch_add(1, Relaxed);
+        let traced = trace::start();
         let started = Instant::now();
         let bytes = self
             .store
@@ -462,10 +480,14 @@ impl Context {
         // The read guard is still held, so no recovery ran since the health
         // check: the node belongs to the current generation.
         let erased: Erased = node.clone();
-        match self
+        let inserted = self
             .lock(shard)?
-            .insert(key, erased, node.retained_bytes(), counters)
-        {
+            .insert(key, erased, node.retained_bytes(), counters);
+        if let Some(started) = traced {
+            let kind = traced_kind(node.kind());
+            trace::object_read(started, map.traced(), kind, id, bytes.len());
+        }
+        match inserted {
             Inserted::Retained => Ok(Some(node)),
             Inserted::Oversize => {
                 counters.oversize_rejects.fetch_add(1, Relaxed);
@@ -500,6 +522,7 @@ impl Context {
                 Ok(value) => {
                     counters.hits.fetch_add(1, Relaxed);
                     counters.hits_by_map[map.index()].fetch_add(1, Relaxed);
+                    trace::cache_hit(map.traced(), trace::Object::Value);
                     return Ok(Some(V::clone(&value)));
                 }
                 // A map kind always decodes to one value type.
@@ -508,6 +531,7 @@ impl Context {
         }
         counters.misses.fetch_add(1, Relaxed);
         counters.misses_by_map[map.index()].fetch_add(1, Relaxed);
+        let traced = trace::start();
         let started = Instant::now();
         let bytes = self
             .store
@@ -534,7 +558,11 @@ impl Context {
         let charge =
             2 * std::mem::size_of::<usize>() + std::mem::size_of::<V>() + value.heap_bytes();
         let erased: Erased = Arc::new(value.clone());
-        match self.lock(shard)?.insert(key, erased, charge, counters) {
+        let inserted = self.lock(shard)?.insert(key, erased, charge, counters);
+        if let Some(started) = traced {
+            trace::object_read(started, map.traced(), trace::Object::Value, id, bytes.len());
+        }
+        match inserted {
             Inserted::Retained => Ok(Some(value)),
             Inserted::Oversize => {
                 counters.oversize_rejects.fetch_add(1, Relaxed);
@@ -547,19 +575,24 @@ impl Context {
         }
     }
 
-    /// Reads the bytes of object `id` through the same health gate, without
-    /// the cache.
+    /// Reads the bytes of object `id` of map `map` through the same health
+    /// gate, without the cache.
     pub(crate) fn read_object(
         &self,
         space: SpaceId,
+        map: MapKind,
         id: &ObjectId,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let lifecycle = self.lifecycle()?;
         self.healthy(&lifecycle)?;
+        let traced = trace::start();
         let bytes = self
             .store
             .read_object_bounded(space, id, self.max_object_bytes);
         self.healthy(&lifecycle)?;
+        if let (Some(started), Ok(Some(found))) = (traced, &bytes) {
+            trace::object_read(started, map.traced(), trace::Object::Raw, id, found.len());
+        }
         bytes
     }
 
@@ -923,7 +956,10 @@ mod tests {
     fn raw_reads_bypass_the_cache() {
         let context = context(1, 1024 * 1024, 8);
         let (id, bytes) = object(0);
-        assert_eq!(context.read_object(SPACE, &id).unwrap(), Some(bytes));
+        assert_eq!(
+            context.read_object(SPACE, MapKind::Records, &id).unwrap(),
+            Some(bytes)
+        );
         assert_eq!(context.stats().entries, 0);
     }
 }

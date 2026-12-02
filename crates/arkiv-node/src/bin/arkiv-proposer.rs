@@ -196,13 +196,18 @@ fn state_durable_every(flag: Option<&str>, window: Option<u64>) -> Result<u32> {
 /// commits (`--state-durable-every`); every other database commits durably
 /// each time. The state database also takes two measurement switches from
 /// the environment (docs/state-write-volume.md):
-/// `ARKIV_STATE_QUICK_REPAIR` and `ARKIV_STATE_TWO_PHASE`, each 0 or 1.
+/// `ARKIV_STATE_QUICK_REPAIR` and `ARKIV_STATE_TWO_PHASE`, each 0 or 1, and
+/// a third for the read study (docs/read-trace.md):
+/// `ARKIV_STATE_PAGE_CACHE_MIB`, the size of its redb page cache.
 fn redb_config(path: &Path, state_durable_every: u32) -> RedbConfig {
     let mut config = RedbConfig::default();
     if path.file_name().and_then(|s| s.to_str()) != Some("node.redb") {
         return config;
     }
     config.durable_every = state_durable_every.max(1);
+    if let Some(mib) = measured_mib("ARKIV_STATE_PAGE_CACHE_MIB") {
+        config.cache_size = mib << 20;
+    }
     let flag = |name: &str| match std::env::var(name).ok().as_deref() {
         Some("0") => Some(false),
         Some("1") => Some(true),
@@ -215,6 +220,13 @@ fn redb_config(path: &Path, state_durable_every: u32) -> RedbConfig {
         config.two_phase_commit = on;
     }
     config
+}
+
+/// A cache size in MiB (1 to 65536) from the measurement switch `name`;
+/// anything else is ignored.
+fn measured_mib(name: &str) -> Option<usize> {
+    let mib: usize = std::env::var(name).ok()?.parse().ok()?;
+    (1..=65_536).contains(&mib).then_some(mib)
 }
 
 fn store(path: &Path, streaming_import: bool, state_durable_every: u32) -> Result<Arc<RedbStore>> {
@@ -1073,11 +1085,15 @@ async fn run() -> Result<()> {
         "create" => sign(&command, &args.only(&[SIGNING_FLAGS, CREATE_FLAGS])?)?,
         "transfer" => sign(&command, &args.only(&[SIGNING_FLAGS, TRANSFER_FLAGS])?)?,
         "submit" => submit(&args.only(&[&["--transaction-file", "--peer"]])?).await?,
-        "producer" => node(&command, &args.only(&[NODE_FLAGS, PRODUCER_FLAGS])?).await?,
+        "producer" => {
+            let flags = [NODE_FLAGS, PRODUCER_FLAGS, READ_TRACE_FLAGS];
+            node(&command, &args.only(&flags)?).await?
+        }
         "full" => {
             let flags = [
                 NODE_FLAGS,
                 FOLLOWER_FLAGS,
+                READ_TRACE_FLAGS,
                 &[
                     "--state-retention",
                     "--body-retention",
@@ -1128,6 +1144,8 @@ const PRODUCER_FLAGS: &[&str] = &[
     "--state-retention",
     "--body-retention",
 ];
+/// Flags of the roles that serve detached reads (producer and full).
+const READ_TRACE_FLAGS: &[&str] = &["--read-trace", "--read-trace-events"];
 const FOLLOWER_FLAGS: &[&str] = &[
     "--peer",
     "--replication-peer",
@@ -1153,7 +1171,8 @@ fn help() {
         "[--chain-id 9001] [--block-period-ms 1000] [--state-retention archive|N (256)] ",
         "[--body-retention archive|window (archive)] [--state-durable-every N (64)] ",
         "[--read-concurrency 4] [--read-deadline-secs 30] [--read-max-groups N] ",
-        "[--read-max-literals N] [--read-max-offset 100000] (--allocations-file FILE | --bundle BUNDLE ",
+        "[--read-max-literals N] [--read-max-offset 100000] [--read-trace FILE ",
+        "[--read-trace-events 4096]] (--allocations-file FILE | --bundle BUNDLE ",
         "[--prebuilt-state DIR])\n",
         "arkiv-proposer full|light --run-dir DIR --peer URL --genesis-hash 0xHEX ",
         "--proposer 0xADDRESS --chain-id N --source-id UUID --run-id HEX32 ",
@@ -1162,7 +1181,8 @@ fn help() {
         "only, 256)] [--body-retention archive|window (full only, archive)] ",
         "[--state-durable-every N (full only, 64)] ",
         "[--read-concurrency 4] [--read-deadline-secs 30] [--read-max-groups N] ",
-        "[--read-max-literals N] [--read-max-offset 100000]\n",
+        "[--read-max-literals N] [--read-max-offset 100000] [--read-trace FILE (full only)] ",
+        "[--read-trace-events 4096 (full only)]\n",
         "arkiv-proposer sign --key-file FILE --genesis-file FILE --tx-file FILE --nonce N ",
         "--out FILE\n",
         "arkiv-proposer create --key-file FILE --genesis-file FILE --nonce N --request-id ",
@@ -1243,7 +1263,11 @@ fn help() {
         "request carries a cursor. --read-max-groups (1-64) and ",
         "--read-max-literals (1-256) raise the genesis query bounds for these reads only ",
         "(default: the genesis values); larger queries still use the bounded scan ",
-        "fallback (queries) or are refused (counts).",
+        "fallback (queries) or are refused (counts). ",
+        "--read-trace FILE (producer and full) appends one JSON line per detached read to ",
+        "FILE: what it asked, how it ended, and the cache loads, store reads and file reads ",
+        "it made, listing at most --read-trace-events (0-262144, default 4096) object ",
+        "reads and file reads in order (docs/read-trace.md). Off by default.",
     ));
     println!(concat!(
         "Snapshots (docs/snapshots.md): snapshot create copies node.redb and history.redb of ",
@@ -1512,6 +1536,19 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
         },
     };
     read_limits.validate()?;
+    // Opened before the node, so a path that cannot be written stops the
+    // start at once.
+    let read_trace = match args.get("--read-trace") {
+        Some(file) => Some(arkiv_node::signed::read_trace::ReadTrace::open(
+            Path::new(file),
+            args.count("--read-trace-events")?
+                .unwrap_or(arkiv_node::signed::read_trace::ReadTrace::DEFAULT_EVENTS),
+        )?),
+        None if args.contains_key("--read-trace-events") => {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        None => None,
+    };
     // Only a producer may adopt its own staged genesis store; followers keep
     // the copy installation.
     let adopt = match args.get("--genesis-install").map(String::as_str) {
@@ -1539,12 +1576,29 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
             serde_json::json!({"event": "state_durability", "durableEvery": state_durable_every})
         );
     }
-    let options = Options {
+    let mut options = Options {
         retention,
         // Measurement switch: count but never delete (soak step "count-only").
         gc_count_only: std::env::var_os("ARKIV_STATE_GC_COUNT_ONLY").is_some(),
         ..Options::default()
     };
+    // Measurement switch (docs/read-trace.md): the decoded-node cache of the
+    // state, with the default's 512 bytes per entry.
+    if let Some(mib) = measured_mib("ARKIV_STATE_NODE_CACHE_MIB") {
+        options.cache_bytes = mib << 20;
+        options.cache_entries = (mib << 20) / 512;
+    }
+    if command != "light" {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "state_caches",
+                "nodeCacheBytes": options.cache_bytes,
+                "nodeCacheEntries": options.cache_entries,
+                "pageCacheBytes": redb_config(Path::new("node.redb"), 1).cache_size,
+            })
+        );
+    }
     let databases = std::cell::RefCell::new(Vec::<arkiv_node::signed::metrics::Database>::new());
     let store = |path: &Path, streaming_import: bool| -> Result<Arc<RedbStore>> {
         let opened = store(path, streaming_import, state_durable_every)?;
@@ -1589,6 +1643,16 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
         ..
     } = env;
     let rt = Runtime::with_read_limits(node, peer, replication, token, read_limits)?;
+    if let Some(trace) = read_trace {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "read_trace",
+                "path": trace.path().display().to_string(),
+            })
+        );
+        rt.set_read_trace(trace)?;
+    }
     println!(
         "{}",
         runtime::status(&*rt.node.lock().map_err(|_| ErrorCode::StorageUnavailable)?)

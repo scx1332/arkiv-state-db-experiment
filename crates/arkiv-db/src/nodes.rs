@@ -149,7 +149,9 @@ impl<V: TrieValue + Send + Sync + 'static> NodeLoader<V> for Loader<'_> {
         match &self.nodes.source {
             Source::Memory => NodeLoader::<V>::read(&MemoryOnly, id).map_err(LoadError::from),
             Source::Reader(reader) => reader.read_object(self.space, &id.0).map_err(LoadError),
-            Source::Durable(context) => context.read_object(self.space, &id.0).map_err(LoadError),
+            Source::Durable(context) => context
+                .read_object(self.space, self.map, &id.0)
+                .map_err(LoadError),
         }
     }
 

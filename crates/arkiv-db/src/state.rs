@@ -178,6 +178,28 @@ impl MapKind {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    /// The kind's lowercase name: `catalog`, `host`, `records`, `keys`,
+    /// `rows`, `terms` or `postings`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Host => "host",
+            Self::Records => "records",
+            Self::Keys => "keys",
+            Self::Rows => "rows",
+            Self::Terms => "terms",
+            Self::Postings => "postings",
+        }
+    }
+
+    /// The kind as a read-trace map ([`arkiv_db_storage::trace`]).
+    pub(crate) const fn traced(self) -> arkiv_db_storage::trace::Map {
+        arkiv_db_storage::trace::Map {
+            slot: self.index(),
+            name: self.name(),
+        }
+    }
 }
 
 /// One object of a state that exists only in memory: a trie node a commit

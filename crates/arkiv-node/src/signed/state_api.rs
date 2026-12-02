@@ -72,7 +72,15 @@ pub(super) async fn handle(
         return Err(ErrorCode::InvalidRequest.into());
     }
     let height = number(&q.height)?;
-    let admitted = rt.reads.admit()?;
+    let admitted = rt.reads.admit()?.describe(|| {
+        json!({
+            "height": height,
+            "map": q.map,
+            "namespace": ns.map(NamespaceId::ordinal),
+            "path": &q.path,
+            "termPath": &q.term_path,
+        })
+    });
     drop(admission);
     admitted
         .run("state/explore", move || {

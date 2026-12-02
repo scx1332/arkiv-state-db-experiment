@@ -11,6 +11,10 @@ Metric names use the prefix `rogue_one_`, after the first deployment
 (Prometheus identifiers cannot contain hyphens). Add chain and instance
 labels in the scrape configuration.
 
+These metrics are totals of the whole process. To see what one request read
+(its cache hits and misses per map, store reads and file offsets), turn on
+the [read trace](read-trace.md) (`--read-trace FILE`).
+
 ## Storage and overhead
 
 Every DB has a bounded `database` label: `state` (node.redb), `history`
@@ -248,7 +252,8 @@ default). A full node exports, sampled each second with the node sample:
   misses, summed over reader threads (it can grow faster than the clock).
   Decoding is not included.
 
-The cache is emptied by a store recovery; the counters are not.
+The cache is emptied by a store recovery; the counters are not. The
+[read trace](read-trace.md) breaks the same hits and misses down per request.
 
 Node metrics include role, uptime, verified head height and timestamp, timestamp
 lag, pending transaction count/bytes, and pause state. A nonblocking one-second

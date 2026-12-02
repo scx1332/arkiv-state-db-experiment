@@ -28,6 +28,7 @@ use arkiv_node::{
     signed::{
         host::{Host, Prefill},
         protocol::{SignedGenesis, SignedTx, default_native_genesis},
+        read_trace::ReadTrace,
         reads::ReadLimits,
         rpc_reads,
         runtime::{self, Node, Runtime, Shared},
@@ -602,6 +603,126 @@ async fn deadlines_and_departed_clients_stop_the_walk() {
         departed_reads < full_walk,
         "{departed_reads} of {full_walk}"
     );
+}
+
+/// With a read trace every detached read writes one line when its job
+/// ends, whether it answered, ran past its deadline or lost its client. The
+/// node cache is off here, so every load of the answered read is a miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn traced_reads_write_one_line_however_they_end() {
+    let node = node(limits(2, 2)).await;
+    let dir = std::env::temp_dir().join(format!("signed-read-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trace.jsonl");
+    node.rt
+        .set_read_trace(ReadTrace::open(&path, 16).unwrap())
+        .unwrap();
+    // One trace per runtime.
+    assert!(
+        node.rt
+            .set_read_trace(ReadTrace::open(&path, 16).unwrap())
+            .is_err()
+    );
+    let client = client();
+    let (code, answer) = rpc(
+        &client,
+        &node.public.url,
+        "arkiv_query",
+        json!([key_query(5)]),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(answer["result"]["data"].as_array().unwrap().len(), 1);
+    // Past its deadline.
+    node.store.delay_us.store(50_000, Relaxed);
+    let (_, late) = rpc(
+        &client,
+        &node.public.url,
+        "arkiv_getEntityCount",
+        heavy_count(),
+    )
+    .await;
+    assert_eq!(late["error"]["message"], "ReadDeadlineExceeded");
+    wait_for("the late walk to stop", Duration::from_secs(30), || {
+        node.rt.reads_in_flight() == 0
+    })
+    .await;
+    // Its client gone, well before the deadline.
+    let address = node.public.url.strip_prefix("http://").unwrap();
+    let body =
+        json!({"jsonrpc":"2.0","id":9,"method":"arkiv_getEntityCount","params":heavy_count()})
+            .to_string();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST / HTTP/1.1\r\n\
+                 Host: {address}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n\
+                 {body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    wait_for("the count's admission", Duration::from_secs(5), || {
+        node.rt.reads_in_flight() == 1
+    })
+    .await;
+    drop(stream);
+    wait_for("the departed walk to stop", Duration::from_secs(30), || {
+        node.rt.reads_in_flight() == 0
+    })
+    .await;
+    // Not a detached read: no line.
+    rpc(&client, &node.public.url, "eth_blockNumber", json!([])).await;
+
+    let lines: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ends: Vec<_> = lines
+        .iter()
+        .map(|line| (line["label"].clone(), line["ok"].clone()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            (json!("arkiv_query"), json!(true)),
+            (json!("arkiv_getEntityCount"), json!("ReadDeadlineExceeded")),
+            (json!("arkiv_getEntityCount"), json!("Abandoned")),
+        ]
+    );
+    let answered = &lines[0];
+    assert_eq!(answered["height"], 0);
+    assert_eq!(answered["result"]["entities"], 1);
+    assert!(answered["units"].as_u64().unwrap() > 0);
+    for map in ["terms", "rows"] {
+        let loads = &answered["maps"][map];
+        assert!(loads["nodeMisses"].as_u64().unwrap() > 0, "{answered}");
+        assert_eq!(loads["nodeHits"], 0, "{answered}");
+    }
+    // A store without the hooks (this memory store) shows no store or
+    // file reads.
+    assert_eq!(answered["store"]["objectReads"], 0);
+    assert_eq!(answered["backend"]["reads"], 0);
+    let late = &lines[1];
+    // From admission to its end, at least the deadline.
+    let ran = late["queueMs"].as_f64().unwrap() + late["ms"].as_f64().unwrap();
+    assert!(ran >= 2000.0, "{late}");
+    // The walk's loads are counted in full; only 16 are listed.
+    let rows = &late["maps"]["rows"];
+    let loads = rows["nodeMisses"].as_u64().unwrap() + rows["valueMisses"].as_u64().unwrap();
+    assert!(loads > 16, "{late}");
+    assert_eq!(late["events"].as_array().unwrap().len(), 16);
+    assert!(late["eventsDropped"].as_u64().unwrap() > 0);
+    assert_eq!(node.rt.read_trace().unwrap().failures(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A detached read stops within a few object reads of its interrupt

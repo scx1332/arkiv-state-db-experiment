@@ -16,6 +16,7 @@ use super::{
     Detail, Error, ErrorCode, Result,
     host::Host,
     protocol::ValidTx,
+    read_trace,
     rpc_reads::{QueryErrorKind, ReadError},
     runtime::{Node, Shared},
 };
@@ -319,7 +320,10 @@ async fn locked(rt: &Shared, method: String, params: Value, id: Value) -> Result
 /// under it, and evaluated against the pinned snapshot after releasing it.
 /// `None` forwards the request (a light node).
 async fn detached(rt: &Shared, method: String, params: Value, id: Value) -> Result<Option<Value>> {
-    let admitted = rt.reads.admit()?;
+    let admitted = rt
+        .reads
+        .admit()?
+        .describe(|| read_trace::rpc_request(&method, &params));
     let runtime = rt.clone();
     let label = method.clone();
     admitted
@@ -331,13 +335,19 @@ async fn detached(rt: &Shared, method: String, params: Value, id: Value) -> Resu
                 };
                 match super::rpc_reads::plan(h, &method, &params, runtime.reads.limits()) {
                     Some(Ok(planned)) => planned,
-                    Some(Err(e)) => return Ok(Some(read_error(id, e))),
+                    Some(Err(e)) => {
+                        read_trace::note_refusal(&e);
+                        return Ok(Some(read_error(id, e)));
+                    }
                     None => return Err(ErrorCode::MethodNotFound.into()),
                 }
             };
             Ok(Some(match planned.run() {
                 Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-                Err(e) => read_error(id, e),
+                Err(e) => {
+                    read_trace::note_refusal(&e);
+                    read_error(id, e)
+                }
             }))
         })
         .await

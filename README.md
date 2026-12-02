@@ -180,7 +180,8 @@ Node:
 
 - [Signed proposer](docs/signed-proposer-v1.md),
   [API reference](docs/node-api-reference.md),
-  [metrics](docs/metrics.md) and
+  [metrics](docs/metrics.md), the per-request
+  [read trace](docs/read-trace.md) and
   [snapshots](docs/snapshots.md): starting a full node from a copy of
   another one's database.
 - [Entity profile](docs/arkiv-v2-compatibility.md),

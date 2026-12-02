@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Read trace: `--read-trace FILE` (producer and full, off by default) appends
+  one JSON line per detached read (`arkiv_query`, `arkiv_getEntity`,
+  `arkiv_getEntityCount`, `query/eq`, `query/range`, `state/explore`): what
+  it asked, how it ended (answered, refused, past its deadline, abandoned by
+  its client), its wall, queue, lock and CPU time, pinned height and metered
+  units, and what it read: decoded-node cache hits and misses per map and
+  node kind, store object and record reads, and file reads below redb's page
+  cache with their offsets. `--read-trace-events N` (default 4096) caps the
+  object reads and file reads listed per line; totals stay exact. Collectors
+  are thread-local and armed only on the thread running a traced read; off,
+  each hook is one flag check. See [read trace](docs/read-trace.md).
+  Responses, metering, state and metric names are unchanged.
+  `MapKind::name` is new; `IoProbe::named` names the file a probe's reads
+  are attributed to.
+- Measurement switches for the read study (environment, not flags):
+  `ARKIV_STATE_NODE_CACHE_MIB` and `ARKIV_STATE_PAGE_CACHE_MIB` resize the
+  state's decoded-node cache and redb page cache (8 MiB each by default) on
+  a producer or full node, which now logs the sizes it runs with
+  (`state_caches`).
+
 - Conformance kit: the external harness (`golem-db-conformance-testing`) is
   retired. Upstream moved its conformance tests into golem-db and the
   repository stopped being reachable on 2026-11-30, which failed the gating

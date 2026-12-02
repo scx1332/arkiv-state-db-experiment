@@ -695,6 +695,7 @@ impl Host {
     /// Opens the state after `height`, refusing heights below the state
     /// floor up front with `HistoryPruned`.
     pub fn state(&self, height: u64) -> Result<arkiv_db::Snapshot> {
+        super::read_trace::note_height(height);
         crate::retention::state(&self.engine, height)
     }
 
@@ -1557,7 +1558,9 @@ pub fn eq_proof_bytes(
     state: &arkiv_db::Snapshot,
     request: &arkiv_db::proof::EqRequest,
 ) -> Result<Vec<u8>> {
-    Ok(state.prove_eq(request, proof_limits(), PROOF_BUDGET)?.bytes)
+    let proof = state.prove_eq(request, proof_limits(), PROOF_BUDGET)?;
+    super::read_trace::note_units(proof.receipt.spent.units());
+    Ok(proof.bytes)
 }
 
 /// Complete range proof bytes for `request` from its [`Host::proof_state`].
@@ -1565,11 +1568,11 @@ pub fn range_proof_bytes(
     state: &arkiv_db::Snapshot,
     request: &arkiv_db::proof::RangeRequest,
 ) -> Result<Vec<u8>> {
-    Ok(state
-        .prove_range(
-            request,
-            crate::simulator::wire::range_proof_limits()?,
-            PROOF_BUDGET,
-        )?
-        .bytes)
+    let proof = state.prove_range(
+        request,
+        crate::simulator::wire::range_proof_limits()?,
+        PROOF_BUDGET,
+    )?;
+    super::read_trace::note_units(proof.receipt.spent.units());
+    Ok(proof.bytes)
 }

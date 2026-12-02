@@ -289,6 +289,7 @@ fn exhausted() -> ReadError {
 
 /// Charges a read's spent units to the request's `budget`.
 fn charge(budget: &mut u64, receipt: &arkiv_db::Receipt) -> Read<()> {
+    super::read_trace::note_units(receipt.spent.units());
     *budget = budget
         .checked_sub(receipt.spent.units())
         .ok_or_else(exhausted)?;
@@ -403,6 +404,8 @@ fn quantity(value: &Json) -> Result<u64> {
 }
 
 fn read_error(error: arkiv_db::Rejected) -> ReadError {
+    // A rejected read is still charged what it spent before it stopped.
+    super::read_trace::note_units(error.receipt.spent.units());
     rejection(&error.reason)
 }
 

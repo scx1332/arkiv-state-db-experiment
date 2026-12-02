@@ -5,6 +5,10 @@
 //! durable head committed atomically, with explicit commit outcomes and store
 //! health.
 //!
+//! [`trace`] attributes reads to one request: a collector armed on the
+//! thread that serves it counts what the cache, the store and the file
+//! backend below it read.
+//!
 //! With the `testing` feature, the `testing` module provides a
 //! fault-injecting wrapper and the behavioural suite every
 //! [`versioned::VersionedStore`] implementation runs.
@@ -12,6 +16,7 @@
 pub mod gc;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod trace;
 pub mod versioned;
 
 /// An owned key/value pair returned by a scan.

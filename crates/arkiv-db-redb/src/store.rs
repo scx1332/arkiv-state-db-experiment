@@ -18,6 +18,7 @@ use arkiv_db_storage::{
         self as collect, GC_STATE_KEY, GC_STORE_FORMAT, GcCommit, GcError, GcReport, GcState,
         ObjectGraph, Seeder, gc_key,
     },
+    trace,
     versioned::{
         BackendStats, CommitBatch, CommitOutcome, DatabaseId, GcDump, Head, Health, ObjectId,
         ObjectReader, RESERVED_META_PREFIX, Relabel, SpaceId, StatsRecorder, StorageError,
@@ -305,6 +306,7 @@ impl RedbStore {
             path_opener(path.as_ref().to_path_buf()),
             OpenMode::Create,
             config,
+            file_name(path.as_ref()),
         )
     }
 
@@ -315,6 +317,7 @@ impl RedbStore {
             path_opener(path.as_ref().to_path_buf()),
             OpenMode::Existing,
             config,
+            file_name(path.as_ref()),
         )
     }
 
@@ -345,11 +348,17 @@ impl RedbStore {
             let prepared = prepare(&db)?;
             Ok((db, prepared))
         });
-        Self::open_with(opener, OpenMode::Create, config)
+        Self::open_with(opener, OpenMode::Create, config, "backend")
     }
 
-    fn open_with(opener: Opener, mode: OpenMode, config: RedbConfig) -> Result<Self, StorageError> {
-        let probe = IoProbe::new();
+    /// `name` is the file name read traces give the store's backend reads.
+    fn open_with(
+        opener: Opener,
+        mode: OpenMode,
+        config: RedbConfig,
+        name: &str,
+    ) -> Result<Self, StorageError> {
+        let probe = IoProbe::named(name);
         let repairs = Arc::new(AtomicU64::new(0));
         let (db, database_id, report, gc) =
             open_database(&opener, mode, &config, &probe, &repairs)?;
@@ -1058,6 +1067,13 @@ fn insert_only(
     }
 }
 
+/// The last component of `path`, which read traces name its reads by.
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+}
+
 fn path_opener(path: PathBuf) -> Opener {
     Box::new(move |mode, builder, probe, prepare| {
         if mode == OpenMode::Create
@@ -1354,8 +1370,11 @@ pub fn read_only_head(path: impl AsRef<Path>) -> Result<Option<Head>, StorageErr
     Ok(read()?)
 }
 
-impl ObjectReader for RedbStore {
-    fn read_object_bounded(
+impl RedbStore {
+    /// [`ObjectReader::read_object_bounded`] without the read trace's hook,
+    /// which wraps it so that this body compiles as it did before the hook.
+    #[inline(never)]
+    fn object_bounded(
         &self,
         space: SpaceId,
         id: &ObjectId,
@@ -1394,30 +1413,11 @@ impl ObjectReader for RedbStore {
         timing.success();
         Ok(found)
     }
-}
 
-impl VersionedStore for RedbStore {
-    fn database_id(&self) -> DatabaseId {
-        self.database_id
-    }
-
-    fn head(&self) -> Result<Option<Head>, StorageError> {
-        let mut timing = self.timings[2].start();
-        let head = self.with_db(|db| {
-            let txn = db.begin_read()?;
-            let meta = txn.open_table(META)?;
-            let head = match meta.get(HEAD_KEY)? {
-                Some(value) => Some(Head::decode(value.value())?),
-                None => None,
-            };
-            Ok(head)
-        })?;
-        self.stats.head_read();
-        timing.success();
-        Ok(head)
-    }
-
-    fn read_record_bounded(
+    /// [`VersionedStore::read_record_bounded`] without the read trace's
+    /// hook (see [`Self::object_bounded`]).
+    #[inline(never)]
+    fn record_bounded(
         &self,
         table: Table,
         key: &[u8],
@@ -1463,6 +1463,60 @@ impl VersionedStore for RedbStore {
         })?;
         self.stats.record_read(found.as_ref().map(Vec::len));
         timing.success();
+        Ok(found)
+    }
+}
+
+impl ObjectReader for RedbStore {
+    fn read_object_bounded(
+        &self,
+        space: SpaceId,
+        id: &ObjectId,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(started) = trace::start() else {
+            return self.object_bounded(space, id, max_bytes);
+        };
+        let found = self.object_bounded(space, id, max_bytes)?;
+        let bytes = found.as_ref().map_or(0, Vec::len);
+        trace::store_read(started, trace::StoreRead::Object, bytes);
+        Ok(found)
+    }
+}
+
+impl VersionedStore for RedbStore {
+    fn database_id(&self) -> DatabaseId {
+        self.database_id
+    }
+
+    fn head(&self) -> Result<Option<Head>, StorageError> {
+        let mut timing = self.timings[2].start();
+        let head = self.with_db(|db| {
+            let txn = db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let head = match meta.get(HEAD_KEY)? {
+                Some(value) => Some(Head::decode(value.value())?),
+                None => None,
+            };
+            Ok(head)
+        })?;
+        self.stats.head_read();
+        timing.success();
+        Ok(head)
+    }
+
+    fn read_record_bounded(
+        &self,
+        table: Table,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(started) = trace::start() else {
+            return self.record_bounded(table, key, max_bytes);
+        };
+        let found = self.record_bounded(table, key, max_bytes)?;
+        let bytes = found.as_ref().map_or(0, Vec::len);
+        trace::store_read(started, trace::StoreRead::Record, bytes);
         Ok(found)
     }
 
@@ -1886,5 +1940,56 @@ mod metrics_tests {
         assert!(stats.leaf_pages > 0);
         assert_eq!(after.writes, before.writes);
         assert_eq!(after.syncs, before.syncs);
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use arkiv_db_storage::trace;
+
+    #[test]
+    fn reads_and_the_file_reads_below_them_are_traced_on_the_reading_thread() {
+        let dir = std::env::temp_dir().join(format!("redb-read-trace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // No page cache: every page a read needs comes from the file.
+        let store =
+            RedbStore::create(dir.join("node.redb"), RedbConfig::with_cache_size(0)).unwrap();
+        let bytes = vec![7; 3000];
+        let id = keccak256(&bytes).0;
+        let mut batch = CommitBatch::new(
+            None,
+            Head {
+                height: 0,
+                hash: [1; 32],
+            },
+        );
+        batch.put_object(SpaceId::Host, id, bytes.clone());
+        assert!(matches!(store.commit(&batch), CommitOutcome::Committed));
+        let armed = trace::arm(64);
+        let before = store.probe().stats().reads;
+        assert_eq!(store.read_object(SpaceId::Host, &id).unwrap(), Some(bytes));
+        let format = store.read_record(Table::Meta, FORMAT_KEY.as_bytes());
+        assert_eq!(format.unwrap().map(|value| value.len()), Some(4));
+        let reads = store.probe().stats().reads - before;
+        // Another thread's reads are not this trace's.
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.read_object(SpaceId::Host, &id).unwrap());
+        });
+        let traced = armed.finish();
+        let counts = traced.store();
+        assert_eq!((counts.object_reads, counts.object_bytes), (1, 3000));
+        assert_eq!((counts.record_reads, counts.record_bytes), (1, 4));
+        assert!(reads > 0);
+        assert_eq!(traced.backend().reads, reads);
+        assert_eq!(traced.files(), [Box::from("node.redb")]);
+        assert_eq!(traced.io().len() as u64, reads);
+        let listed: u64 = traced.io().iter().map(|io| io.len).sum();
+        assert_eq!(listed, traced.backend().bytes);
+        // Unarmed, nothing is recorded anywhere.
+        assert!(trace::start().is_none());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

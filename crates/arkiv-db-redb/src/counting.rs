@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::metrics::{OperationTiming, OperationTimingSnapshot};
-use arkiv_db_storage::versioned::BackendStats;
+use arkiv_db_storage::{trace, versioned::BackendStats};
 use redb::{BackendError, StorageBackend};
 
 /// Counters shared by every [`CountingBackend`] handle of one store, and a
@@ -30,11 +30,23 @@ pub struct IoProbe {
     lock_calls: AtomicU64,
     killed: AtomicBool,
     timings: [OperationTiming; 4],
+    /// The file name read traces give this probe's reads
+    /// ([`arkiv_db_storage::trace`]).
+    name: Box<str>,
 }
 
 impl IoProbe {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// A probe whose reads read traces attribute to the file `name`
+    /// ([`Self::new`] leaves it empty).
+    pub fn named(name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.into(),
+            ..Self::default()
+        })
     }
 
     /// The counters so far. Reads and writes count successful calls and
@@ -131,6 +143,9 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         let mut timing = self.probe.timings[0].start();
+        // redb reads pages on the thread that asked for them, so this one
+        // belongs to the request a read trace may have armed here.
+        let traced = trace::start();
         self.alive()?;
         self.inner.read(offset, out)?;
         self.probe.reads.fetch_add(1, Ordering::Relaxed);
@@ -138,6 +153,9 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
             .read_bytes
             .fetch_add(out.len() as u64, Ordering::Relaxed);
         timing.success();
+        if let Some(started) = traced {
+            trace::backend_read(started, &self.probe.name, offset, out.len());
+        }
         Ok(())
     }
 
@@ -161,6 +179,7 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut timing = self.probe.timings[1].start();
+        let traced = trace::start();
         self.alive()?;
         self.inner.write(offset, data)?;
         self.probe.writes.fetch_add(1, Ordering::Relaxed);
@@ -168,6 +187,9 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
             .write_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         timing.success();
+        if let Some(started) = traced {
+            trace::backend_write(started, data.len());
+        }
         Ok(())
     }
 

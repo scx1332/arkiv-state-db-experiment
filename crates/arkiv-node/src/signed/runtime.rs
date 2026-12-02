@@ -11,6 +11,7 @@ use super::{
     host::Host,
     light::Light,
     protocol::{SignedBlock, SignedGenesis, SignedHeader, SignedTx, ValidTx},
+    read_trace::ReadTrace,
     reads::{ReadLimits, Reads},
 };
 use crate::health::Health;
@@ -220,6 +221,17 @@ impl Runtime {
         self.reads.limits()
     }
 
+    /// Traces every detached read from now on to `trace` (`--read-trace`).
+    /// A runtime takes one trace; a second is refused.
+    pub fn set_read_trace(&self, trace: ReadTrace) -> Result<()> {
+        self.reads.set_trace(trace)
+    }
+
+    /// The trace detached reads are written to, if any.
+    pub fn read_trace(&self) -> Option<&ReadTrace> {
+        self.reads.trace()
+    }
+
     /// Detached reads currently holding a read permit.
     pub fn reads_in_flight(&self) -> usize {
         self.reads.in_flight()
@@ -324,11 +336,17 @@ impl Runtime {
     /// ([`Self::poll_node`]) while the others wait for theirs.
     pub(super) fn read_node(&self) -> Result<MutexGuard<'_, Node>> {
         let deadline = Instant::now() + READ_LOCK_WAIT;
+        // A traced detached read reports how long it waited for the lock.
+        let traced = arkiv_db_storage::trace::active().then(Instant::now);
         let _turn = self
             .read_turn
             .lock()
             .map_err(|_| ErrorCode::StorageUnavailable)?;
-        self.poll_node(Some(deadline), READ)
+        let node = self.poll_node(Some(deadline), READ);
+        if let Some(started) = traced {
+            super::read_trace::note_lock_wait(started);
+        }
+        node
     }
 
     /// Takes the node lock for a JSON-RPC request, which waits for it
@@ -1244,7 +1262,16 @@ async fn eq_proof(
 ) -> Result<Json> {
     let r: ProofRequest = json_body(body, REQUEST_CAP).await?;
     let request: EqRequest = unpack(&r.request, 4096)?;
-    let admitted = rt.reads.admit()?;
+    let admitted = rt.reads.admit()?.describe(|| {
+        json!({
+            "height": request.snapshot.height,
+            "namespace": request.query.namespace.ordinal(),
+            "attribute": request.query.attribute.as_str(),
+            "value": crate::value_json::to_json(&request.query.value),
+            "limit": request.limit,
+            "cursor": request.continuation.is_some(),
+        })
+    });
     drop(admission);
     admitted
         .run("query/eq", move || {

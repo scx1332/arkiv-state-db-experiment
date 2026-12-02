@@ -2,6 +2,7 @@
 
 use super::{Node, Shared, fetch, snapshot, with_node};
 use crate::http::json_body;
+use crate::value_json::to_json;
 use crate::{
     signed::{ErrorCode, Result},
     simulator::{
@@ -93,7 +94,20 @@ fn resolve(identity: &Identity, header: &crate::Header, query: &Query) -> Result
 pub(super) async fn proof(rt: Shared, body: Body, admission: OwnedSemaphorePermit) -> Result<Json> {
     let raw: CanonicalRequest = json_body(body, REQUEST_CAP).await?;
     let request: RangeRequest = unpack(&raw.request, 4096)?;
-    let admitted = rt.reads.admit()?;
+    let admitted = rt.reads.admit()?.describe(|| {
+        let bound = |bound: &Bound<arkiv_db::Value>| match bound {
+            Bound::Included(value) => json!({"value": to_json(value), "inclusive": true}),
+            Bound::Excluded(value) => json!({"value": to_json(value), "inclusive": false}),
+            Bound::Unbounded => Json::Null,
+        };
+        json!({
+            "height": request.snapshot.height,
+            "namespace": request.query.namespace.ordinal(),
+            "attribute": request.query.attribute.as_str(),
+            "lower": bound(&request.query.lower),
+            "upper": bound(&request.query.upper),
+        })
+    });
     drop(admission);
     admitted
         .run("query/range", move || {

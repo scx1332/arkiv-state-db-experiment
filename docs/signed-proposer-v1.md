@@ -263,7 +263,10 @@ and one whose client disconnects is abandoned; its metered walk stops at the
 next charge and releases its permit. Status, headers, accounts, `eth_*` reads,
 transaction admission and block production therefore do not wait for a
 long count. Those other requests, and every write, are serialized under the
-node lock.
+node lock. With `--read-trace FILE` (producer and full) every detached read
+appends one JSON line to `FILE` saying what it asked, how it ended and what
+it read from the caches, the store and the file
+([read trace](read-trace.md)).
 
 Block production and follower sync are the node lock's writers, and the only
 callers that queue on it. Every other caller polls it, does not try while a

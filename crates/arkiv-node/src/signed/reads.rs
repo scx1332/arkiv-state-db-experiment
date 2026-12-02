@@ -46,11 +46,22 @@
 //!   both cases its [`Interrupt`] is raised; its metered walk (an
 //!   interruptible budget) stops at the next charge and releases its
 //!   permit.
+//!
+//! With `--read-trace FILE` every admitted detached read also writes one
+//! line to that file when its job ends ([`super::read_trace`]): what it
+//! asked, how it ended, and what it read. The collectors are armed on the
+//! blocking thread that runs the job, which does all of its reading there.
+//! A read refused at admission (`ServerBusy`) reads nothing and is not
+//! traced.
 
-use super::{ErrorCode, Result};
+use super::{
+    ErrorCode, Result,
+    read_trace::{Ending, ReadTrace, Recording, Traced},
+};
 use arkiv_db::Interrupt;
+use serde_json::Value as Json;
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -140,6 +151,8 @@ impl ReadLimits {
 pub(super) struct Reads {
     limits: ReadLimits,
     permits: Arc<Semaphore>,
+    /// Where detached reads are traced (`--read-trace`); set once, at start.
+    trace: OnceLock<Arc<ReadTrace>>,
 }
 
 impl Reads {
@@ -148,7 +161,20 @@ impl Reads {
         Ok(Self {
             limits,
             permits: Arc::new(Semaphore::new(limits.concurrency)),
+            trace: OnceLock::new(),
         })
+    }
+
+    /// Traces every detached read admitted from now on to `trace`. Refused
+    /// if a trace is already set.
+    pub(super) fn set_trace(&self, trace: ReadTrace) -> Result<()> {
+        self.trace
+            .set(Arc::new(trace))
+            .map_err(|_| ErrorCode::InvalidRequest.into())
+    }
+
+    pub(super) fn trace(&self) -> Option<&ReadTrace> {
+        self.trace.get().map(|trace| &**trace)
     }
 
     pub(super) fn limits(&self) -> ReadLimits {
@@ -171,6 +197,8 @@ impl Reads {
         Ok(Admitted {
             permit,
             deadline: self.limits.deadline,
+            trace: self.trace.get().cloned(),
+            request: Json::Null,
         })
     }
 }
@@ -179,6 +207,9 @@ impl Reads {
 pub(super) struct Admitted {
     permit: OwnedSemaphorePermit,
     deadline: Duration,
+    trace: Option<Arc<ReadTrace>>,
+    /// What the read asked, for its trace line.
+    request: Json,
 }
 
 /// Raises the read's interrupt when the awaiting request goes away: the
@@ -193,21 +224,36 @@ impl Drop for RaiseOnDrop {
 }
 
 impl Admitted {
+    /// Says what the read asks, for its trace line. `describe` runs only
+    /// when the node traces reads.
+    pub(super) fn describe(mut self, describe: impl FnOnce() -> Json) -> Self {
+        if self.trace.is_some() {
+            self.request = describe();
+        }
+        self
+    }
+
     /// Runs `job` on a blocking thread inside an interrupt scope, holding
     /// the permit until the job returns. `job` captures under the node lock,
     /// releases it and evaluates; its metered reads must use interruptible
-    /// budgets. `label` names the read in the log line of an interrupted one.
-    pub(super) async fn run<T: Send + 'static>(
+    /// budgets. `label` names the read in the log line of an interrupted one
+    /// and in its trace line.
+    pub(super) async fn run<T: Traced + Send + 'static>(
         self,
         label: &str,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let interrupt = Interrupt::new();
         let _raise = RaiseOnDrop(interrupt.clone());
+        let recording = self
+            .trace
+            .map(|trace| Recording::new(trace, label, self.request, self.deadline));
         let label = label.to_owned();
         let permit = self.permit;
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            // The job reads on this thread only, so the trace is armed here.
+            let running = recording.map(Recording::start);
             let started = Instant::now();
             let result = interrupt.scope(job);
             if interrupt.is_raised() {
@@ -215,7 +261,13 @@ impl Admitted {
                     "signed node: {label} read interrupted after {} ms",
                     started.elapsed().as_millis()
                 );
+                if let Some(running) = running {
+                    running.finish::<T>(Ending::Interrupted);
+                }
                 return Err(ErrorCode::ReadDeadlineExceeded.into());
+            }
+            if let Some(running) = running {
+                running.finish(Ending::Returned(&result));
             }
             result
         });

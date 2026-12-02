@@ -15,3 +15,5 @@ e62a355165b60e90c07d510eb15fcffbd53dabe5:scripts/genesis-bundle-smoke.py:generic
 e62a355165b60e90c07d510eb15fcffbd53dabe5:scripts/genesis-bundle-smoke.py:generic-api-key:133
 # entity keys of the genesis smoke fixture (keccak hashes, not secrets)
 e62a355165b60e90c07d510eb15fcffbd53dabe5:scripts/genesis-bundle-smoke.py:generic-api-key:139
+# entity key of a synthetic entity in a sample trace line (a keccak hash, not a secret)
+df8676523f6aef79e18da1ab1c049b4d54979154:docs/read-trace.md:generic-api-key:56

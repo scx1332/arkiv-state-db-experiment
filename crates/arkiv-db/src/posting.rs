@@ -621,6 +621,17 @@ enum RangeState<'l, L: ?Sized> {
     },
 }
 
+impl<L: ?Sized> PostingRange<'_, L> {
+    /// A range over `ids`, strictly ascending, read from memory like a
+    /// direct posting's: the merged direct postings of a run.
+    pub(crate) fn sorted(ids: Arc<[RecordId]>) -> Self {
+        Self {
+            state: RangeState::Direct { ids, next: 0 },
+            done: false,
+        }
+    }
+}
+
 impl<L: NodeLoader<Container> + ?Sized> PostingRange<'_, L> {
     /// The directory's node visits and loads so far (none for a direct
     /// posting, whose ids are in its term entry).

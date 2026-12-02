@@ -257,8 +257,10 @@ the `typed::planner` module documentation):
    literals on one `(name, type)` form one run over their intersected bounds;
    each run is walked as above (`TermSeek` 1, `TermVisit` 1 per qualifying
    term) and summed, stopping (the run becomes a row probe) once its matches
-   plus terms reach the cheapest source so far or after 65,536 terms while
-   another source competes.
+   plus terms reach the cheapest source so far (for a page with no posting
+   and no `NotEq`, the live row count) or after 65,536 terms. A page group
+   whose run stopped at 65,536 terms may re-plan once with longer walks
+   (below).
 2. The driver is the smallest positive posting or the cheapest completed run
    (ties: a posting, then the earlier literal); with neither, the smallest
    `NotEq` existence posting, else the row map. Other positive postings
@@ -279,6 +281,57 @@ the `typed::planner` module documentation):
    run's summed matches or the live row count, less absent postings that are
    pairwise disjoint and inside the driver; any other group, and overlapping
    groups, are enumerated as in step 3 without row charges.
+
+**Re-planning a page group.** A run stopped at 65,536 terms becomes row
+probes: the group's other source drives it, or the row map, and every
+candidate's row is loaded to test the run's literals. When the run's
+matches lie far from the cursor in id order nearly every candidate fails:
+a page over a `matchid` range of about 500,000 distinct values read 181,000
+rows that way on the 16.8-million-entity store and reached the 30 s read
+deadline without answering. A planned page read may therefore allow its
+groups one re-plan with `Budget::walk_long_runs(terms)`:
+
+- The first plan of every page group is the one above. A group whose plan
+  stopped a run at its cap counts its *probe misses*: candidates whose
+  loaded row failed a literal (absent postings and followers, which reject
+  without the row, do not count).
+- At the 2,048th miss (`REPLAN_MISSES`), if the read still has more than
+  65,536 terms of its allowance left, the group is planned again, once,
+  from the id after that candidate. The re-plan follows the same rules but
+  walks each run up to what is left of the allowance (never below 65,536),
+  and still at most 65,536 chunked postings (more than seven ids): merging
+  a run positions every posting at the cursor first, uncharged, and a
+  chunked one's directory must be read for that. Its terms come off the
+  allowance whether or not the run completes. The cost comparison is
+  unchanged, so the run drives only if its matches plus terms stay below
+  the cheapest other source (or the live row count); a posting it beat
+  becomes its follower. The new plan's stream replaces the group's, and the
+  group never re-plans again, whatever the outcome.
+- The allowance is per read, shared by its groups in the order they
+  re-plan, and at most `LONG_RUN_TERMS` = 2^20 (1,048,576) terms: 10.5
+  million units of `TermVisit` on the GLM schedule, under half the node's
+  25-million-unit read budget.
+- A completed walk keeps the ids of its direct postings from the cursor on
+  and merges them as one sorted list beside its chunked postings: at most
+  seven ids per term, 8 bytes each, typically one, so about 8 MiB for an
+  allowance's worth of single-id terms.
+
+A stream planned from an id yields exactly the matches from that id on, so
+rows, order, cursors and `next` are those of the first plan. The re-plan is
+charged as a plan is (`TermSeek` 1 per lookup, `TermVisit` 1 per term), with
+no second `QueryGroup`, then the new driver's entries as usual. A page
+whose matches are close to the cursor (at least about 5% of the candidates
+for a page of 100) never reaches 2,048 misses and costs what it did. The
+most a re-plan adds is one group's lookups plus the read's allowance of
+term visits (10.5 million units and about 21,000 term-map node loads at
+2^20 terms), after the 2,048 row loads the first plan made anyway; when the
+run is longer than the allowance, that walk is spent and the rows go on.
+Every page re-plans afresh, so a read that pages through many matches in
+one request (an offset or sort walk) should not allow it. The node allows
+it for the page an `arkiv_query` returns only, up to what its read budget
+has left beyond a full 8 MiB page's `ReadByte`s, divided by the price of
+`TermVisit` (all of `LONG_RUN_TERMS` for a fresh request); counts never
+re-plan, and offset and sort walks are given no allowance.
 
 Under the vectors below, a planned count of match-all is 1 + 5 = 6, of
 `Exists(price, I64)` 1 + 5 + 4 = 10, and of `NotEq(kind, "pen")` 1 + 5 + 4 + 4

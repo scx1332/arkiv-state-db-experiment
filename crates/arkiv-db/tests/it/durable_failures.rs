@@ -20,7 +20,7 @@ use arkiv_db::{
 };
 use arkiv_db_memory::MemoryVersionedStore;
 use arkiv_db_storage::{
-    testing::{CommitFault, FaultyStore, ReadScope},
+    testing::{CommitFault, FaultyStore},
     versioned::{
         CommitBatch, CommitOutcome, Head, Health, ObjectId, SpaceId, Table, VersionedStore,
     },
@@ -95,6 +95,43 @@ fn failed_health_cannot_be_bypassed_by_a_warm_cache_and_recovery_clears_it() {
             .is_err()
     );
     assert_eq!(doomed_branch.try_seal().unwrap_err(), EngineError::Poisoned);
+}
+
+#[test]
+fn a_failed_store_and_every_recovery_reach_the_cached_manifests() {
+    let (store, mut engine) = seeded();
+    let candidate = put_candidate(&engine, b"new");
+    commit(&mut engine, candidate);
+    // The record reads of opening a snapshot, and its value.
+    let opened = |engine: &DurableEngine, sequence: u64| {
+        let before = store.stats();
+        let snapshot = engine.snapshot(snapshot_id(sequence)).unwrap();
+        let reads = store.stats().since(&before).record_reads;
+        (reads, value(&snapshot))
+    };
+    assert_eq!(opened(&engine, 1), (0, b"old".to_vec()));
+    // A failed store refuses the head and a cached height alike.
+    store.latch(StorageError::new(StorageErrorKind::Io, "latched"));
+    for sequence in [1, 2] {
+        let refused = engine.snapshot(snapshot_id(sequence)).unwrap_err();
+        assert_eq!(storage_kind(refused), StorageErrorKind::Io);
+    }
+    // A recovery forgets them: height 1 is read and validated again.
+    assert_eq!(engine.recover().unwrap(), Recovery::Ready);
+    assert_eq!(opened(&engine, 1), (3, b"old".to_vec()));
+    assert_eq!(opened(&engine, 1), (0, b"old".to_vec()));
+    assert_eq!(opened(&engine, 2), (0, b"new".to_vec()));
+    // So does the recovery of a prepared publication.
+    let candidate = put_candidate(&engine, b"newer");
+    engine.prepare(candidate).unwrap();
+    store.push_commit_fault(FAULTS_NOT_APPLIED[1]);
+    assert!(matches!(
+        engine.commit().unwrap(),
+        Publication::Indeterminate(_)
+    ));
+    assert_eq!(engine.recover_pending().unwrap(), Recovery::RetryPrepared);
+    assert_eq!(opened(&engine, 1), (3, b"old".to_vec()));
+    assert_eq!(opened(&engine, 2), (0, b"new".to_vec()));
 }
 
 #[test]
@@ -204,7 +241,9 @@ fn reader_recovery_rejects_old_candidates_but_keeps_pinned_snapshots_readable() 
     let (store, mut engine) = seeded();
     let candidate = put_candidate(&engine, b"old generation");
     let pinned = engine.head_snapshot();
-    store.fail_reads(ReadScope::Records, StorageErrorKind::Io, Some(1));
+    // The head's manifest is in memory: no record read, so the failure is
+    // latched directly, and even the head is refused until recovery.
+    store.latch(StorageError::new(StorageErrorKind::Io, "latched"));
     assert!(engine.snapshot(engine.head()).is_err());
     assert_eq!(engine.recover().unwrap(), Recovery::Ready);
     assert_eq!(
@@ -317,6 +356,10 @@ fn corruptible() -> (Arc<Faults>, DurableEngine) {
 fn missing_old_manifest_is_corruption_while_future_snapshot_is_unknown() {
     let (store, engine) = corruptible();
     store.override_record(Table::Manifests, &1_u64.to_be_bytes(), None);
+    // The engine that committed height 1 holds its manifest and does not
+    // read it again; a reopened one reads it and finds it missing.
+    drop(engine);
+    let engine = DurableEngine::open(store.clone(), genesis(), Options::default()).unwrap();
     assert_eq!(
         storage_kind(engine.snapshot(snapshot_id(1)).unwrap_err()),
         StorageErrorKind::Corrupt

@@ -1108,6 +1108,10 @@ struct GroupStream<'a, 'q> {
     head: Option<RecordId>,
     /// The head's row when a probe or a row-map source already loaded it.
     head_row: Option<StoredRecord>,
+    /// Planned page groups whose first plan stopped a run at its cap, in a
+    /// read that allows longer walks: what re-planning it once takes (see
+    /// [`planner::missed`]).
+    replan: Option<planner::Replan<'a, 'q>>,
 }
 
 impl<'a, 'q> GroupStream<'a, 'q> {
@@ -1165,6 +1169,7 @@ impl<'a, 'q> GroupStream<'a, 'q> {
             probes,
             head: None,
             head_row: None,
+            replan: None,
         }
     }
 
@@ -1193,6 +1198,10 @@ impl<'a, 'q> GroupStream<'a, 'q> {
     /// postings and last against the remaining literals on its row. A
     /// written group has neither, so its candidates come from
     /// [`Source::next`] alone and its charges are exactly the written rules.
+    /// A planned page group may replace its source, followers and probes
+    /// once, after enough candidates failed its probes
+    /// ([`planner::missed`]): the new stream starts after the last
+    /// candidate, so it yields exactly the matches still to come.
     fn pull(
         &mut self,
         state: &TypedState,
@@ -1244,6 +1253,9 @@ impl<'a, 'q> GroupStream<'a, 'q> {
                 self.head_row = loaded;
                 return Ok(());
             }
+            // A loaded row failed a literal: a probe miss, which may
+            // re-plan the group from the next id on.
+            planner::missed(self, state, id, meter)?;
         }
     }
 

@@ -1,7 +1,10 @@
 //! Durable engine-only publications over a [`VersionedStore`].
 //!
 //! All retained states live in storage. The facade retains one stored-root
-//! head and at most one bounded prepared batch, never a history vector.
+//! head and at most one bounded prepared batch, never a history vector; it
+//! also keeps the validated manifests of up to [`MANIFEST_CACHE`] recent
+//! heights (plain data, no snapshot or pin), so that opening a retained
+//! snapshot reads no record (see [`DurableEngine::snapshot`]).
 //! Callers grant it exclusive writer/recovery authority over the store.
 //! This profile stores no node blocks, receipts or signing state.
 //!
@@ -33,8 +36,9 @@ pub use prepare::PreparationStats;
 use retention::RetentionState;
 pub use retention::{Retention, RetentionStatus};
 use std::{
+    collections::BTreeMap,
     fmt,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
 };
 
 /// Visits a staging walk spends per object it stages, at most (state layout
@@ -221,6 +225,66 @@ struct Prepared {
     records: records::RecordFloor,
 }
 
+/// Most manifests of heights below the head that an engine keeps for
+/// [`DurableEngine::snapshot`]. About 600 bytes each.
+pub const MANIFEST_CACHE: usize = 256;
+
+/// Manifests of retained heights below the head, as [`read_manifest`]
+/// returned them, each with the context generation it was read under.
+///
+/// Every entry is what the store holds for its height and keeps holding
+/// while the height is retained: a manifest is written once, by the commit
+/// of its height, and deleted only with the records of a height below the
+/// record floor, which never passes the state floor. A lookup is made only
+/// after the floor check of the read, and only an entry of the current
+/// generation answers, so a recovery (which advances the generation)
+/// discards every entry. Entries below the floor are dropped whenever one
+/// is added, and the least recently used goes first when it is full.
+#[derive(Default)]
+struct ManifestCache {
+    entries: BTreeMap<u64, CachedManifest>,
+    /// Advances on every insertion and hit.
+    clock: u64,
+}
+
+struct CachedManifest {
+    generation: u64,
+    manifest: Arc<EngineManifest>,
+    used: u64,
+}
+
+impl ManifestCache {
+    fn get(&mut self, sequence: u64, generation: u64) -> Option<Arc<EngineManifest>> {
+        let entry = self
+            .entries
+            .get_mut(&sequence)
+            .filter(|entry| entry.generation == generation)?;
+        self.clock += 1;
+        entry.used = self.clock;
+        Some(entry.manifest.clone())
+    }
+
+    fn insert(&mut self, generation: u64, manifest: Arc<EngineManifest>, floor: u64) {
+        self.clock += 1;
+        let entry = CachedManifest {
+            generation,
+            manifest,
+            used: self.clock,
+        };
+        self.entries.insert(entry.manifest.sequence, entry);
+        self.entries = self.entries.split_off(&floor);
+        while self.entries.len() > MANIFEST_CACHE {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(sequence, _)| *sequence)
+                .expect("the cache is not empty");
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 /// Noncanonical resident-state and preparation counters; backend/caller
 /// transient ownership is reported separately, not hidden in cache bytes.
 #[derive(Clone, Debug)]
@@ -255,6 +319,8 @@ pub struct DurableEngine {
     gc: bool,
     /// The record floor of the durable head.
     records: records::RecordFloor,
+    /// Validated manifests of recent heights below the head.
+    manifests: Mutex<ManifestCache>,
 }
 impl fmt::Debug for DurableEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -759,6 +825,7 @@ impl DurableEngine {
             retention,
             gc: collects,
             records,
+            manifests: Mutex::default(),
         })
     }
 
@@ -826,6 +893,13 @@ impl DurableEngine {
     /// floor that rises after the check can no longer pass an accepted
     /// reader unnoticed. The handle keeps the pin until its last clone is
     /// dropped and keeps reading even if the floor passes it meanwhile.
+    ///
+    /// The manifest of `id` comes from memory when it can: the head's is the
+    /// engine's own, and a height below it is answered by the manifest
+    /// cache ([`MANIFEST_CACHE`] heights) once read and validated, or once
+    /// the head moved past it. Otherwise it is read and validated from the
+    /// store (three record reads) and cached. A store that is unavailable
+    /// or failed is refused first, as before.
     pub fn snapshot(&self, id: SnapshotId) -> Result<Snapshot, DurableError> {
         self.snapshot_hooked(id, &mut || {})
     }
@@ -837,7 +911,7 @@ impl DurableEngine {
         id: SnapshotId,
         pinned: &mut dyn FnMut(),
     ) -> Result<Snapshot, DurableError> {
-        self.context.generation()?;
+        let generation = self.context.generation()?;
         if id > self.head() {
             return Err(EngineError::UnknownSnapshot(id).into());
         }
@@ -845,7 +919,32 @@ impl DurableEngine {
         pinned();
         // On refusal the pin is dropped with the error return.
         self.check_retained(id)?;
-        let manifest = read_manifest(self.context.store.as_ref(), &self.genesis, id.sequence())?;
+        if id == self.head() {
+            return self.open_at(id, &self.manifest, pin);
+        }
+        let cached = self.manifest_cache().get(id.sequence(), generation);
+        let manifest = match cached {
+            Some(manifest) => manifest,
+            None => {
+                let manifest = Arc::new(read_manifest(
+                    self.context.store.as_ref(),
+                    &self.genesis,
+                    id.sequence(),
+                )?);
+                self.cache_manifest(generation, manifest.clone());
+                manifest
+            }
+        };
+        self.open_at(id, &manifest, pin)
+    }
+
+    /// Snapshot `id` from its validated `manifest`, holding `pin`.
+    fn open_at(
+        &self,
+        id: SnapshotId,
+        manifest: &EngineManifest,
+        pin: retention::Pin,
+    ) -> Result<Snapshot, DurableError> {
         Snapshot::from_header(
             id,
             manifest.parent.map(|p| SnapshotId::from_sequence(p.0)),
@@ -856,6 +955,19 @@ impl DurableEngine {
             Some(pin),
         )
         .map_err(Into::into)
+    }
+
+    fn manifest_cache(&self) -> std::sync::MutexGuard<'_, ManifestCache> {
+        self.manifests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Caches the validated `manifest` of a retained height below the head,
+    /// read or held under context `generation`.
+    fn cache_manifest(&self, generation: u64, manifest: Arc<EngineManifest>) {
+        let floor = self.retention.floor();
+        self.manifest_cache().insert(generation, manifest, floor);
     }
 
     pub fn begin(
@@ -1033,10 +1145,12 @@ impl DurableEngine {
             CommitOutcome::Committed => {
                 let p = self.pending.take().expect("prepared checked");
                 self.head = p.snapshot;
-                self.manifest = p.manifest;
+                let parent = std::mem::replace(&mut self.manifest, p.manifest);
                 self.retention.committed(p.floor);
                 self.records = p.records;
                 self.state = WriterState::Ready;
+                // The old head's manifest is the stored one of its height.
+                self.cache_manifest(generation, Arc::new(parent));
                 Ok(Publication::Committed(p.info))
             }
             CommitOutcome::NotCommitted(e) => {
@@ -1064,7 +1178,18 @@ impl DurableEngine {
         Ok(())
     }
 
+    /// Drops every cached manifest. A recovery advances the context
+    /// generation, which already keeps them from answering; this frees them.
+    fn forget_manifests(&mut self) {
+        self.manifests
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
     pub fn recover_pending(&mut self) -> Result<Recovery, DurableError> {
+        self.forget_manifests();
         let pending = self.pending.as_ref().ok_or(DurableError::NoPrepared)?;
         self.state = WriterState::Unavailable;
         let actual = self.context.recover(|| {
@@ -1110,6 +1235,7 @@ impl DurableEngine {
         if self.pending.is_some() {
             return Err(DurableError::AlreadyPrepared);
         }
+        self.forget_manifests();
         self.state = WriterState::Unavailable;
         self.context.recover(|| {
             if read_open(

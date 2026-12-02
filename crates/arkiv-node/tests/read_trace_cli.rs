@@ -313,10 +313,19 @@ fn detached_reads_write_one_line_each_with_what_they_read() {
     assert_eq!(get["request"], json!({"key": entity, "block": null}));
     assert_eq!(get["result"]["entities"], 1);
     assert_eq!(get["height"], 0);
-    // A key lookup is the `$key` term's posting, then the row: both were
-    // loaded by the query before it, and are cached now.
-    for map in ["terms", "rows"] {
-        assert!(get["maps"][map]["nodeHits"].as_u64().unwrap() > 0, "{get}");
+    // A key lookup is the key map, then the row: the row was loaded by the
+    // query before it and is cached now. No term is read.
+    assert!(
+        get["maps"]["rows"]["nodeHits"].as_u64().unwrap() > 0,
+        "{get}"
+    );
+    let keys = &get["maps"]["keys"];
+    let loads = keys["nodeHits"].as_u64().unwrap() + keys["nodeMisses"].as_u64().unwrap();
+    assert!(loads > 0, "{get}");
+    assert!(get["maps"]["terms"].is_null(), "{get}");
+    // Each pinned the head, whose manifest the engine holds: no record read.
+    for line in [query, get, counted] {
+        assert_eq!(line["store"]["recordReads"], 0, "{line}");
     }
 
     assert_eq!(counted["ok"], true);

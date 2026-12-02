@@ -8,15 +8,22 @@
 //! lock, which checks heights and pins the snapshot, and [run](Planned::run)
 //! after it is released (see [`super::reads`]). [`dispatch`] does both.
 //!
-//! All three evaluate with planned budgets ([`Budget::planned`]): each
-//! AND-group is driven by its cheapest index source and counts use stored
-//! posting sizes, so the clause order of a query does not decide its cost,
-//! and the rows, cursors and counts are exactly the written evaluation's. Their
-//! group and literal bounds are the genesis limits unless the node's
-//! [`ReadLimits`] (`--read-max-groups`, `--read-max-literals`) raise them;
-//! a query beyond them still takes the bounded scan fallback (pages) or is
-//! refused (counts). Block execution evaluates no SDK query, so neither
-//! choice reaches consensus.
+//! `arkiv_query` and `arkiv_getEntityCount` evaluate with planned budgets
+//! ([`Budget::planned`]): each AND-group is driven by its cheapest index
+//! source and counts use stored posting sizes, so the clause order of a
+//! query does not decide its cost, and the rows, cursors and counts are
+//! exactly the written evaluation's. Their group and literal bounds are the
+//! genesis limits unless the node's [`ReadLimits`] (`--read-max-groups`,
+//! `--read-max-literals`) raise them; a query beyond them still takes the
+//! bounded scan fallback (pages) or is refused (counts). Block execution
+//! evaluates no SDK query, so neither choice reaches consensus. A page's
+//! read also lets a group whose range or prefix run was stopped at its cap
+//! re-plan once, after 2,048 candidates failed its row probes, walking up
+//! to [`arkiv_db::LONG_RUN_TERMS`] terms as far as its remaining budget
+//! allows beside a full page ([`long_run_terms`]), so that the run can
+//! drive the rest of the page instead of a scan of rows. `arkiv_getEntity`
+//! reads the record by its key (the key map, then the row) and answers what
+//! the one-row `$key` query answered.
 //!
 //! Entities follow the user-defined-columns model: every user attribute is
 //! returned, indexed or not, but a predicate on a user name only ever
@@ -194,8 +201,16 @@ pub enum Planned {
         bounds: QueryLimits,
     },
     Page(Box<PageRead>),
-    /// `arkiv_getEntity`: a one-row page whose row, or `null`, is the result.
-    Entity(Box<PageRead>),
+    /// `arkiv_getEntity`: the entity bound to a key, or `null`.
+    Entity(EntityRead),
+}
+
+/// `arkiv_getEntity` with every check against the node done: the key and
+/// the pinned snapshot it is read at.
+pub struct EntityRead {
+    snapshot: Snapshot,
+    key: RecordKey,
+    bounds: QueryLimits,
 }
 
 pub struct PageRead {
@@ -220,9 +235,7 @@ pub fn plan(host: &Host, method: &str, params: &Json, reads: ReadLimits) -> Opti
     Some(match method {
         "arkiv_query" => plan_query(host, params, bounds, reads.max_offset)
             .map(|page| Planned::Page(Box::new(page))),
-        "arkiv_getEntity" => {
-            plan_entity(host, params, bounds).map(|page| Planned::Entity(Box::new(page)))
-        }
+        "arkiv_getEntity" => plan_entity(host, params, bounds).map(Planned::Entity),
         "arkiv_getEntityCount" => plan_count(host, params, bounds),
         "arkiv_getBlockTiming" => empty_params(params)
             .and_then(|()| {
@@ -263,13 +276,7 @@ impl Planned {
                 Ok(json!(n))
             }
             Self::Page(page) => page.run(),
-            Self::Entity(page) => {
-                let mut result = page.run()?;
-                Ok(match result["data"].as_array_mut() {
-                    Some(rows) if !rows.is_empty() => rows.swap_remove(0),
-                    _ => Json::Null,
-                })
-            }
+            Self::Entity(entity) => entity.run(),
         }
     }
 }
@@ -323,7 +330,9 @@ fn count_matches(
 }
 
 /// One native page of entities, charged to `budget`, or `None` before the
-/// entity namespace exists.
+/// entity namespace exists. `long_runs`: the value terms its re-planned
+/// groups may walk ([`long_run_terms`]).
+#[allow(clippy::too_many_arguments)]
 fn native_page(
     snapshot: &Snapshot,
     query: &Query,
@@ -331,6 +340,7 @@ fn native_page(
     limit: usize,
     cursor: Option<&Cursor>,
     bounds: QueryLimits,
+    long_runs: u64,
     budget: &mut u64,
 ) -> Read<Option<QueryPage>> {
     match snapshot
@@ -340,7 +350,7 @@ fn native_page(
             projection,
             limit,
             cursor,
-            read_budget(*budget, bounds),
+            read_budget(*budget, bounds).walk_long_runs(long_runs),
         )
         .map_err(Error::from)?
     {
@@ -498,29 +508,65 @@ fn selection(value: Option<&Json>) -> Result<Selection> {
     })
 }
 
+/// The fields `arkiv_getEntity` returns: every `select` key but
+/// `attributeSchema`.
+fn entity_fields() -> Json {
+    json!({
+        "key": true, "owner": true, "creator": true, "createdAt": true,
+        "updatedAt": true, "expiresAt": true, "creationFlags": true,
+        "attributes": true,
+    })
+}
+
+/// The `0x` hex entity key of `arkiv_getEntity`, in either case.
+fn entity_key(arg: &Json) -> Result<&str> {
+    Ok(arg
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(ErrorCode::InvalidParams)?)
+}
+
 /// `arkiv_getEntity`: `[key]` at the head, or `[key, block]` as of a retained
 /// block (a hex quantity or a number). The SDK's single-entity read: every
 /// field except `attributeSchema`, or `null` when no live entity has the key.
 /// Expired entities are purged when their block is built, so a snapshot holds
-/// only live ones. Planned as the one-row `$key` query it is equivalent to.
-fn plan_entity(host: &Host, params: &Json, bounds: QueryLimits) -> Read<PageRead> {
+/// only live ones. Read by the key (the key map, then the row), with the
+/// checks, the answer and the errors of the one-row `$key` query it is
+/// equivalent to ([`plan_entity_query`]).
+fn plan_entity(host: &Host, params: &Json, bounds: QueryLimits) -> Read<EntityRead> {
     let args = params
         .as_array()
         .filter(|p| !p.is_empty() && p.len() <= 2)
         .ok_or(ErrorCode::InvalidParams)?;
-    let key = args[0]
-        .as_str()
-        .and_then(|s| s.strip_prefix("0x"))
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    let key = entity_key(&args[0])?;
+    let height = match args.get(1).filter(|b| !b.is_null()) {
+        Some(block) => quantity(block)?,
+        None => host.head.height,
+    };
+    if height > host.head.height {
+        return Err(unknown_block(height, host.head.height));
+    }
+    host.require_state(height)?;
+    let key = alloy_primitives::hex::decode(key).map_err(|_| ErrorCode::InvalidParams)?;
+    let key = RecordKey::new(&key).ok_or(ErrorCode::InvalidParams)?;
+    Ok(EntityRead {
+        snapshot: host.state(height)?,
+        key,
+        bounds,
+    })
+}
+
+/// `arkiv_getEntity` as the one-row `$key` query, as it was served before
+/// it read by key: the oracle of its tests.
+#[cfg(test)]
+fn plan_entity_query(host: &Host, params: &Json, bounds: QueryLimits) -> Read<PageRead> {
+    let args = params
+        .as_array()
+        .filter(|p| !p.is_empty() && p.len() <= 2)
         .ok_or(ErrorCode::InvalidParams)?;
-    let mut options = json!({
-        "select": {
-            "key": true, "owner": true, "creator": true, "createdAt": true,
-            "updatedAt": true, "expiresAt": true, "creationFlags": true,
-            "attributes": true,
-        },
-        "limit": 1,
-    });
+    let key = entity_key(&args[0])?;
+    let mut options = json!({"select": entity_fields(), "limit": 1});
     if let Some(block) = args.get(1).filter(|b| !b.is_null()) {
         options["atBlock"] = json!(quantity(block)?);
     }
@@ -533,6 +579,44 @@ fn plan_entity(host: &Host, params: &Json, bounds: QueryLimits) -> Read<PageRead
         bounds,
         None,
     )
+}
+
+impl EntityRead {
+    /// The entity, or `null`: a record read by key, charged to the read
+    /// budget. Its row is projected and size-checked as the one-row page of
+    /// the `$key` query was: an entity alone above the page's share of the
+    /// 8 MiB response cap is refused with the same message. (The page
+    /// around it added under 4 KiB, so the cap of the whole response never
+    /// decided.)
+    fn run(self) -> Read<Json> {
+        let mut budget = READ_BUDGET;
+        let read = self
+            .snapshot
+            .try_get_record(
+                arkiv::entity_namespace(),
+                &self.key,
+                &Projection::ALL,
+                read_budget(budget, self.bounds),
+            )
+            .map_err(Error::from)?;
+        let row = match read {
+            Ok(read) => {
+                charge(&mut budget, &read.receipt)?;
+                read.value
+            }
+            // Before the entity namespace exists there are no entities.
+            Err(r) if r.reason == arkiv_db::Rejection::UnknownNamespace => None,
+            Err(r) => return Err(read_error(r)),
+        };
+        let Some(row) = row else {
+            return Ok(Json::Null);
+        };
+        let entity = project(&row, &entity_fields())?;
+        if rows_within(std::slice::from_ref(&entity), PAGE_BYTES)? == 0 {
+            return Err(limits("one entity alone exceeds the 8 MiB response cap").into());
+        }
+        Ok(entity)
+    }
 }
 
 /// `arkiv_query`: `[query, options?]`. Options: `atBlock`, `select`, `limit`,
@@ -740,6 +824,20 @@ impl PageRead {
     }
 }
 
+/// The value terms the re-planned groups of a page read with `budget` units
+/// left may walk ([`arkiv_db::Budget::walk_long_runs`]): what is left
+/// beyond the row bytes of a full page ([`PAGE_BYTES`] of `ReadByte`), at
+/// the price of a `TermVisit`. A fresh read gets the engine's whole
+/// [`arkiv_db::LONG_RUN_TERMS`] (10.5 million units on the GLM schedule); one
+/// whose count or offset walk spent most of its budget gets less or none, so
+/// a walk never takes the room its page's rows need. Only a page read opts
+/// in: an offset or sort walk plans its groups again every
+/// [`ReadLimits::WALK_PAGE`] matches and could walk a long run each time.
+fn long_run_terms(pricing: &PriceSchedule, budget: u64) -> u64 {
+    let rows = (PAGE_BYTES as u64).saturating_mul(pricing.price(OperationClass::ReadByte));
+    budget.saturating_sub(rows) / pricing.price(OperationClass::TermVisit).max(1)
+}
+
 /// The least units a walk charges for each match it passes: `ResultRow` 1
 /// with `bytes` of the projection, and the step of the source that found
 /// the match (a posting entry, a row visit or a repositioning).
@@ -924,6 +1022,7 @@ fn read_page(window: &Window<'_>, mut cursor: Option<Cursor>, budget: &mut u64) 
                 size,
                 cursor.as_ref(),
                 bounds,
+                0,
                 budget,
             )?
             else {
@@ -962,6 +1061,7 @@ fn read_page(window: &Window<'_>, mut cursor: Option<Cursor>, budget: &mut u64) 
             page_size,
             cursor.as_ref(),
             bounds,
+            long_run_terms(snapshot.pricing(), *budget),
             budget,
         )?
         else {
@@ -1032,6 +1132,7 @@ fn scan_count(
             limits.max_page,
             cursor.as_ref(),
             bounds,
+            0,
             budget,
         )?
         else {
@@ -1128,6 +1229,7 @@ fn sorted_page(window: &Window<'_>, order: &Order, budget: &mut u64) -> Read<Vec
             page_size,
             cursor.as_ref(),
             bounds,
+            0,
             budget,
         )?
         else {

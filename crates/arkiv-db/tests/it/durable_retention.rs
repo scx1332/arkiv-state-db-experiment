@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use arkiv_db::{
     EngineError, StorageErrorKind,
-    durable::{DurableEngine, DurableError, Options, Retention, reachability::reachability},
+    durable::{
+        DurableEngine, DurableError, MANIFEST_CACHE, Options, Retention, reachability::reachability,
+    },
 };
 use arkiv_db_memory::MemoryVersionedStore;
 use arkiv_db_storage::versioned::{SpaceId, Table, VersionedStore};
@@ -133,6 +135,80 @@ fn window_zero_serves_only_the_head() {
     );
     assert_eq!(pruned(&engine, 2), (2, 3));
     assert_eq!(pruned(&engine, 0), (0, 3));
+}
+
+/// The record reads of opening snapshot `sequence`, whose value must be its
+/// own sequence number (the state of that height and no other).
+fn opened(engine: &DurableEngine, store: &MemoryVersionedStore, sequence: u64) -> u64 {
+    let before = store.stats();
+    let snapshot = engine.snapshot(snapshot_id(sequence)).unwrap();
+    let reads = store.stats().since(&before).record_reads;
+    assert_eq!(
+        value(&snapshot),
+        sequence.to_be_bytes(),
+        "height {sequence}"
+    );
+    reads
+}
+
+#[test]
+fn snapshots_take_their_manifest_from_memory_inside_the_window() {
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut engine = initialize(store.clone(), options(Retention::Window(3)));
+    advance(&mut engine, 10);
+    drop(engine);
+    // A reopened engine has nothing cached but its head.
+    let mut engine =
+        DurableEngine::open(store.clone(), genesis(), options(Retention::Window(3))).unwrap();
+    assert_eq!(engine.state_floor(), snapshot_id(7));
+    assert_eq!(opened(&engine, &store, 10), 0);
+    // A lower height: its manifest and the index entries of it and its
+    // parent, once; then from memory.
+    assert_eq!(opened(&engine, &store, 8), 3);
+    assert_eq!(opened(&engine, &store, 8), 0);
+    // A commit keeps the old head's manifest.
+    advance(&mut engine, 1);
+    assert_eq!(engine.state_floor(), snapshot_id(8));
+    for sequence in [11, 10, 8] {
+        assert_eq!(opened(&engine, &store, sequence), 0);
+    }
+    assert_eq!(opened(&engine, &store, 9), 3);
+    // The floor is checked first: a cached height below it is refused, and
+    // a refusal reads nothing.
+    advance(&mut engine, 1);
+    let before = store.stats();
+    assert_eq!(pruned(&engine, 8), (8, 9));
+    assert_eq!(pruned(&engine, 7), (7, 9));
+    assert_eq!(store.stats().since(&before).record_reads, 0);
+    for sequence in [12, 11, 10, 9] {
+        assert_eq!(opened(&engine, &store, sequence), 0);
+    }
+    // Reopening forgets everything below the head.
+    drop(engine);
+    let engine =
+        DurableEngine::open(store.clone(), genesis(), options(Retention::Window(3))).unwrap();
+    assert_eq!(opened(&engine, &store, 12), 0);
+    assert_eq!(opened(&engine, &store, 10), 3);
+    assert_eq!(opened(&engine, &store, 10), 0);
+}
+
+#[test]
+fn the_manifest_cache_is_bounded_and_keeps_the_recently_used() {
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut engine = initialize(store.clone(), options(Retention::Archive));
+    let heights = MANIFEST_CACHE as u64 + 20;
+    advance(&mut engine, heights);
+    // The commits cached the old heads, the newest MANIFEST_CACHE of them.
+    let oldest = heights - MANIFEST_CACHE as u64;
+    assert_eq!(opened(&engine, &store, oldest), 0);
+    assert_eq!(opened(&engine, &store, oldest - 1), 3);
+    // That read pushed out the least recently used: `oldest + 1` (`oldest`
+    // was just used).
+    assert_eq!(opened(&engine, &store, oldest), 0);
+    assert_eq!(opened(&engine, &store, oldest - 1), 0);
+    assert_eq!(opened(&engine, &store, oldest + 1), 3);
+    assert_eq!(opened(&engine, &store, 1), 3);
+    assert_eq!(opened(&engine, &store, heights), 0);
 }
 
 #[test]

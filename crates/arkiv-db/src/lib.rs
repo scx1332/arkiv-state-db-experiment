@@ -96,8 +96,8 @@ pub use engine::{
 pub use host::{BlockNumber, ExpiryHalt, expire_records, try_expire_records};
 pub use interrupt::Interrupt;
 pub use meter::{
-    Budget, Cost, Ledger, LedgerEntry, MODEL_VERSION, OperationClass, Outcome, PhysicalTrace,
-    PriceSchedule, QueryLimits, Receipt, ReceiptKind, Rejection,
+    Budget, Cost, LONG_RUN_TERMS, Ledger, LedgerEntry, MODEL_VERSION, OperationClass, Outcome,
+    PhysicalTrace, PriceSchedule, QueryLimits, Receipt, ReceiptKind, Rejection,
 };
 pub use namespace::{NamespaceDescriptor, NamespaceId, NamespaceName, OwnerId, Revision};
 pub use posting::{

@@ -102,8 +102,8 @@ every page; alone, the whole answer) and `ORDER BY name:type [ASC|DESC]`
 (`select(...).orderBy(asc(...))`/`desc(...)`, indexed and unindexed
 attributes alike). Without `ORDER BY`, matches come in creation order: by
 block, transaction and operation (record id). `arkiv_getEntity` (`[key]` or `[key, block]`) returns
-one entity with every field except `attributeSchema`, or `null`; it is the
-one-row `$key` query. `arkiv_getEntityCount` and `arkiv_getBlockTiming` use
+one entity with every field except `attributeSchema`, or `null`: what the
+one-row `$key` query returns, read by the key (the key map, then the row). `arkiv_getEntityCount` and `arkiv_getBlockTiming` use
 retained native state. These JSON-RPC query responses are ordinary
 **unverified reads**. The native proof API continues to prove its documented
 equality subset separately.

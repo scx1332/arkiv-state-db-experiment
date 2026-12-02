@@ -40,11 +40,15 @@
 //! of distinct values of one name are disjoint, so the sum is the run's
 //! exact match count). A walk stops, abandoning the run to a row probe,
 //! once its cost (matches plus terms) reaches the cheapest source found so
-//! far, or after [`RUN_WALK_CAP`] terms while another source competes. A
-//! page read with no positive posting compares runs with the smallest
-//! domain, or the live row count when there is none; a count with no
-//! positive posting walks its first run completely. A completed empty run
-//! empties the group.
+//! far, or after [`RUN_WALK_CAP`] terms while another source competes (a
+//! page group may later re-plan with longer walks; see below). A page read
+//! with no positive posting compares runs with the smallest domain, or the
+//! live row count when there is none; a count with no positive posting
+//! walks its first run completely. A completed empty run empties the group.
+//!
+//! A walk keeps the ids of its direct postings (at or after the read's
+//! first id) and the handles of its chunked ones; a completed run merges
+//! the direct ids, sorted, as one more posting.
 //!
 //! The driver is the cheapest of the positive postings (by size) and the
 //! completed runs (by matches plus terms, since a run is re-walked on every
@@ -72,6 +76,34 @@
 //! charges `RecordProbe` 1 per literal, as written probes do. A candidate
 //! passing everything is the group's head; pages and the union over groups
 //! are unchanged.
+//!
+//! # Re-planning a page group
+//!
+//! A run stopped by [`RUN_WALK_CAP`] leaves its literals to row probes: the
+//! group's candidates come from another source, or from the row map, and
+//! each one's row is loaded to test them. When the run's matches lie far
+//! from the cursor in id order, nearly every candidate fails. So a page
+//! group whose first plan stopped a run at its cap counts its *probe
+//! misses*, candidates whose loaded row failed a literal. At the
+//! [`REPLAN_MISSES`]th, if the read allows longer walks
+//! ([`Budget::walk_long_runs`](crate::Budget::walk_long_runs)) and has more
+//! terms left than [`RUN_WALK_CAP`], the group is planned again, once, from
+//! the id after that candidate: the same rules, with every run walked up to
+//! what the read has left of its allowance (at most
+//! [`LONG_RUN_TERMS`](crate::LONG_RUN_TERMS) over the read, never below
+//! [`RUN_WALK_CAP`]) but at most [`RUN_WALK_CAP`] chunked postings, each of
+//! which the merge positions in its directory without a charge. The terms a
+//! re-plan walks come off the allowance whether or not its runs complete.
+//! The cost comparison is unchanged: a run is still abandoned once its
+//! matches plus terms reach the cheapest other source (or the live row
+//! count), so the re-plan makes the run the driver, with a posting as its
+//! follower, only when it is cheaper. The new plan's stream replaces the
+//! group's source, followers, absent postings and probes; whatever it is,
+//! the group never re-plans again. A stream planned from an id yields
+//! exactly the matches from that id on, so the page is the one the first
+//! plan would have read. The re-plan is charged as a plan is (`TermSeek` 1
+//! per lookup, `TermVisit` 1 per term), without a second `QueryGroup`.
+//! Counts never re-plan.
 //!
 //! # Counts
 //!
@@ -108,9 +140,19 @@ use crate::{
 };
 
 /// Most value terms one run's estimate visits while another source
-/// competes with it. Bounds the planning work of a wide `Range` or a short
-/// prefix to a constant per page.
+/// competes with it, the row map included, in a page's first plan, and most
+/// chunked postings a re-plan's walk takes. Bounds the planning work of a
+/// wide `Range` or a short prefix to a constant per page until the group
+/// re-plans ([`REPLAN_MISSES`]).
 pub(crate) const RUN_WALK_CAP: u64 = 65_536;
+
+/// Probe misses (candidates whose loaded row failed a literal) after which
+/// a planned page group whose first plan stopped a run at its cap re-plans
+/// once with raised caps, if the read allows it
+/// ([`crate::Budget::walk_long_runs`]). Under half a second of cold row
+/// loads; a page of 100 over matches at least 5% dense among the
+/// candidates never reaches it.
+pub(crate) const REPLAN_MISSES: u64 = 2_048;
 
 /// Entries a driving posting steps forward, when a follower moved the
 /// floor, before it repositions from its root instead. A step and a
@@ -405,11 +447,85 @@ enum Shape {
     Prefix(Arc<str>),
 }
 
-/// A completely walked run.
+/// A walked run: its postings, the direct ones as their ids, and its sizes.
 struct Walked {
-    postings: Vec<Posting>,
+    /// The ids at or after the read's first id of the run's direct postings,
+    /// in walk order. A record holds one cell of a name, so the postings of
+    /// a run, distinct values of one name, never share an id.
+    direct: Vec<RecordId>,
+    /// The run's chunked postings.
+    chunked: Vec<Posting>,
+    /// The ids of every posting of the run.
     matches: u64,
     terms: u64,
+}
+
+/// Where a run's walk gives up: after `terms` value terms or `chunked`
+/// chunked postings.
+#[derive(Clone, Copy)]
+struct WalkCaps {
+    terms: u64,
+    chunked: u64,
+}
+
+/// How a run's walk ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Every qualifying term was visited.
+    Complete,
+    /// Its matches plus terms reached the cost of another source.
+    Cost,
+    /// Its caps stopped it.
+    Cap,
+}
+
+impl WalkCaps {
+    const UNLIMITED: Self = Self {
+        terms: u64::MAX,
+        chunked: u64::MAX,
+    };
+
+    /// A page's first plan: [`RUN_WALK_CAP`] terms.
+    fn first() -> Self {
+        Self {
+            terms: walk_cap(),
+            chunked: u64::MAX,
+        }
+    }
+
+    /// A re-plan: what the read still allows its re-plans to walk, never
+    /// less than the first plan, but at most [`RUN_WALK_CAP`] chunked
+    /// postings.
+    fn raised(meter: &Meter<'_>) -> Self {
+        Self {
+            terms: walk_cap().max(meter.long_run_terms()),
+            chunked: walk_cap(),
+        }
+    }
+}
+
+/// [`RUN_WALK_CAP`].
+#[cfg(not(test))]
+const fn walk_cap() -> u64 {
+    RUN_WALK_CAP
+}
+
+/// [`RUN_WALK_CAP`], or what the tests of this module set on their thread.
+#[cfg(test)]
+fn walk_cap() -> u64 {
+    tests::WALK_CAP.get()
+}
+
+/// [`REPLAN_MISSES`].
+#[cfg(not(test))]
+const fn replan_misses() -> u64 {
+    REPLAN_MISSES
+}
+
+/// [`REPLAN_MISSES`], or what the tests of this module set on their thread.
+#[cfg(test)]
+fn replan_misses() -> u64 {
+    tests::REPLAN_MISSES.get()
 }
 
 enum Driver {
@@ -425,6 +541,8 @@ struct Plan<'q> {
     followers: Vec<Found>,
     absent: Vec<Found>,
     probes: Vec<&'q Literal>,
+    /// A run's walk was stopped by its caps.
+    capped: bool,
 }
 
 impl Plan<'_> {
@@ -434,8 +552,18 @@ impl Plan<'_> {
             followers: Vec::new(),
             absent: Vec::new(),
             probes: Vec::new(),
+            capped: false,
         }
     }
+}
+
+/// What a planned page group needs to re-plan itself once (see the module
+/// docs): its literals, the loaders its sources borrow and its probe misses
+/// so far.
+pub(super) struct Replan<'a, 'q> {
+    group: &'q [Literal],
+    loaders: &'a NamespaceLoaders<'a>,
+    misses: u64,
 }
 
 /// The tighter of two bounds of one ordered type: the one whose value
@@ -500,16 +628,18 @@ fn add_run<'q>(runs: &mut Vec<RunSpec<'q>>, order: usize, literal: &'q Literal) 
 
 /// Walks a run's qualifying value terms in key order as `open_run` does
 /// (`TermSeek` 1, then `TermVisit` 1 per qualifying term), collecting
-/// their postings. `None` when the walk stops early: `cap` terms were
-/// visited, or the matches plus terms reached `limit`.
+/// their postings, of the direct ones only the ids at or after `from`.
+/// Returns what it visited and how it ended: early once `caps` would be
+/// passed, or once the matches plus terms reach `limit`.
 fn walk_run(
     state: &TypedState,
     loaders: &NamespaceLoaders<'_>,
     run: &RunSpec<'_>,
     limit: u64,
-    cap: u64,
+    caps: WalkCaps,
+    from: RecordId,
     meter: &mut Meter<'_>,
-) -> Result<Option<Walked>, Fault> {
+) -> Result<(Walked, Stop), Fault> {
     let name = &run.name;
     let mut terms = match &run.shape {
         Shape::Range { lower, upper } => {
@@ -518,28 +648,37 @@ fn walk_run(
         Shape::Prefix(prefix) => ValueRun::prefix(state, loaders, name, prefix, meter)?,
     };
     let mut walked = Walked {
-        postings: Vec::new(),
+        direct: Vec::new(),
+        chunked: Vec::new(),
         matches: 0,
         terms: 0,
     };
-    let mut walk = || -> Result<bool, Fault> {
+    let mut walk = || -> Result<Stop, Fault> {
         while let Some((_, posting)) = terms.next()? {
-            if walked.terms == cap {
-                return Ok(false);
+            let chunked = posting.directory().is_some();
+            if walked.terms == caps.terms
+                || (chunked && walked.chunked.len() as u64 == caps.chunked)
+            {
+                return Ok(Stop::Cap);
             }
             meter.charge(OperationClass::TermVisit, 1)?;
             walked.terms += 1;
             walked.matches += posting.len();
-            walked.postings.push(posting);
+            match posting {
+                Posting::Direct(ids) => walked
+                    .direct
+                    .extend(ids.iter().copied().filter(|id| *id >= from)),
+                chunked => walked.chunked.push(chunked),
+            }
             if walked.matches.saturating_add(walked.terms) >= limit {
-                return Ok(false);
+                return Ok(Stop::Cost);
             }
         }
-        Ok(true)
+        Ok(Stop::Complete)
     };
-    let complete = walk();
+    let stop = walk();
     meter.note_index_nodes(terms.nodes());
-    Ok(complete?.then_some(walked))
+    Ok((walked, stop?))
 }
 
 /// Keeps the first posting of each term not already in `seen`.
@@ -551,12 +690,16 @@ fn dedup_terms(found: &mut Vec<Found>, seen: &mut Vec<TermKey>) {
     });
 }
 
-/// Plans one group (after its `QueryGroup` charge); see the module docs.
+/// Plans one group (after its `QueryGroup` charge) for a read from `from`:
+/// a page's first plan, or with `raised` caps its re-plan; see the module
+/// docs.
 fn plan<'q>(
     state: &TypedState,
     loaders: &NamespaceLoaders<'_>,
     group: &'q [Literal],
     purpose: Purpose,
+    from: RecordId,
+    raised: bool,
     meter: &mut Meter<'_>,
 ) -> Result<Plan<'q>, Fault> {
     let literals: Vec<&Literal> = group.iter().collect();
@@ -619,10 +762,16 @@ fn plan<'q>(
     // that completes is cheaper than every source before it.
     let mut best = positives.iter().map(Found::len).min();
     let mut chosen: Option<(usize, Walked)> = None;
+    let mut capped = false;
     for (index, run) in runs.iter().enumerate() {
-        let (limit, cap) = match (best, purpose) {
-            (Some(cost), _) => (cost, RUN_WALK_CAP),
-            (None, Purpose::Count) => (u64::MAX, u64::MAX),
+        let caps = if raised {
+            WalkCaps::raised(meter)
+        } else {
+            WalkCaps::first()
+        };
+        let (limit, caps) = match (best, purpose) {
+            (Some(cost), _) => (cost, caps),
+            (None, Purpose::Count) => (u64::MAX, WalkCaps::UNLIMITED),
             (None, Purpose::Page) => (
                 domains
                     .iter()
@@ -630,16 +779,21 @@ fn plan<'q>(
                     .min()
                     .unwrap_or(live)
                     .min(live),
-                RUN_WALK_CAP,
+                caps,
             ),
         };
-        match walk_run(state, loaders, run, limit, cap, meter)? {
-            Some(walked) if walked.terms == 0 => return Ok(Plan::empty()),
-            Some(walked) => {
+        let (walked, stop) = walk_run(state, loaders, run, limit, caps, from, meter)?;
+        if raised {
+            meter.spend_long_run_terms(walked.terms);
+        }
+        match stop {
+            Stop::Complete if walked.terms == 0 => return Ok(Plan::empty()),
+            Stop::Complete => {
                 best = Some(walked.matches + walked.terms);
                 chosen = Some((index, walked));
             }
-            None => {}
+            Stop::Cap => capped = true,
+            Stop::Cost => {}
         }
     }
     for (index, run) in runs.iter().enumerate() {
@@ -683,6 +837,7 @@ fn plan<'q>(
         followers,
         absent,
         probes,
+        capped,
     })
 }
 
@@ -725,21 +880,31 @@ fn closed_count(plan: &Plan<'_>, live: u64) -> Option<u64> {
         .try_fold(size, |left, found| left.checked_sub(found.len()))
 }
 
-/// Positions a completely walked run at `from`, as `open_run` does: each
-/// posting's seek and first entry are stepped at once to prime the merge.
-/// Priming is not charged (the walk charged each term), so an interrupt is
-/// observed before each posting: a count's run is not capped and may hold
-/// millions. On a storage failure or an interrupt the postings positioned so
-/// far are noted here, since no group will own them.
+/// Positions a completely walked run at `from`, the `from` it was walked
+/// for, as `open_run` does: each posting's seek and first entry are stepped
+/// at once to prime the merge, the direct postings' ids (already from
+/// `from` on) merged in advance as one sorted list. Priming is not charged
+/// (the walk charged each term), so an interrupt is observed before the
+/// sort and before each chunked posting: a count's run is not capped and
+/// may hold millions. On a storage failure or an interrupt the postings
+/// positioned so far are noted here, since no group will own them.
 fn position_run<'a>(
     walked: Walked,
     loaders: &'a NamespaceLoaders<'a>,
     from: RecordId,
     meter: &mut Meter<'_>,
 ) -> Result<Source<'a>, Fault> {
-    let mut postings = Vec::with_capacity(walked.postings.len());
+    let mut postings = Vec::with_capacity(walked.chunked.len() + 1);
     let mut heads = BinaryHeap::new();
-    for posting in walked.postings {
+    meter.check_interrupt().map_err(Fault::from)?;
+    let mut direct = walked.direct;
+    direct.sort_unstable();
+    prime(
+        &mut heads,
+        &mut postings,
+        PostingRange::sorted(Arc::from(direct)),
+    )?;
+    for posting in walked.chunked {
         let primed = meter.check_interrupt().map_err(Fault::from).and_then(|()| {
             let entries = posting.range_from(from, &loaders.postings);
             prime(&mut heads, &mut postings, entries)
@@ -798,6 +963,7 @@ fn stream<'a, 'q>(
         probes: plan.probes,
         head: None,
         head_row: None,
+        replan: None,
     })
 }
 
@@ -815,8 +981,64 @@ pub(crate) fn open_group<'a, 'q>(
     let Some(from) = from else {
         return Ok(GroupStream::written(Source::Empty, Vec::new()));
     };
-    let plan = plan(state, loaders, group, Purpose::Page, meter)?;
-    stream(state, loaders, plan, from, meter)
+    let plan = plan(state, loaders, group, Purpose::Page, from, false, meter)?;
+    let capped = plan.capped;
+    let mut opened = stream(state, loaders, plan, from, meter)?;
+    if capped && meter.long_run_terms() > walk_cap() {
+        opened.replan = Some(Replan {
+            group,
+            loaders,
+            misses: 0,
+        });
+    }
+    Ok(opened)
+}
+
+/// Counts a probe miss of `group`, a candidate `id` whose row failed one of
+/// its literals. At the [`REPLAN_MISSES`]th miss of a group that may re-plan,
+/// it re-plans once, from the id after `id`, with raised caps, when the
+/// read still allows more terms than [`RUN_WALK_CAP`]; the new plan's
+/// stream replaces the group's. Whatever the outcome, the group does not
+/// re-plan again. The old sources' traversals are noted first, and the
+/// group is left empty until the new stream is in place, so every visited
+/// node is noted once even if the re-plan fails.
+pub(super) fn missed(
+    group: &mut GroupStream<'_, '_>,
+    state: &TypedState,
+    id: RecordId,
+    meter: &mut Meter<'_>,
+) -> Result<(), Fault> {
+    let Some(replan) = group.replan.as_mut() else {
+        return Ok(());
+    };
+    replan.misses += 1;
+    if replan.misses < replan_misses() {
+        return Ok(());
+    }
+    let Some(Replan {
+        group: literals,
+        loaders,
+        ..
+    }) = group.replan.take()
+    else {
+        return Ok(());
+    };
+    if meter.long_run_terms() <= walk_cap() {
+        return Ok(());
+    }
+    group.note_physical(meter);
+    group.source = Source::Empty;
+    group.followers.clear();
+    let Some(from) = id.ordinal().checked_add(1).and_then(RecordId::from_ordinal) else {
+        return Ok(());
+    };
+    let plan = plan(state, loaders, literals, Purpose::Page, from, true, meter)?;
+    let fresh = stream(state, loaders, plan, from, meter)?;
+    group.source = fresh.source;
+    group.followers = fresh.followers;
+    group.absent = fresh.absent;
+    group.probes = fresh.probes;
+    Ok(())
 }
 
 /// Counts every match of `query` by planned evaluation (see the module
@@ -829,6 +1051,8 @@ pub(crate) fn count<'a>(
     query: &Query,
     meter: &mut Meter<'_>,
 ) -> Result<u64, Fault> {
+    // A count never re-plans its groups.
+    meter.spend_long_run_terms(u64::MAX);
     if !pairwise_disjoint(&query.groups) {
         return enumerate(state, loaders, query, Evaluation::Planned, meter);
     }
@@ -850,11 +1074,11 @@ fn count_group<'a>(
     meter: &mut Meter<'_>,
 ) -> Result<u64, Fault> {
     meter.charge(OperationClass::QueryGroup, 1)?;
-    let plan = plan(state, loaders, group, Purpose::Count, meter)?;
+    let first = RecordId::from_ordinal(1).expect("ordinals start at 1");
+    let plan = plan(state, loaders, group, Purpose::Count, first, false, meter)?;
     if let Some(count) = closed_count(&plan, state.rows.len()) {
         return Ok(count);
     }
-    let first = RecordId::from_ordinal(1).expect("ordinals start at 1");
     let mut stream = stream(state, loaders, plan, first, meter)?;
     let mut walk = || {
         let mut total = 0u64;
@@ -885,6 +1109,15 @@ mod tests {
     use crate::{
         Budget, NamespaceId, POSTING_CHUNK_BITS, PriceSchedule, nodes::Nodes, posting::Container,
     };
+
+    thread_local! {
+        /// [`RUN_WALK_CAP`] as the planner sees it on this thread.
+        pub(super) static WALK_CAP: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(RUN_WALK_CAP) };
+        /// [`REPLAN_MISSES`] as the planner sees it on this thread.
+        pub(super) static REPLAN_MISSES: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(super::REPLAN_MISSES) };
+    }
 
     fn at(chunk: u64, low: u64) -> RecordId {
         RecordId::from_ordinal(chunk << POSTING_CHUNK_BITS | low).unwrap()
@@ -1029,5 +1262,337 @@ mod tests {
             &loaders.postings,
             &ids[..7].iter().copied().collect(),
         );
+    }
+
+    mod long_runs {
+        //! A planned page group whose first plan stopped a run at its cap
+        //! re-plans once, after enough probe misses, with the read's
+        //! allowance of terms (`Budget::walk_long_runs`): page for page the
+        //! same rows, cursors and counts, whenever it re-plans, if at all.
+
+        use std::ops::Bound;
+
+        use super::{REPLAN_MISSES, WALK_CAP};
+        use crate::{
+            Branch, Budget, Cell, CellName, Cursor, Engine, LONG_RUN_TERMS, Literal, NamespaceId,
+            NamespaceName, OperationClass, OwnerId, PriceSchedule, Projection, Query, RecordKey,
+            Row, Snapshot, Term, Value, WriteOp,
+        };
+
+        fn ns() -> NamespaceId {
+            NamespaceId::from_ordinal(1).unwrap()
+        }
+
+        fn name(text: &str) -> CellName {
+            CellName::new(text).unwrap()
+        }
+
+        fn create(branch: &mut Branch, n: u64) {
+            let owner = OwnerId::new([1; 20]);
+            let mut cells = vec![(name("odd"), Cell::attribute(Value::Bool(n % 2 == 1)))];
+            // One value per record: direct postings of one id.
+            if n % 11 != 4 {
+                cells.push((name("at"), Cell::attribute(Value::U64(n * 3))));
+            }
+            // Forty values of about ten records each: chunked postings.
+            if n < 400 {
+                cells.push((name("grp"), Cell::attribute(Value::U64(n % 40))));
+            }
+            cells.push((
+                name("label"),
+                Cell::attribute(Value::str(&format!("s{}", n % 60))),
+            ));
+            let op = WriteOp::CreateRecord {
+                namespace: ns(),
+                key: RecordKey::new(&n.to_be_bytes()).unwrap(),
+                cells,
+            };
+            branch.execute(owner, op, Budget::unlimited()).unwrap();
+        }
+
+        /// 652 live records: 700 created, every thirteenth deleted, six of
+        /// those created again under fresh ids at the end, so ids have gaps
+        /// and run values are not in id order.
+        fn snapshot() -> Snapshot {
+            let owner = OwnerId::new([1; 20]);
+            let mut engine = Engine::new(PriceSchedule::FIXTURE);
+            let mut branch = engine.begin(engine.head(), None).unwrap();
+            let namespace = WriteOp::CreateNamespace {
+                name: NamespaceName::new("long").unwrap(),
+            };
+            branch
+                .execute(owner, namespace, Budget::unlimited())
+                .unwrap();
+            for n in 0..700 {
+                create(&mut branch, n);
+            }
+            for n in (0..700u64).filter(|n| n % 13 == 6) {
+                let op = WriteOp::DeleteRecord {
+                    namespace: ns(),
+                    key: RecordKey::new(&n.to_be_bytes()).unwrap(),
+                };
+                branch.execute(owner, op, Budget::unlimited()).unwrap();
+            }
+            for n in (0..700).filter(|n| n % 130 == 6) {
+                create(&mut branch, n);
+            }
+            engine.publish(&branch.seal()).unwrap();
+            engine.head_snapshot()
+        }
+
+        fn range(field: &str, lower: Bound<u64>, upper: Bound<u64>) -> Literal {
+            Literal::of(Term::range(
+                name(field),
+                lower.map(Value::U64),
+                upper.map(Value::U64),
+            ))
+        }
+
+        /// `field` in `[low, high)`.
+        fn within(field: &str, low: u64, high: u64) -> Literal {
+            range(field, Bound::Included(low), Bound::Excluded(high))
+        }
+
+        fn eq(field: &str, value: Value) -> Literal {
+            Literal::of(Term::eq(name(field), value))
+        }
+
+        fn queries() -> Vec<Query> {
+            use Bound::{Excluded, Included, Unbounded};
+            vec![
+                Query::all(vec![within("at", 300, 900)]),
+                Query::all(vec![range("at", Excluded(1_500), Unbounded)]),
+                Query::all(vec![range("at", Unbounded, Included(450))]),
+                Query::all(vec![within("at", 0, 3)]),
+                Query::all(vec![within("at", 5_000, 6_000)]),
+                // Two literals of one name are one run.
+                Query::all(vec![
+                    range("at", Included(150), Unbounded),
+                    range("at", Unbounded, Excluded(1_200)),
+                ]),
+                Query::all(vec![within("grp", 5, 30)]),
+                Query::all(vec![Literal::of(Term::starts_with(name("label"), "s1"))]),
+                // An absent posting, a row probe, a second run.
+                Query::all(vec![
+                    within("at", 300, 1_500),
+                    Literal::not(Term::eq(name("odd"), Value::Bool(true))),
+                ]),
+                Query::all(vec![
+                    within("at", 300, 1_500),
+                    Literal::not(Term::range(
+                        name("grp"),
+                        Unbounded,
+                        Excluded(Value::U64(10)),
+                    )),
+                ]),
+                Query::all(vec![within("at", 300, 1_500), within("grp", 0, 20)]),
+                // Two groups.
+                Query {
+                    groups: vec![vec![within("at", 0, 300)], vec![within("grp", 35, 40)]],
+                },
+                // Beside a `NotEq` domain, an `Eq` posting.
+                Query::all(vec![
+                    within("at", 300, 1_500),
+                    Literal::of(Term::not_eq(name("label"), Value::str("s3"))),
+                ]),
+                Query::all(vec![within("at", 300, 1_500), eq("odd", Value::Bool(true))]),
+                // A run of nearly every record: the rows drive it anyway.
+                Query::all(vec![range("at", Included(0), Unbounded)]),
+                // A posting that drives a run's probe, as `chainid = N AND
+                // blocknumber in [..]`; matches early in id order, the
+                // matches it holds then end; one group of two re-plans.
+                Query::all(vec![eq("odd", Value::Bool(true)), within("at", 0, 450)]),
+                Query::all(vec![within("at", 21, 360)]),
+                Query {
+                    groups: vec![vec![within("at", 300, 900)], vec![eq("grp", Value::U64(5))]],
+                },
+                Query::all(vec![within("grp", 10, 40)]),
+            ]
+        }
+
+        /// Every page of `query` with `limit`, following cursors: its rows
+        /// and the id its `next` continues after.
+        fn pages(
+            snapshot: &Snapshot,
+            query: &Query,
+            limit: usize,
+            budget: Budget,
+        ) -> Vec<(Vec<Row>, Option<u64>)> {
+            let mut pages = Vec::new();
+            let mut cursor: Option<Cursor> = None;
+            loop {
+                let page = snapshot
+                    .query(
+                        ns(),
+                        query,
+                        &Projection::ALL,
+                        limit,
+                        cursor.as_ref(),
+                        budget,
+                    )
+                    .unwrap_or_else(|rejected| panic!("{query:?}: {rejected}"))
+                    .value;
+                pages.push((
+                    page.rows,
+                    page.next.as_ref().map(|next| next.after().ordinal()),
+                ));
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => return pages,
+                }
+            }
+        }
+
+        /// The charged count of `class` of the first page of `query` with
+        /// `limit`.
+        fn charged(
+            snapshot: &Snapshot,
+            query: &Query,
+            limit: usize,
+            budget: Budget,
+            class: OperationClass,
+        ) -> u64 {
+            let read = snapshot
+                .query(ns(), query, &Projection::ALL, limit, None, budget.traced())
+                .unwrap();
+            let ledger = read.receipt.ledger.unwrap();
+            ledger
+                .entries
+                .iter()
+                .find(|entry| entry.class == class)
+                .map_or(0, |entry| entry.count)
+        }
+
+        const PLANNED: Budget = Budget::unlimited().planned();
+        const LONG: Budget = Budget::unlimited().planned().walk_long_runs(LONG_RUN_TERMS);
+
+        /// The caps, misses and budgets a page is compared under:
+        /// `(RUN_WALK_CAP, REPLAN_MISSES, budget)`.
+        const SETTINGS: [(u64, u64, Budget); 8] = [
+            // Never re-planned: no allowance.
+            (16, 1, PLANNED),
+            // Re-planned at the first miss, a few misses in (mid-page for
+            // some), late (after the last match for some), or at the
+            // default, which this small namespace never reaches.
+            (16, 1, LONG),
+            (16, 5, LONG),
+            (16, 20, LONG),
+            (16, super::super::REPLAN_MISSES, LONG),
+            // Re-planned with too small an allowance: capped again.
+            (16, 1, PLANNED.walk_long_runs(40)),
+            // Every run capped at once, then re-planned.
+            (0, 1, LONG),
+            // Every run walked to its end at once.
+            (u64::MAX, 1, PLANNED),
+        ];
+
+        fn set(cap: u64, misses: u64) {
+            WALK_CAP.set(cap);
+            REPLAN_MISSES.set(misses);
+        }
+
+        #[test]
+        fn re_plans_drive_the_same_pages_cursors_and_counts() {
+            let snapshot = snapshot();
+            for query in queries() {
+                for limit in [1, 7, 64] {
+                    let written = pages(&snapshot, &query, limit, Budget::unlimited());
+                    for (cap, misses, budget) in SETTINGS {
+                        set(cap, misses);
+                        let planned = pages(&snapshot, &query, limit, budget);
+                        assert_eq!(
+                            planned, written,
+                            "{cap}, {misses}, {budget:?}, {query:?}, {limit}"
+                        );
+                    }
+                }
+                let total = pages(&snapshot, &query, 200, Budget::unlimited())
+                    .iter()
+                    .map(|(rows, _)| rows.len() as u64)
+                    .sum::<u64>();
+                for (cap, misses, budget) in SETTINGS {
+                    set(cap, misses);
+                    assert_eq!(snapshot.count(ns(), &query, budget).unwrap().value, total);
+                }
+            }
+            set(super::RUN_WALK_CAP, super::super::REPLAN_MISSES);
+        }
+
+        #[test]
+        fn a_group_re_plans_once_after_its_probe_misses() {
+            let snapshot = snapshot();
+            let queries = queries();
+            // The term seeks, term visits and row visits of a first page.
+            let charges = |query: &Query, limit, (cap, misses, budget): (u64, u64, Budget)| {
+                set(cap, misses);
+                let count = |class| charged(&snapshot, query, limit, budget, class);
+                (
+                    count(OperationClass::TermSeek),
+                    count(OperationClass::TermVisit),
+                    count(OperationClass::RowVisit),
+                )
+            };
+            // `at` in [300, 900): its rows start at the 101st record.
+            let window = &queries[0];
+            let terms = snapshot
+                .count(ns(), window, Budget::unlimited())
+                .unwrap()
+                .value;
+            assert!(terms > 16, "{terms}");
+            // Never: the first plan's seek, its 16 terms, the rows.
+            let (seeks, visits, rows) = charges(window, 7, (16, 1, PLANNED));
+            assert_eq!((seeks, visits), (1, 16));
+            assert!(rows > 100, "{rows}");
+            // The default is never reached here: as before.
+            assert_eq!(
+                charges(window, 7, (16, super::super::REPLAN_MISSES, LONG)),
+                (seeks, visits, rows)
+            );
+            // At the first miss: one row, then the whole run drives.
+            assert_eq!(charges(window, 7, (16, 1, LONG)), (2, 16 + terms, 1));
+            // With 40 terms allowed the re-plan is capped again: the rows
+            // drive on.
+            let (seeks, visits, rows) = charges(window, 7, (16, 1, PLANNED.walk_long_runs(40)));
+            assert_eq!((seeks, visits), (2, 16 + 40));
+            assert!(rows > 100, "{rows}");
+            // Mid-page: a posting drives, the run is probed; the fifth
+            // miss falls inside a page of 64 but after a page of 7.
+            let posting = &queries[15];
+            assert_eq!(charges(posting, 7, (16, 5, LONG)).0, 2);
+            assert_eq!(charges(posting, 64, (16, 5, LONG)).0, 4);
+            assert_eq!(charges(posting, 64, (16, 5, PLANNED)).0, 2);
+            // Late: re-planned after the last match, from where the run
+            // holds nothing more, so the scan stops there.
+            let early = &queries[16];
+            let (seeks, _, rows) = charges(early, 200, (16, 20, LONG));
+            assert_eq!(seeks, 2);
+            assert!(rows < 200, "{rows}");
+            let (seeks, _, rows) = charges(early, 200, (16, 20, PLANNED));
+            assert_eq!(seeks, 1);
+            assert!(rows > 600, "{rows}");
+            // Two groups: the run's re-plans, the posting's does not.
+            let union = &queries[17];
+            assert_eq!(charges(union, 7, (16, 1, PLANNED)).0, 2);
+            assert_eq!(charges(union, 7, (16, 1, LONG)).0, 3);
+            // Chunked postings stay within the cap in a re-plan too.
+            let groups = &queries[18];
+            let (seeks, visits, rows) = charges(groups, 7, (16, 1, LONG));
+            assert_eq!((seeks, visits), (2, 32));
+            assert!(rows > 0);
+            assert_eq!(charges(groups, 7, (64, 1, LONG)), (1, 30, 0));
+            // A count never re-plans.
+            set(16, 1);
+            let count = snapshot.count(ns(), window, LONG.traced()).unwrap();
+            let seeks = count
+                .receipt
+                .ledger
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.class == OperationClass::TermSeek)
+                .map_or(0, |entry| entry.count);
+            assert_eq!(seeks, 1);
+            set(super::RUN_WALK_CAP, super::super::REPLAN_MISSES);
+        }
     }
 }

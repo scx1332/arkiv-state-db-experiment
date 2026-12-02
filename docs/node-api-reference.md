@@ -97,7 +97,10 @@ whose entries carry each block's state changes. See the
 
 Entity reads, queries and counts (`arkiv_getEntity`, `arkiv_query`, `arkiv_getEntityCount`), raw proof
 generation (`query/eq`, `query/range`) and tree exploration are detached reads:
-they run against a snapshot pinned under the node lock, outside it. At most
+they run against a snapshot pinned under the node lock, outside it. Pinning
+the head reads nothing from the store; a lower height reads its manifest and
+two block index records once, then the engine keeps them for the 256 most
+recently used heights (until a restart or a storage recovery). At most
 `--read-concurrency` of them run at once; another answers `429` with
 `{"error":"ServerBusy"}` (JSON-RPC: HTTP 429 for a single request, code
 `-32010`, message `ServerBusy`), as does one that finds the node lock held for
@@ -114,7 +117,16 @@ AND-group is driven by its smallest index posting and checks the other
 postings by id, so `scope AND address = X` costs what `address = X AND scope`
 does; counts of one posting, a match-all, a `!=`, a prefix or a union of
 distinct values are answered from stored posting sizes. Results, cursors and
-counts are exactly those of the clause-order evaluation. Queries are admitted
+counts are exactly those of the clause-order evaluation. A range or prefix
+literal is walked over its values up to 65,536 of them while planning; past
+that it is tested on each candidate's row. When 2,048 candidates of a page
+have failed that way (a `matchid >= u64(A) AND matchid < u64(B)` window far
+from the cursor in creation order, say), the group is planned again from
+there, walking the range up to 1,048,576 values as far as the request's
+budget allows beside a full page, so that the range's postings can drive
+the rest of the page (see
+[re-planning](metering.md#planned-evaluation)). Counts, offset walks and
+sort walks are not re-planned. Queries are admitted
 with the genesis group and literal bounds (8 and 8) unless the node runs with
 `--read-max-groups N` (1–64) or `--read-max-literals N` (1–256); a larger
 query still takes the bounded scan fallback (`arkiv_query`, its

@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+- `arkiv_getEntity` reads the entity by its key (the key map, then the
+  row) instead of planning the one-row `$key` query, so it no longer walks
+  the term map. Its answers, errors and refusals are those of the query
+  (a test compares both over live, patched, transferred, deleted, expired
+  and missing keys at every retained, pruned and unknown block); it is
+  charged 110 read units less for a found entity and 100 less for a
+  missing one on the GLM schedule. On a synthetic state of 60,000 records
+  it loads 12 to 13 objects instead of 17 to 18.
+- Detached reads pin their snapshot without reading the store when they
+  can: `DurableEngine::snapshot` takes the head's manifest from memory and
+  keeps the validated manifests of the 256 most recently used heights below
+  it (`durable::MANIFEST_CACHE`, plain data, no pin), filled by reads and by
+  each commit with the old head's. A read at the head or at a recent
+  `atBlock` (every cursor page carries one) did three store record reads
+  under the node lock, each its own redb transaction; now none. The floor
+  check still comes first, so a pruned height is refused as before; a
+  recovery empties the cache and a reopened engine starts empty. A
+  manifest record damaged after its height was cached is found at the next
+  read that is not cached (after a restart), not by the cached reads.
+- A page group whose range or prefix run was stopped at its 65,536-term cap
+  re-plans once after 2,048 probe misses (candidates whose loaded row
+  failed a literal), from the id after the last one, walking runs further,
+  so that the run can drive the rest of the page in id order instead of a
+  scan of rows (alone) or of a posting's rows (beside `Eq`, as `chainid = N
+  AND blocknumber in [..]`). The first plan is unchanged, so a page whose
+  matches are close to the cursor costs what it did.
+  `Budget::walk_long_runs(terms)` allows a planned page read's re-plans
+  `terms` value terms in all, at most
+  `LONG_RUN_TERMS` (2^20, about 10.5 million units on the GLM schedule),
+  and never past 65,536 chunked postings per walk; without it nothing
+  re-plans. The node allows it for the page an `arkiv_query` returns, up to
+  what its 25-million-unit read budget has left beyond a full 8 MiB page;
+  counts, offset walks and sort walks never re-plan. Pages, cursors and
+  counts are unchanged (a test compares them page by page, to the end,
+  never re-planning, re-planning at the first miss, mid-page, after the
+  last match, with too small an allowance and in one group of two). A
+  completed walk keeps its direct postings' ids in one sorted list instead
+  of one posting handle per term. On 60,000 synthetic records, with the cap
+  scaled to 1,000 terms, a page of 100 over a 5,000-value window at the end
+  of creation order loads 2,884 objects instead of 58,801 (2,048 rows, the
+  walk, the page), one over 1,100 values 2,833 instead of 62,959, and the
+  same window at the start 134 either way. The most a re-plan adds is the
+  walk of the read's allowance, spent for nothing when the run is longer.
+  See [planned evaluation](docs/metering.md#planned-evaluation).
 - Read trace: `--read-trace FILE` (producer and full, off by default) appends
   one JSON line per detached read (`arkiv_query`, `arkiv_getEntity`,
   `arkiv_getEntityCount`, `query/eq`, `query/range`, `state/explore`): what

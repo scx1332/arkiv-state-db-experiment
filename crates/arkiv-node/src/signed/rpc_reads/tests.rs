@@ -1,5 +1,7 @@
 use super::{syntax::TAGS, *};
 use alloy_primitives::U256;
+use arkiv_db_memory::MemoryVersionedStore;
+use std::sync::Arc;
 
 // The reads as served under the lock: planned and run back to back, with
 // no offset limit (`ReadLimits::max_offset`), so that the read budget alone
@@ -105,14 +107,27 @@ fn fixture_with_period(period_ms: u64) -> Host {
 /// The four fixture entities, then one more per entry of `extra` holding
 /// those indexed `str` values as `s0`, `s1`, ….
 fn fixture_with(period_ms: u64, extra: Vec<Vec<&str>>) -> Host {
+    fixture_in(
+        Arc::new(MemoryVersionedStore::new()),
+        arkiv_db::durable::Options::default(),
+        period_ms,
+        extra,
+    )
+}
+
+/// [`fixture_with`] on the state store `store`, with engine `options`.
+fn fixture_in(
+    store: Arc<MemoryVersionedStore>,
+    options: arkiv_db::durable::Options,
+    period_ms: u64,
+    extra: Vec<Vec<&str>>,
+) -> Host {
     use crate::{
         accounts::AccountConfig,
         genesis_bundle::*,
         signed::{crypto::Signer, history::History, protocol::*},
     };
     use arkiv_db::Cell;
-    use arkiv_db_memory::MemoryVersionedStore;
-    use std::sync::Arc;
     let signer = Signer::from_bytes([1; 32]).unwrap();
     let mut native = crate::signed::protocol::default_native_genesis(9515, 1_000, period_ms);
     native.limits.max_page = 2;
@@ -179,8 +194,8 @@ fn fixture_with(period_ms: u64, extra: Vec<Vec<&str>>) -> Host {
     )
     .unwrap();
     Host::create(
-        Arc::new(MemoryVersionedStore::new()),
-        arkiv_db::durable::Options::default(),
+        store,
+        options,
         crate::signed::host::Launch {
             history: History::create(Arc::new(MemoryVersionedStore::new()), genesis.hash())
                 .unwrap(),
@@ -242,7 +257,17 @@ fn str_values_with_control_characters_are_stored_and_queryable() {
 }
 
 fn get_entity(host: &Host, params: &Json) -> Read<Json> {
-    plan_entity(host, params, bounds(host)).and_then(|page| Planned::Entity(Box::new(page)).run())
+    plan_entity(host, params, bounds(host)).and_then(|entity| Planned::Entity(entity).run())
+}
+
+/// `arkiv_getEntity` as it was served before it read by key: the one-row
+/// `$key` query, whose row, or `null`, is the result.
+fn get_entity_by_query(host: &Host, params: &Json) -> Read<Json> {
+    let mut result = plan_entity_query(host, params, bounds(host)).and_then(PageRead::run)?;
+    Ok(match result["data"].as_array_mut() {
+        Some(rows) if !rows.is_empty() => rows.swap_remove(0),
+        _ => Json::Null,
+    })
 }
 
 #[test]
@@ -302,6 +327,299 @@ fn get_entity_returns_the_full_live_entity_or_null() {
     ] {
         assert!(get_entity(&host, &params).is_err(), "{params}");
     }
+}
+
+/// Every key a walk of `*` finds at the head.
+fn keys_at_head(host: &Host) -> Vec<Json> {
+    walk(host, "*", json!({"limit": 200})).0
+}
+
+#[test]
+fn get_entity_by_key_answers_exactly_as_the_key_query_did() {
+    use arkiv_db::Cell;
+    let options = arkiv_db::durable::Options {
+        retention: arkiv_db::durable::Retention::Window(8),
+        ..Default::default()
+    };
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut host = fixture_in(store, options, 1_000, vec![vec!["x", "y"]]);
+    let mut keys = keys_at_head(&host);
+    // Every type the SDK reads back, names out of order, and fields.
+    let typed = vec![
+        ("zeta", Cell::attribute(Value::str("last"))),
+        ("alpha", Cell::attribute(Value::U64(u64::MAX))),
+        ("mid", Cell::attribute(Value::I32(-5))),
+        ("flag", Cell::attribute(Value::Bool(true))),
+        ("who", Cell::attribute(Value::Addr([9; 20]))),
+        ("big", Cell::attribute(Value::U256(U256::MAX.to_be_bytes()))),
+        ("blob", Cell::field(Value::bytes(&[0, 1, 2]))),
+        ("note", Cell::field(Value::str("unindexed"))),
+    ];
+    let one = |n: u64| vec![("n", Cell::attribute(Value::U64(n)))];
+    let mut nonce = 0;
+    submit(
+        &mut host,
+        &mut nonce,
+        vec![
+            create(100, typed),
+            create(101, one(1)),
+            create(102, one(2)),
+            create(103, one(3)),
+        ],
+    );
+    host.produce().unwrap();
+    let created: Vec<Json> = keys_at_head(&host)
+        .into_iter()
+        .filter(|key| !keys.contains(key))
+        .collect();
+    assert_eq!(created.len(), 4);
+    keys.extend(created.iter().cloned());
+    while host.head.height < 7 {
+        host.produce().unwrap();
+    }
+    // At block 8: a patch, a transfer and a delete.
+    let record = |key: &Json| delete(key).key().unwrap().clone();
+    submit(
+        &mut host,
+        &mut nonce,
+        vec![
+            arkiv::ArkivOperation::Patch {
+                key: record(&created[1]),
+                set: vec![(
+                    CellName::new("m").unwrap(),
+                    Cell::attribute(Value::str("set")),
+                )],
+                remove: vec![CellName::new("n").unwrap()],
+            },
+            arkiv::ArkivOperation::TransferOwnership {
+                key: record(&created[2]),
+                owner: [0x5a; 20],
+            },
+            delete(&created[3]),
+        ],
+    );
+    host.produce().unwrap();
+    assert_eq!(host.head.height, 8);
+    // The genesis entities expire at block 10.
+    while host.head.height < 14 {
+        host.produce().unwrap();
+    }
+    let head = host.head.height;
+    let floor = crate::retention::state_floor(&host.engine);
+    assert_eq!(floor, 6);
+    keys.extend([
+        json!(format!("0x{}", "00".repeat(32))),
+        json!(format!("0x{}", "ff".repeat(32))),
+        json!(format!("0x{}", "5a".repeat(32))),
+    ]);
+    let (mut found, mut null, mut refused) = (0, 0, 0);
+    let mut check = |params: Json| {
+        let by_key = get_entity(&host, &params);
+        assert_eq!(by_key, get_entity_by_query(&host, &params), "{params}");
+        match by_key {
+            Ok(Json::Null) => null += 1,
+            Ok(_) => found += 1,
+            Err(_) => refused += 1,
+        }
+    };
+    for key in &keys {
+        let text = key.as_str().unwrap();
+        let upper = format!("0x{}", text[2..].to_ascii_uppercase());
+        for key in [json!(text), json!(upper)] {
+            check(json!([key]));
+            check(json!([key, null]));
+            for height in 0..=head + 1 {
+                check(json!([key, height]));
+                check(json!([key, format!("0x{height:x}")]));
+            }
+        }
+    }
+    // Live, deleted, expired and missing keys, and pruned and unknown
+    // blocks, all came up.
+    assert!(found > 60, "{found}");
+    assert!(null > 60, "{null}");
+    assert!(refused > 100, "{refused}");
+    let key = keys[0].as_str().unwrap();
+    for params in [
+        json!([]),
+        json!(null),
+        json!({}),
+        json!(key),
+        json!([key, 0, 0]),
+        json!([key, -1]),
+        json!([key, 1.5]),
+        json!([key, "zz"]),
+        json!([key, "7"]),
+        json!([key, "0x07"]),
+        json!([key, true]),
+        json!([key, {}]),
+        json!(["0x1234"]),
+        json!([key.trim_start_matches("0x")]),
+        json!([key.replacen("0x", "0X", 1)]),
+        json!([format!("{key}00")]),
+        json!([&key[..65]]),
+        json!([format!("0x{}", "zz".repeat(32))]),
+        json!([format!("{key} OR n = u64(8)")]),
+        json!([7]),
+        json!([null]),
+    ] {
+        let by_key = get_entity(&host, &params);
+        assert!(by_key.is_err(), "{params}");
+        assert_eq!(by_key, get_entity_by_query(&host, &params), "{params}");
+    }
+}
+
+#[test]
+fn get_entity_by_key_is_charged_the_key_and_row_reads() {
+    use arkiv_db::OperationClass as C;
+    let host = fixture();
+    let snapshot = host.state(host.head.height).unwrap();
+    let budget = read_budget(READ_BUDGET, bounds(&host));
+    let pricing = snapshot.pricing().clone();
+    let units = |key: &str| {
+        let bytes = alloy_primitives::hex::decode(&key[2..]).unwrap();
+        let by_key = snapshot
+            .try_get_record(
+                arkiv::entity_namespace(),
+                &RecordKey::new(&bytes).unwrap(),
+                &Projection::ALL,
+                budget,
+            )
+            .unwrap()
+            .unwrap();
+        let query = parse_query(&format!("$key = key({key})")).unwrap().query;
+        let by_query = snapshot
+            .try_query(
+                arkiv::entity_namespace(),
+                &query,
+                &Projection::ALL,
+                1,
+                None,
+                budget,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_key.value.is_some(), !by_query.value.rows.is_empty());
+        (by_key.receipt.spent.units(), by_query.receipt.spent.units())
+    };
+    let key = keys_at_head(&host)[0].as_str().unwrap().to_owned();
+    // The key map's point read instead of the group, the term seek and the
+    // posting entry: 110 units less on the GLM schedule.
+    let (by_key, by_query) = units(&key);
+    let saved =
+        pricing.price(C::QueryGroup) + pricing.price(C::TermSeek) + pricing.price(C::PostingEntry)
+            - pricing.price(C::PointRead);
+    assert_eq!(saved, 110);
+    assert_eq!(by_query - by_key, saved);
+    // A missing key: the point read instead of the group and the seek.
+    let (by_key, by_query) = units(&format!("0x{}", "00".repeat(32)));
+    assert_eq!(
+        by_query - by_key,
+        pricing.price(C::QueryGroup) + pricing.price(C::TermSeek) - pricing.price(C::PointRead)
+    );
+}
+
+#[test]
+fn a_traced_get_entity_notes_its_height_and_units_and_reads_no_term() {
+    use super::super::read_trace::{Ending, ReadTrace, Recording};
+    use std::time::Duration;
+    let host = fixture();
+    let key = keys_at_head(&host)[0].clone();
+    let dir = std::env::temp_dir().join(format!("get-entity-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trace.jsonl");
+    let trace = Arc::new(ReadTrace::open(&path, 0).unwrap());
+    for read in [get_entity, get_entity_by_query] {
+        let request = json!({"key": key, "block": 0});
+        let running = Recording::new(
+            trace.clone(),
+            "arkiv_getEntity",
+            request,
+            Duration::from_secs(30),
+        )
+        .start();
+        let result = read(&host, &json!([key, 0])).unwrap();
+        assert!(!result.is_null());
+        let response: Result<Option<Json>> = Ok(Some(json!({"result": result})));
+        running.finish(Ending::Returned(&response));
+    }
+    let lines: Vec<Json> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    let [by_key, by_query] = &lines[..] else {
+        panic!("two lines")
+    };
+    // Object loads of one map, from the cache or the store.
+    let loads = |line: &Json, map: &str| {
+        let counts = &line["maps"][map];
+        ["nodeHits", "nodeMisses", "valueHits", "valueMisses"]
+            .iter()
+            .map(|field| counts[field].as_u64().unwrap_or(0))
+            .sum::<u64>()
+    };
+    for line in [by_key, by_query] {
+        assert_eq!(line["height"], 0);
+        assert_eq!(line["result"]["entities"], 1);
+        assert!(loads(line, "rows") > 0);
+    }
+    assert_eq!(
+        by_query["units"].as_u64().unwrap() - by_key["units"].as_u64().unwrap(),
+        110
+    );
+    assert!(loads(by_key, "keys") > 0);
+    assert_eq!(loads(by_key, "terms"), 0);
+    assert!(loads(by_query, "terms") > 0);
+    assert_eq!(loads(by_query, "keys"), 0);
+}
+
+#[test]
+fn reads_at_the_head_and_at_recent_blocks_pin_their_snapshot_without_a_record_read() {
+    use arkiv_db_storage::versioned::VersionedStore;
+    let store = Arc::new(MemoryVersionedStore::new());
+    let mut host = fixture_in(store.clone(), Default::default(), 1_000, vec![]);
+    for _ in 0..3 {
+        host.produce().unwrap();
+    }
+    let key = keys_at_head(&host)[0].clone();
+    let record_reads = |read: &dyn Fn() -> Read<Json>| {
+        let before = store.stats();
+        read().unwrap();
+        store.stats().since(&before).record_reads
+    };
+    for block in [None, Some(3), Some(2), Some(0)] {
+        let (options, at) = match block {
+            Some(block) => (json!({"atBlock": block}), json!(block)),
+            None => (json!({}), Json::Null),
+        };
+        assert_eq!(record_reads(&|| query(&host, &json!(["*", options]))), 0);
+        assert_eq!(record_reads(&|| get_entity(&host, &json!([key, at]))), 0);
+        let count = json!([{"block": at}]);
+        assert_eq!(record_reads(&|| entity_count(&host, &count)), 0);
+    }
+}
+
+#[test]
+fn a_page_walks_long_runs_with_what_its_rows_leave_of_the_budget() {
+    use arkiv_db::{LONG_RUN_TERMS, OperationClass as C};
+    let pricing = crate::gas::schedule();
+    let page = PAGE_BYTES as u64;
+    // A fresh read: more than the engine's cap, which costs under half the
+    // read budget to walk.
+    assert_eq!(
+        long_run_terms(&pricing, READ_BUDGET),
+        (READ_BUDGET - page) / 10
+    );
+    assert!(long_run_terms(&pricing, READ_BUDGET) > LONG_RUN_TERMS);
+    let walk = pricing.price(C::TermSeek) + LONG_RUN_TERMS * pricing.price(C::TermVisit);
+    assert!(walk < READ_BUDGET / 2, "{walk}");
+    // A read that spent most of its budget walks no further than before.
+    assert_eq!(long_run_terms(&pricing, page + 99), 9);
+    assert_eq!(long_run_terms(&pricing, page), 0);
+    assert_eq!(long_run_terms(&pricing, 0), 0);
 }
 
 #[test]
@@ -686,8 +1004,6 @@ fn bare_fixture() -> Host {
         accounts::AccountConfig,
         signed::{crypto::Signer, history::History, protocol::*},
     };
-    use arkiv_db_memory::MemoryVersionedStore;
-    use std::sync::Arc;
     let signer = Signer::from_bytes([1; 32]).unwrap();
     let genesis = SignedGenesis {
         genesis: crate::signed::protocol::default_native_genesis(9515, 1_000, 1_000),

@@ -68,6 +68,10 @@ restart (`maps` cut to one map, `events` and `io` to their first entries):
  "eventsDropped":0,"ioDropped":0}
 ```
 
+That line predates two changes: `arkiv_getEntity` now reads by key, so the
+same read loads `keys` and `rows` objects and no `terms`, and pinning the
+head reads no record.
+
 Every line has every member below; a value that does not apply is `null`.
 Times are milliseconds with three decimals (`ms`, `queueMs`, `lockMs`,
 `cpuMs`) or whole microseconds (members ending in `Us`, and the last element
@@ -137,8 +141,10 @@ These add up: per line, the sum over maps of `nodeMisses`, `valueMisses` and
 `rawReads` is the length of `events` plus `eventsDropped`; `backend.reads` is
 the length of `io` plus `ioDropped`. `store.objectReads` counts the same
 object reads (and would also count any made past the engine's loaders);
-`store.recordReads` adds the two records every snapshot pin reads (its
-manifest and its block index entry). A store read with no file read was
+`store.recordReads` adds the records a snapshot pin reads: none for the
+head or a height whose manifest the engine keeps (the 256 most recently
+used), otherwise its manifest and the block index entries of it and its
+parent (two at height 0). A store read with no file read was
 answered by redb's page cache: an event with `backendReads` 0.
 
 ## Cost

@@ -48,7 +48,9 @@ golem-db conformance kit runs in that mode with `ARKIV_STATE_RETENTION=0`.
 - At every commit the new floor is `max(old floor, sequence - w)` (saturating
   at zero; always zero under archive). With `Window(0)` the floor is the head.
 - `DurableEngine::snapshot(id)` registers a pin on `id`, then checks the floor,
-  then reads the manifest. `id < floor` is refused with
+  then takes the manifest: the head's from memory, a lower height's from a
+  cache of the 256 most recently used (validated when read; emptied by a
+  recovery, dropped below the floor) or from the store. `id < floor` is refused with
   `EngineError::HistoryPruned { requested, floor }` (displayed as
   `history pruned: requested N, floor F`) before any manifest, trie object or
   decoded-cache access; the pin is released with the error. `id > head` stays

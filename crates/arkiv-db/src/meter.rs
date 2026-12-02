@@ -310,7 +310,15 @@ pub struct Budget {
     interruptible: bool,
     planned: bool,
     query_limits: Option<QueryLimits>,
+    long_run_terms: u64,
 }
+
+/// The most value terms the re-planned groups of one planned page read walk
+/// in all ([`Budget::walk_long_runs`]): 2^20, about 10.5 million units of
+/// `TermVisit` on the GLM schedule. A walk keeps the ids of the run's direct
+/// postings (at most seven per term, typically one) to merge them, about
+/// 8 MiB for this many single-id terms.
+pub const LONG_RUN_TERMS: u64 = 1 << 20;
 
 /// Read-side admission bounds of a query or count: the most AND-groups, the
 /// most literals in one group and the most rows of one page. See
@@ -336,6 +344,7 @@ impl Budget {
             interruptible: false,
             planned: false,
             query_limits: None,
+            long_run_terms: 0,
         }
     }
 
@@ -347,6 +356,7 @@ impl Budget {
             interruptible: false,
             planned: false,
             query_limits: None,
+            long_run_terms: 0,
         }
     }
 
@@ -385,6 +395,34 @@ impl Budget {
     pub const fn with_query_limits(mut self, limits: QueryLimits) -> Self {
         self.query_limits = Some(limits);
         self
+    }
+
+    /// Lets a planned page read re-plan a group whose plan stopped walking a
+    /// range or prefix run at its 65,536-term cap, once that group's
+    /// candidates have failed its row probes 2,048 times (see
+    /// [`crate::query`], "Planned evaluation"). The re-plan, from the id after
+    /// the last candidate, walks runs up to `terms` value terms in all over
+    /// the read (at most [`LONG_RUN_TERMS`]; never past 65,536 chunked
+    /// postings), so that a run of that size can drive the rest of the page
+    /// in id order instead of a scan of rows. Rows, order, cursors and `next`
+    /// are unchanged; the re-plan is charged as a plan is (`TermSeek` 1 per
+    /// lookup, `TermVisit` 1 per term), so only the charges, and so the point
+    /// where a budget ends the read, differ. Every page may walk its runs
+    /// again, so this is for a read of one page, not for a walk that reads
+    /// many (an offset, a sort). Counts, written reads and every other
+    /// operation ignore it; block execution must never opt in.
+    pub const fn walk_long_runs(mut self, terms: u64) -> Self {
+        self.long_run_terms = if terms < LONG_RUN_TERMS {
+            terms
+        } else {
+            LONG_RUN_TERMS
+        };
+        self
+    }
+
+    /// The value terms a planned page's re-plans may walk in all.
+    pub const fn long_run_terms(&self) -> u64 {
+        self.long_run_terms
     }
 
     /// The configured limit, if any.
@@ -577,6 +615,9 @@ pub(crate) struct Meter<'s> {
     physical: PhysicalTrace,
     /// The enclosing scope's flag, for an interruptible budget only.
     interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Value terms a planned page's re-plans may still walk
+    /// ([`Budget::walk_long_runs`]).
+    long_run_terms: u64,
 }
 
 impl<'s> Meter<'s> {
@@ -603,7 +644,18 @@ impl<'s> Meter<'s> {
             } else {
                 None
             },
+            long_run_terms: budget.long_run_terms,
         }
+    }
+
+    /// Value terms the read's re-plans may still walk.
+    pub(crate) const fn long_run_terms(&self) -> u64 {
+        self.long_run_terms
+    }
+
+    /// Takes `terms` from what the read's re-plans may still walk.
+    pub(crate) fn spend_long_run_terms(&mut self, terms: u64) {
+        self.long_run_terms = self.long_run_terms.saturating_sub(terms);
     }
 
     /// Charges `count` units of `class` before the covered work runs.

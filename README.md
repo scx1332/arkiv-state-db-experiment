@@ -184,6 +184,9 @@ Node:
   [read trace](docs/read-trace.md) and
   [snapshots](docs/snapshots.md): starting a full node from a copy of
   another one's database.
+- [Read study](docs/read-study.md): what queries read from the state
+  database of a 16.8-million-entity follower, where the time went, and
+  what was changed.
 - [Entity profile](docs/arkiv-v2-compatibility.md),
   [entity expiration](docs/entity-expiration.md),
   [GLM gas](docs/glm-gas-v1.md) and [GLM accounts](docs/glm-accounts-v1.md).

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [Read study](docs/read-study.md): a night of read-only load on a
+  16.8-million-entity follower with the read trace on, what the queries
+  read from the state database, the effect of the read-path changes below
+  and of the cache sizes, and what remains. Its tools are in
+  `scripts/read-study/`. No change to the node.
 - `ORDER BY` pages from the sort attribute's index stop walking where a
   range on that attribute ends, and a sort whose matches the node's count
   probe cannot count is bounded by its postings. On the 16.8-million-entity

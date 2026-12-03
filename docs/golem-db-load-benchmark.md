@@ -40,6 +40,15 @@ BENCH_MEMORY_MAX=8G conformance/golem-db/ci.sh bench arkiv arkiv   /data/out-ark
 `GOLEMDB_BACKEND` selects the engine, as everywhere in the kit. The
 benchmark is not in CI: it is a draft upstream.
 
+Under `BENCH_MEMORY_MAX`, `ci.sh bench` sizes our engine's object cache
+from the cap unless `ARKIV_OBJECT_CACHE_MIB` is set: 1/32 of it, at least
+8 MiB and at most 2 GiB (256 MiB in an 8 GiB cgroup), the rule for
+[memory-restricted setups](signed-proposer-v1.md#nonces-bounds-and-persistence),
+and it prints the size. The runs recorded below predate that: they set
+`ARKIV_OBJECT_CACHE_MIB` explicitly or ran with the default of their day
+(8 MiB before 2026-12-03, 2 GiB since). To repeat one, set the size it names
+(`ARKIV_OBJECT_CACHE_MIB=2048` for the 2 GiB runs).
+
 ## Setup
 
 - Machine: Ryzen 5 3600 (6 cores, 12 threads), 62 GiB of memory, RAID 0 of
@@ -579,6 +588,15 @@ Queries after commit 10,000 (p50; ours durable every 64):
   reading one record by a unique value is 11 times slower (0.095 ms) and
   the random two-term queries 2 to 3 times; blocks take 1.4 times as long
   in the fill and 1.9 times in the mixed phase.
+
+With the size the kit now takes under this cap (256 MiB, 1/32 of 8 GiB:
+[Running it](#running-it)) the same scenario gave 193 s for the fill and
+110 s for the mixed phase, every count matching golem-db's again. Its
+query times lie between the two columns above or within a few tenths of a
+millisecond of them: a page of 100 by `status` 0.50 ms, the two random AND
+queries 5.2 and 5.5 ms, random `project` and `$expiresAt` 37.7 ms. Block
+times of the three cache sizes differ by less than 10%, about what two runs
+of one setting differ by in the fill.
 
 golem-db ran four times that day. Its first run and its 10,000-fill run had
 blocks 16 to 21% slower than on 2026-11-30 (154 s for the fill instead of

@@ -23,6 +23,10 @@ env:
   PACKAGES: >-
     -p arkiv-db -p arkiv-db-storage -p arkiv-db-memory -p arkiv-db-redb
     -p arkiv-db-trie -p arkiv-node
+  # The decoded-node cache of the nodes the tests start (arkiv-proposer),
+  # at the size for CI and smoke tests with small states instead of the
+  # 2 GiB default (docs/signed-proposer-v1.md, "Memory-restricted setups").
+  ARKIV_STATE_NODE_CACHE_MIB: "64"
 
 jobs:
   check:

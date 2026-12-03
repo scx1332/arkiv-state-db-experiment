@@ -70,8 +70,17 @@ Other environment variables, read when a `Database` is opened:
   `query(Some(n))` for retained commits other than the head. golem-db
   `main` serves the head only, which is the default here.
 - `ARKIV_REDB_CACHE_MIB` (default 256), `ARKIV_OBJECT_CACHE_MIB` (2048)
-  and `ARKIV_OBJECT_CACHE_ENTRIES` (4,194,304): the store's page cache and
-  the engine's object cache.
+  and `ARKIV_OBJECT_CACHE_ENTRIES` (one per 512 bytes of the object cache:
+  4,194,304 by default, and derived from `ARKIV_OBJECT_CACHE_MIB` when only
+  that is set): the store's page cache and the engine's object cache of
+  decoded nodes (the node's `--state-node-cache-mib`). The object cache is a
+  cap that fills with use; a full one takes two to three times its size in
+  resident memory. Tests and benchmarks under a memory limit set
+  `ARKIV_OBJECT_CACHE_MIB` by the rule for [memory-restricted
+  setups](../docs/signed-proposer-v1.md#nonces-bounds-and-persistence):
+  1/32 of the limit, at least 8 and at most 2048; 64 for CI and smoke tests
+  with small states. The [conformance kit](../conformance/golem-db/README.md)
+  does so unless the variable is set.
 - `ARKIV_REDB_QUICK_REPAIR=0`: do not save redb's allocator state with
   every commit. For measurements only; the node's store keeps it on.
 - `ARKIV_REDB_DURABLE_EVERY=N`: only every N-th commit is durable (default

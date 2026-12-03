@@ -25,6 +25,10 @@ env:
   # that fails on the arkiv engine still fails the run.
   CONFORMANCE_COUNTS: any
   CARGO_TERM_COLOR: always
+  # The arkiv engine's object cache in golem-api, at the size for CI and
+  # smoke tests with small states instead of the 2 GiB default
+  # (docs/signed-proposer-v1.md, "Memory-restricted setups").
+  ARKIV_OBJECT_CACHE_MIB: "64"
 
 jobs:
   latest:

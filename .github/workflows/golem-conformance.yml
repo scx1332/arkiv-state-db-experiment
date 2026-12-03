@@ -29,6 +29,10 @@ env:
   # against, f6dae1d. Bump both together (conformance/golem-db/README.md).
   GOLEM_DB_REV: ef6269afc03acd1b6eec5e53506216446663eca0
   CARGO_TERM_COLOR: always
+  # The arkiv engine's object cache in golem-api, at the size for CI and
+  # smoke tests with small states instead of the 2 GiB default
+  # (docs/signed-proposer-v1.md, "Memory-restricted setups").
+  ARKIV_OBJECT_CACHE_MIB: "64"
 
 jobs:
   pinned:

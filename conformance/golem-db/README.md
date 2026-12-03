@@ -105,6 +105,25 @@ and fails if a query matched or returned a different number of records. It
 is not in CI while the benchmark is a draft. Results and what was decided
 from them: [golem-db load benchmark](../../docs/golem-db-load-benchmark.md).
 
+### The object cache under a memory cap
+
+The engine's object cache of decoded nodes (`ARKIV_OBJECT_CACHE_MIB`, in
+the crate's README) is 2 GiB by default, and a full one takes two to three
+times that in resident memory. Unless the caller sets
+`ARKIV_OBJECT_CACHE_MIB`, `ci.sh` follows the rule for [memory-restricted
+setups](../../docs/signed-proposer-v1.md#nonces-bounds-and-persistence)
+and prints the size it chose:
+
+| Command | `ARKIV_OBJECT_CACHE_MIB` |
+| --- | --- |
+| `kit`, `in-repo`, `bench-smoke` | 64: small states |
+| `bench` with `BENCH_MEMORY_MAX` | 1/32 of the limit, at least 8 and at most 2048 (`8G`: 256) |
+| `bench` without it | not set: the default, 2048 |
+
+`BENCH_MEMORY_MAX` is read as systemd takes it, in bytes or with `K`, `M`,
+`G` or `T`; another form (a percentage, `infinity`) stops `bench` with a
+request to set `ARKIV_OBJECT_CACHE_MIB`. The CI workflows set it to 64.
+
 ## CI
 
 Two workflows.

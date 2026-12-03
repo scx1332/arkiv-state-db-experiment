@@ -383,6 +383,40 @@ objects and records only they reach are deleted (see the
 chain. There is no key rotation. A full node can start from a database snapshot
 of another one instead of from genesis ([snapshots](snapshots.md)).
 
+`--state-node-cache-mib N` (producer and full; 1 to 65536, default 2048)
+sizes the cache of the state's decoded trie nodes and values, with one entry
+per 512 bytes (2048: 4,194,304 entries). It is a cap that fills with use: a
+small state never reaches it, and a full one takes two to three times its
+size in resident memory. On the 16.8-million-entity follower of the
+[read study](read-study.md#sizes-on-the-new-build) the node was 1.2 GiB
+resident with 256 MiB and 2.7 GiB with 1 GiB; by the same ratio 2 GiB comes
+to 5 to 6 GiB (not measured alone). 2048
+is the smallest a node serving a large state should use: with less, the
+reads that walk the term map miss the cache more often and cost more CPU.
+`--state-page-cache-mib N` (producer and full; 1 to 65536, default 8) sizes
+redb's page cache of `node.redb`; in the read study a larger one gave no
+latency for its memory, as the kernel's page cache holds the same pages.
+Without a flag the environment variable `ARKIV_STATE_NODE_CACHE_MIB` or
+`ARKIV_STATE_PAGE_CACHE_MIB` sets the size, and the flag wins over it. A
+value out of range or not a number, from the flag or from the variable,
+refuses the start; an empty variable counts as unset. The node logs the
+sizes it runs with at start (`{"event":"state_caches",...}`). A light node
+keeps no state and takes neither flag.
+
+**Memory-restricted setups.** Tests, CI runners, benchmarks in a memory
+cgroup and small containers that run a node or the engine with less memory
+follow one rule rather than each choosing a size: a decoded-node cache of
+1/32 of the memory limit, at least 8 MiB and at most the default (an 8 GiB
+limit gives 256 MiB, about 1.2 GiB resident when full), and 64 MiB for CI
+jobs and smoke tests whose states are small. They set it in the
+environment, which every node they start inherits:
+`ARKIV_STATE_NODE_CACHE_MIB` for the node, `ARKIV_OBJECT_CACHE_MIB` for the
+engine behind golem-db's API ([golem-api](../golem-api/README.md)). This
+repository's CI workflows set 64; the golem-db kit
+(`conformance/golem-db/ci.sh`) applies the rule unless the caller sets
+`ARKIV_OBJECT_CACHE_MIB`. A node serving a large state is not such a setup:
+it keeps 2048 or more.
+
 ## Validation
 
 Dedicated suites cover canonical vectors, original signature encoding and

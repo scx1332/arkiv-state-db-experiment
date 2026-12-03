@@ -223,20 +223,71 @@ fn read_limits(args: &Flags) -> Result<ReadLimits> {
     Ok(limits)
 }
 
+/// One of the two caches of the state database: the flag and the
+/// environment variable that size it, in MiB.
+struct StateCache {
+    flag: &'static str,
+    env: &'static str,
+}
+
+/// The decoded-node cache (`Options::cache_bytes`, with 512 bytes per
+/// entry as in the default). Without the flag and the variable it is
+/// `Options::default()`'s 2 GiB.
+const NODE_CACHE: StateCache = StateCache {
+    flag: "--state-node-cache-mib",
+    env: "ARKIV_STATE_NODE_CACHE_MIB",
+};
+
+/// redb's page cache of `node.redb` (`RedbConfig::cache_size`). Without the
+/// flag and the variable it is `RedbConfig::default()`'s 8 MiB.
+const PAGE_CACHE: StateCache = StateCache {
+    flag: "--state-page-cache-mib",
+    env: "ARKIV_STATE_PAGE_CACHE_MIB",
+};
+
+/// The sizes, in MiB, the flags and the variables accept.
+const CACHE_MIB: std::ops::RangeInclusive<usize> = 1..=65_536;
+
+impl StateCache {
+    /// The size in MiB: the flag's value, else the environment variable's
+    /// (how a test harness, a CI job or a container lowers it for every
+    /// node it starts; empty is unset), else `None` for the default. A
+    /// value outside [`CACHE_MIB`], or not a number, refuses the start
+    /// whether it comes from the flag or from the variable: a size that is
+    /// silently ignored would leave a memory-restricted node at the
+    /// default.
+    fn mib(&self, flag: Option<&str>, env: Option<&str>) -> Result<Option<usize>> {
+        let (source, value) = match (flag, env.filter(|value| !value.is_empty())) {
+            (Some(value), _) => (self.flag, value),
+            (None, Some(value)) => (self.env, value),
+            (None, None) => return Ok(None),
+        };
+        match number(value).map(usize::try_from) {
+            Ok(Ok(mib)) if CACHE_MIB.contains(&mib) => Ok(Some(mib)),
+            _ => Err(ErrorCode::InvalidRequest
+                .caused_by(format_args!(
+                    "{source} {value:?}: not a size in MiB from {} to {}",
+                    CACHE_MIB.start(),
+                    CACHE_MIB.end()
+                ))
+                .into()),
+        }
+    }
+}
+
 /// The store settings of `path`. Only the state database shares durable
-/// commits (`--state-durable-every`); every other database commits durably
-/// each time. The state database also takes two measurement switches from
-/// the environment (docs/state-write-volume.md):
-/// `ARKIV_STATE_QUICK_REPAIR` and `ARKIV_STATE_TWO_PHASE`, each 0 or 1, and
-/// a third for the read study (docs/read-trace.md):
-/// `ARKIV_STATE_PAGE_CACHE_MIB`, the size of its redb page cache.
-fn redb_config(path: &Path, state_durable_every: u32) -> RedbConfig {
+/// commits (`--state-durable-every`) and takes `page_cache_mib`
+/// (`--state-page-cache-mib`); every other database commits durably each
+/// time. The state database also takes two measurement switches from the
+/// environment (docs/state-write-volume.md): `ARKIV_STATE_QUICK_REPAIR`
+/// and `ARKIV_STATE_TWO_PHASE`, each 0 or 1.
+fn redb_config(path: &Path, state_durable_every: u32, page_cache_mib: Option<usize>) -> RedbConfig {
     let mut config = RedbConfig::default();
     if path.file_name().and_then(|s| s.to_str()) != Some("node.redb") {
         return config;
     }
     config.durable_every = state_durable_every.max(1);
-    if let Some(mib) = measured_mib("ARKIV_STATE_PAGE_CACHE_MIB") {
+    if let Some(mib) = page_cache_mib {
         config.cache_size = mib << 20;
     }
     let flag = |name: &str| match std::env::var(name).ok().as_deref() {
@@ -253,15 +304,13 @@ fn redb_config(path: &Path, state_durable_every: u32) -> RedbConfig {
     config
 }
 
-/// A cache size in MiB (1 to 65536) from the measurement switch `name`;
-/// anything else is ignored.
-fn measured_mib(name: &str) -> Option<usize> {
-    let mib: usize = std::env::var(name).ok()?.parse().ok()?;
-    (1..=65_536).contains(&mib).then_some(mib)
-}
-
-fn store(path: &Path, streaming_import: bool, state_durable_every: u32) -> Result<Arc<RedbStore>> {
-    let config = redb_config(path, state_durable_every);
+fn store(
+    path: &Path,
+    streaming_import: bool,
+    state_durable_every: u32,
+    page_cache_mib: Option<usize>,
+) -> Result<Arc<RedbStore>> {
+    let config = redb_config(path, state_durable_every, page_cache_mib);
     let opened = if path.exists() {
         RedbStore::open(path, config)?
     } else {
@@ -1129,6 +1178,8 @@ async fn run() -> Result<()> {
                     "--state-retention",
                     "--body-retention",
                     "--state-durable-every",
+                    "--state-node-cache-mib",
+                    "--state-page-cache-mib",
                 ],
             ];
             node(&command, &args.only(&flags)?).await?
@@ -1165,6 +1216,8 @@ const NODE_FLAGS: &[&str] = &[
 ];
 const PRODUCER_FLAGS: &[&str] = &[
     "--state-durable-every",
+    "--state-node-cache-mib",
+    "--state-page-cache-mib",
     "--key-file",
     "--chain-id",
     "--block-period-ms",
@@ -1202,6 +1255,7 @@ fn help() {
         "[--private-listen 127.0.0.1:9501] [--start paused|running] [--source-id UUID] ",
         "[--chain-id 9001] [--block-period-ms 1000] [--state-retention archive|N (256)] ",
         "[--body-retention archive|window (archive)] [--state-durable-every N (64)] ",
+        "[--state-node-cache-mib N (2048)] [--state-page-cache-mib N (8)] ",
         "[--read-concurrency 4] [--read-deadline-secs 15] [--read-budget-units N] ",
         "[--read-max-groups N] [--read-max-literals N] [--read-max-offset 100000] ",
         "[--read-trace FILE ",
@@ -1213,6 +1267,7 @@ fn help() {
         "[--state-retention archive|N (full ",
         "only, 256)] [--body-retention archive|window (full only, archive)] ",
         "[--state-durable-every N (full only, 64)] ",
+        "[--state-node-cache-mib N (full only, 2048)] [--state-page-cache-mib N (full only, 8)] ",
         "[--read-concurrency 4] [--read-deadline-secs 15] [--read-budget-units N] ",
         "[--read-max-groups N] [--read-max-literals N] [--read-max-offset 100000] ",
         "[--read-trace FILE (full only)] ",
@@ -1284,6 +1339,14 @@ fn help() {
         "history.redb before it serves, produces or syncs. Stop the node with SIGTERM: ",
         "a clean stop leaves nothing to replay. 1 commits the state durably with every ",
         "block (far more disk writes on a large state file). ",
+        "--state-node-cache-mib N (producer and full, 1-65536, default 2048) sizes the ",
+        "cache of decoded state nodes (N*2048 entries). It is a cap that fills with use; a ",
+        "full one takes two to three times N in resident memory. 2048 is the smallest a ",
+        "node serving a large state should use; tests and memory-restricted setups use ",
+        "less (docs/signed-proposer-v1.md). --state-page-cache-mib N (producer and full, ",
+        "1-65536, default 8) sizes redb's page cache of node.redb. Without the flags, ",
+        "ARKIV_STATE_NODE_CACHE_MIB and ARKIV_STATE_PAGE_CACHE_MIB set them; a value out ",
+        "of range or not a number, from either, refuses the start. ",
         "Entity queries and counts, proofs and the state tree explorer run outside the ",
         "node lock against a pinned snapshot: at most --read-concurrency (1-64) at once, ",
         "others refused with ServerBusy (HTTP 429), each stopped after ",
@@ -1598,15 +1661,29 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
             serde_json::json!({"event": "state_durability", "durableEvery": state_durable_every})
         );
     }
+    // The caches of the state database, which a light node does not have:
+    // the flags, then the environment, then the defaults.
+    let (node_cache, page_cache) = if command == "light" {
+        (None, None)
+    } else {
+        let env =
+            |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        let cache = |cache: &StateCache| {
+            cache.mib(
+                args.get(cache.flag).map(String::as_str),
+                env(cache.env).as_deref(),
+            )
+        };
+        (cache(&NODE_CACHE)?, cache(&PAGE_CACHE)?)
+    };
     let mut options = Options {
         retention,
         // Measurement switch: count but never delete (soak step "count-only").
         gc_count_only: std::env::var_os("ARKIV_STATE_GC_COUNT_ONLY").is_some(),
         ..Options::default()
     };
-    // Measurement switch (docs/read-trace.md): the decoded-node cache of the
-    // state, with the default's 512 bytes per entry.
-    if let Some(mib) = measured_mib("ARKIV_STATE_NODE_CACHE_MIB") {
+    // 512 bytes per entry, as in the default.
+    if let Some(mib) = node_cache {
         options.cache_bytes = mib << 20;
         options.cache_entries = (mib << 20) / 512;
     }
@@ -1617,13 +1694,13 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
                 "event": "state_caches",
                 "nodeCacheBytes": options.cache_bytes,
                 "nodeCacheEntries": options.cache_entries,
-                "pageCacheBytes": redb_config(Path::new("node.redb"), 1).cache_size,
+                "pageCacheBytes": redb_config(Path::new("node.redb"), 1, page_cache).cache_size,
             })
         );
     }
     let databases = std::cell::RefCell::new(Vec::<arkiv_node::signed::metrics::Database>::new());
     let store = |path: &Path, streaming_import: bool| -> Result<Arc<RedbStore>> {
-        let opened = store(path, streaming_import, state_durable_every)?;
+        let opened = store(path, streaming_import, state_durable_every, page_cache)?;
         let name = match path.file_name().and_then(|s| s.to_str()) {
             Some("node.redb") => "state",
             Some("history.redb") => "history",
@@ -2334,6 +2411,78 @@ mod state_durable_every_tests {
                 state_durable_every(Some(flag), window).is_err(),
                 "{flag} {window:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod state_cache_tests {
+    use super::*;
+
+    /// The size `cache` resolves to, or the cause of its refusal.
+    fn mib(
+        cache: &StateCache,
+        flag: Option<&str>,
+        env: Option<&str>,
+    ) -> std::result::Result<Option<usize>, String> {
+        cache.mib(flag, env).map_err(|error| match error {
+            CliError::Node(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                error.cause.unwrap_or_default()
+            }
+            CliError::Genesis(error) => panic!("{error}"),
+        })
+    }
+
+    #[test]
+    fn the_defaults_are_2_gib_of_decoded_nodes_and_8_mib_of_pages() {
+        for cache in [&NODE_CACHE, &PAGE_CACHE] {
+            assert_eq!(mib(cache, None, None), Ok(None));
+            // An empty variable is unset.
+            assert_eq!(mib(cache, None, Some("")), Ok(None));
+        }
+        assert_eq!(Options::default().cache_bytes, 2048 << 20);
+        assert_eq!(Options::default().cache_entries, (2048 << 20) / 512);
+        assert_eq!(RedbConfig::default().cache_size, 8 << 20);
+    }
+
+    #[test]
+    fn the_flag_wins_over_the_environment() {
+        for cache in [&NODE_CACHE, &PAGE_CACHE] {
+            assert_eq!(mib(cache, Some("64"), None), Ok(Some(64)));
+            assert_eq!(mib(cache, None, Some("256")), Ok(Some(256)));
+            assert_eq!(mib(cache, Some("64"), Some("256")), Ok(Some(64)));
+            // The variable is not read when the flag is given.
+            assert_eq!(mib(cache, Some("64"), Some("x")), Ok(Some(64)));
+        }
+    }
+
+    #[test]
+    fn sizes_are_between_1_and_65536_mib_from_either_source() {
+        for cache in [&NODE_CACHE, &PAGE_CACHE] {
+            for value in ["1", "2048", "65536"] {
+                let n = value.parse().ok();
+                assert_eq!(mib(cache, Some(value), None), Ok(n), "{value}");
+                assert_eq!(mib(cache, None, Some(value)), Ok(n), "{value}");
+            }
+            for value in [
+                "0",
+                "65537",
+                "x",
+                "-1",
+                "1.5",
+                " 64",
+                "064",
+                "18446744073709551616",
+            ] {
+                let flag = mib(cache, Some(value), None).unwrap_err();
+                assert!(flag.starts_with(cache.flag), "{flag}");
+                let env = mib(cache, None, Some(value)).unwrap_err();
+                assert!(env.starts_with(cache.env), "{env}");
+                assert!(env.contains("from 1 to 65536"), "{env}");
+            }
+            // An empty flag value is not a size.
+            assert!(mib(cache, Some(""), Some("64")).is_err());
         }
     }
 }

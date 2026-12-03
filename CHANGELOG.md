@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **The state's cache sizes are node options**: `--state-node-cache-mib N`
+  (the decoded-node cache, default 2048, N*2048 entries) and
+  `--state-page-cache-mib N` (redb's page cache of `node.redb`, default 8),
+  producer and full, each 1 to 65536. 2048 is the smallest a node serving
+  a large state should use. `ARKIV_STATE_NODE_CACHE_MIB` and
+  `ARKIV_STATE_PAGE_CACHE_MIB` set them when the flags are not given (how
+  a test harness, a CI job or a container lowers them for every node it
+  starts). A behaviour change: a variable out of range or not a number now
+  refuses the start instead of being ignored (an empty one is still
+  unset). The `state_caches` line at start gives the sizes in use.
+  - Memory-restricted setups (tests, CI, a benchmark in a memory cgroup, a
+    small container) follow one rule
+    ([signed proposer](docs/signed-proposer-v1.md#nonces-bounds-and-persistence)):
+    a decoded-node cache of 1/32 of the memory limit, at least 8 MiB and
+    at most the default; 64 MiB for CI and smoke tests with small states.
+    The CI workflows set 64 (`ARKIV_STATE_NODE_CACHE_MIB` for the
+    workspace's tests, `ARKIV_OBJECT_CACHE_MIB` for the golem-db kit).
+    `conformance/golem-db/ci.sh` uses 64 for `kit`, `in-repo` and
+    `bench-smoke` and sizes `bench` under `BENCH_MEMORY_MAX` by the rule
+    (8G: 256 MiB), unless `ARKIV_OBJECT_CACHE_MIB` is set.
+  - `golem-api`: `ARKIV_OBJECT_CACHE_MIB` without
+    `ARKIV_OBJECT_CACHE_ENTRIES` now also sets the entries, one per 512
+    bytes as in the default and in the node (it left 4,194,304 before).
 - **The decoded-node cache of the state defaults to 2 GiB** (was 8 MiB;
   `durable::Options::default`: 2 GiB and 4,194,304 entries, and the same in
   the `golem-api` adapter). On the 16.8-million-entity follower 8 MiB

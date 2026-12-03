@@ -152,7 +152,8 @@ impl ArkivOptions {
     /// The defaults with every `ARKIV_*` variable applied: the two above,
     /// `ARKIV_REDB_CACHE_MIB`, `ARKIV_REDB_QUICK_REPAIR` (`0` or `1`),
     /// `ARKIV_REDB_DURABLE_EVERY`, `ARKIV_OBJECT_CACHE_MIB` and
-    /// `ARKIV_OBJECT_CACHE_ENTRIES`.
+    /// `ARKIV_OBJECT_CACHE_ENTRIES` (without it, one entry per 512 bytes
+    /// of the object cache, as in the default and in the node).
     pub fn from_env() -> Self {
         fn number(name: &str) -> Option<usize> {
             let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
@@ -181,6 +182,7 @@ impl ArkivOptions {
         }
         if let Some(mib) = number("ARKIV_OBJECT_CACHE_MIB") {
             options.object_cache = mib << 20;
+            options.object_cache_entries = (mib << 20) / 512;
         }
         if let Some(entries) = number("ARKIV_OBJECT_CACHE_ENTRIES") {
             options.object_cache_entries = entries;

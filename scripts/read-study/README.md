@@ -29,8 +29,10 @@ One configuration of the study was:
 
 1. start the node with `--read-trace reads-C.jsonl --read-trace-events 512`
    (and `ARKIV_STATE_NODE_CACHE_MIB` / `ARKIV_STATE_PAGE_CACHE_MIB` for the
-   cache sizes under test), wait until it follows the producer, drop the
-   state file from the page cache (`evict.py`);
+   cache sizes under test; the node now also takes them as
+   `--state-node-cache-mib` / `--state-page-cache-mib`, which win over the
+   variables), wait until it follows the producer, drop the state file
+   from the page cache (`evict.py`);
 2. `load.py --phase mixed-zipf --duration 1800 --concurrency 8 --rate 50
    --popularity zipf --seed N`, then the same with `--popularity uniform`;
 3. every class alone for 120 s (`--concurrency 1 --rate 20 --popularity

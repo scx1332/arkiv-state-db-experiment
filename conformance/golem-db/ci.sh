@@ -34,6 +34,15 @@
 #       backend. BENCH_MEMORY_MAX (for example 8G) runs it in a memory
 #       cgroup, as crates/bench/suites.toml asks for the standard run.
 #
+# The arkiv engine's object cache (ARKIV_OBJECT_CACHE_MIB, golem-api) is
+# 2 GiB by default, and a full one takes two to three times that in memory.
+# Unless the caller sets ARKIV_OBJECT_CACHE_MIB, the kit uses the sizes for
+# memory-restricted setups (docs/signed-proposer-v1.md, "Memory-restricted
+# setups"): 64 MiB for kit, in-repo and bench-smoke, whose states are
+# small, and for bench under BENCH_MEMORY_MAX 1/32 of that limit (at least
+# 8 MiB, at most the default). bench without BENCH_MEMORY_MAX keeps the
+# default.
+#
 # CONFORMANCE_COUNTS=any skips the comparison of how many tests ran and were
 # ignored (for runs that follow upstream branches, where tests are added).
 #
@@ -61,6 +70,39 @@ fi
 die() {
     echo "::error::$*" >&2
     exit 1
+}
+
+# The object cache of tests and smokes with small states, in MiB.
+SMALL_CACHE_MIB=64
+
+caller_cache() { # whether the caller set ARKIV_OBJECT_CACHE_MIB
+    [ -n "${ARKIV_OBJECT_CACHE_MIB:-}" ] || return 1
+    echo "arkiv engine object cache: ARKIV_OBJECT_CACHE_MIB=$ARKIV_OBJECT_CACHE_MIB (set by the caller)"
+}
+
+small_cache() {
+    caller_cache && return
+    export ARKIV_OBJECT_CACHE_MIB="$SMALL_CACHE_MIB"
+    echo "arkiv engine object cache: ARKIV_OBJECT_CACHE_MIB=$SMALL_CACHE_MIB (tests and smokes)"
+}
+
+capped_cache() { # <memory limit: bytes, or a number with K, M, G or T as systemd takes it>
+    caller_cache && return
+    [[ "$1" =~ ^([0-9]+)([KMGT]?)$ ]] ||
+        die "cannot size the object cache from BENCH_MEMORY_MAX=$1: set ARKIV_OBJECT_CACHE_MIB"
+    local mib=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+        "") mib=$((mib >> 20)) ;;
+        K) mib=$((mib >> 10)) ;;
+        G) mib=$((mib << 10)) ;;
+        T) mib=$((mib << 20)) ;;
+    esac
+    mib=$((mib / 32))
+    [ "$mib" -ge 8 ] || mib=8
+    [ "$mib" -le 2048 ] || mib=2048
+    export ARKIV_OBJECT_CACHE_MIB="$mib"
+    echo "arkiv engine object cache: ARKIV_OBJECT_CACHE_MIB=$mib" \
+        "(BENCH_MEMORY_MAX=$1: 1/32 of it, at least 8, at most 2048)"
 }
 
 checkout() { # <dir> <url> <ref>: a clean checkout of a commit or branch tip
@@ -110,6 +152,7 @@ track() {
 }
 
 kit() {
+    small_cache
     cd "$API"
     cargo fmt -- --check
     cargo clippy --all-targets -- -D warnings
@@ -132,6 +175,7 @@ check() {
 
 in_repo() {
     need "$WORK/golemdb/crates/conformance" "golem-db's crates/conformance"
+    small_cache
     cd "$WORK/golemdb"
     local test=(cargo test -p golemdb-conformance --no-fail-fast)
     "${test[@]}" --no-run
@@ -184,6 +228,7 @@ bench() { # <scenario> <backend> <out-dir> <db-dir>
     [ -f "$scenario" ] || die "no such scenario: $1"
     local run=(env GOLEMDB_BACKEND="$2" "$CARGO_TARGET_DIR/release/golemdb-bench" "$scenario" --out "$3" --db-dir "$4")
     if [ -n "${BENCH_MEMORY_MAX:-}" ]; then
+        capped_cache "$BENCH_MEMORY_MAX"
         run=(systemd-run --user --scope --quiet -p "MemoryMax=$BENCH_MEMORY_MAX" -p MemorySwapMax=0 "${run[@]}")
     fi
     "${run[@]}"
@@ -191,6 +236,7 @@ bench() { # <scenario> <backend> <out-dir> <db-dir>
 
 bench_smoke() {
     bench_binary
+    small_cache
     local dir backend
     dir="$(mktemp -d)"
     for backend in golemdb arkiv; do

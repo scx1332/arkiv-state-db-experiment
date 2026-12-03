@@ -491,7 +491,9 @@ In the order of what the measurements say each costs on the new build.
    entities: the term map misses 95% of its loads. A decoded-node cache
    of 256 MiB takes 40% off the CPU per read and 1 GiB 55%. The sizes are
    environment switches added for this study, not documented options
-   (decision 2).
+   (decision 2). Since 2026-12-03 they are also options of the node,
+   `--state-node-cache-mib` and `--state-page-cache-mib`, and the switches
+   remain their environment variables.
 3. **The memory a cache really takes.** Two to three times its budget.
    Counting the size the allocator hands out for each allocation, and the
    cache's index, would make the budget mean what it says; another
@@ -532,6 +534,12 @@ In the order of what the measurements say each costs on the new build.
    cache of 256 MiB to 1 GiB (1.2 and 2.7 GiB resident for the node) and
    redb's page cache left at 8 MiB: it gave no latency for 2.5 times its
    size in memory, and with the guard of decision 1 its misses are cheap.
+   Then decided: 2 GiB is the smallest decoded-node cache for a node
+   serving a large state, and tests in memory-restricted setups use less.
+   Both sizes became options of the node (`--state-node-cache-mib`,
+   `--state-page-cache-mib`; the switches remain as their environment
+   variables), with one rule for restricted setups
+   ([signed proposer](signed-proposer-v1.md#nonces-bounds-and-persistence)).
 3. **Read units.** Two things changed or stand out. An AND count of two
    large postings now costs a tenth of the units it did (a request that
    was refused at 25 million units is answered for under one million),

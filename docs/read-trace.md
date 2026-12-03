@@ -236,9 +236,8 @@ bytes and each file read about 20. At the default cap a line is at most about
 
 ## Cache sizes
 
-What a trace shows depends on the two caches in front of the file. A node
-started from the command line runs with their defaults, and no option sets
-them:
+What a trace shows depends on the two caches in front of the file. Their
+defaults:
 
 - the decoded-node cache: 2 GiB of decoded nodes and at most 4,194,304
   entries (`arkiv_db::durable::Options::default`, `cache_bytes` and
@@ -249,16 +248,19 @@ them:
 - redb's page cache: 8 MiB per database file
   (`arkiv_db_redb::DEFAULT_CACHE_SIZE`, `RedbConfig::cache_size`).
 
-Two measurement switches in the environment (not flags, like
-`ARKIV_STATE_QUICK_REPAIR`) resize them for the state database of a
-`producer` or `full` node, each in MiB from 1 to 65536; any other value is
-ignored:
+Two options of a `producer` or `full` node resize them for its state
+database, each in MiB from 1 to 65536
+([signed proposer](signed-proposer-v1.md#nonces-bounds-and-persistence)):
 
-- `ARKIV_STATE_NODE_CACHE_MIB`: the decoded-node cache, with 512 bytes per
+- `--state-node-cache-mib`: the decoded-node cache, with 512 bytes per
   entry as in the default (so 1024 allows 2,097,152 entries);
-- `ARKIV_STATE_PAGE_CACHE_MIB`: redb's page cache of `node.redb`.
+- `--state-page-cache-mib`: redb's page cache of `node.redb`.
 
-The node logs the sizes it runs with at start
+Without a flag the environment variables `ARKIV_STATE_NODE_CACHE_MIB` and
+`ARKIV_STATE_PAGE_CACHE_MIB` set them, as they did alone when they were the
+read study's measurement switches. Any other value, from a flag or a
+variable, refuses the start (before the options, a variable out of range
+was ignored). The node logs the sizes it runs with at start
 (`{"event":"state_caches",...}`).
 
 A full node also keeps the certificates of the 256 highest heights it read in

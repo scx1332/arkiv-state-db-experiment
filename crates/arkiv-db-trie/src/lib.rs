@@ -107,7 +107,7 @@ pub use loader::{MemoryNodeStore, MemoryOnly, NodeLoader};
 pub use map::{MerkleMap, Probe};
 pub use node::{
     BUCKET_WEIGHT, INLINE_VALUE_MAX, Link, NodeBox, NodeKind, ObjectId, ObjectKind,
-    decode_stored_value, max_node_len, object_references,
+    decode_stored_value, decode_verified_value, max_node_len, object_references,
 };
 pub use proof::{
     BucketEntry, EntryValue, PathChild, PathNode, PathSource, PathTerminal, ProofError, ProofIter,

@@ -459,6 +459,9 @@ impl<S: VersionedStore> ObjectReader for FaultyStore<S> {
         }
         self.inner.read_object_bounded(space, id, max_bytes)
     }
+
+    // `verifies_object_hashes` keeps its default (`false`): an override
+    // returns bytes the inner store never checked.
 }
 
 /// A read override's answer, under the bounded read's length check.

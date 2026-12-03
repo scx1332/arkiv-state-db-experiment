@@ -380,6 +380,15 @@ impl<V: TrieValue> NodeBox<V> {
         if keccak256(bytes) != *id {
             return Err(TrieError::HashMismatch { id: *id });
         }
+        Self::decode_verified(id, bytes)
+    }
+
+    /// [`decode_stored`](Self::decode_stored) without the hash check, for a
+    /// caller that has itself checked `keccak256(bytes) == id` on exactly
+    /// these bytes (a store that verifies every object it returns). Every
+    /// other check is the same. Bytes nobody verified must go through
+    /// `decode_stored`.
+    pub fn decode_verified(id: &ObjectId, bytes: &[u8]) -> Result<Arc<Self>, TrieError> {
         let raw = decode_raw(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
         let node = materialize(raw, id)?;
         // A committed object is at least 32 bytes unless it is a map root,
@@ -404,6 +413,13 @@ pub fn decode_stored_value<V: TrieValue>(id: &ObjectId, bytes: &[u8]) -> Result<
     if keccak256(bytes) != *id {
         return Err(TrieError::HashMismatch { id: *id });
     }
+    decode_verified_value(id, bytes)
+}
+
+/// [`decode_stored_value`] without the hash check, for a caller that has
+/// itself checked `keccak256(bytes) == id` on exactly these bytes (see
+/// [`NodeBox::decode_verified`]). The form check and decoding are the same.
+pub fn decode_verified_value<V: TrieValue>(id: &ObjectId, bytes: &[u8]) -> Result<V, TrieError> {
     let value =
         decode_value_object(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
     V::decode(value).map_err(|error| TrieError::Value { id: *id, error })

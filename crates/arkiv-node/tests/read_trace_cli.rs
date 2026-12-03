@@ -307,6 +307,11 @@ fn detached_reads_write_one_line_each_with_what_they_read() {
     for line in &lines {
         let files = line["files"].as_array().unwrap();
         assert!(files.iter().all(|file| file == "node.redb"), "{line}");
+        // Every object a read loads is in the snapshot it pinned, so its
+        // read session answers them all from one redb read transaction.
+        let reads = line["store"]["objectReads"].as_u64().unwrap();
+        let transactions = line["store"]["objectTransactions"].as_u64().unwrap();
+        assert_eq!(transactions, reads.min(1), "{line}");
     }
 
     assert_eq!(get["ok"], true);

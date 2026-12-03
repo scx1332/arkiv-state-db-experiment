@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+- State object reads cost less CPU. Measured on a synthetic 10.8 GB redb
+  store and through the engine (`bench_object_reads`, results in
+  [redb experiment](docs/redb-experiment.md#object-read-cost)), keccak256
+  was about 70% of an object read and the engine hashed every object twice;
+  the read transaction, table name and table open were about 1 µs of it.
+  - An object a decoded-node cache miss reads from the redb store is hashed
+    once, by the store, instead of again when it is decoded:
+    `ObjectReader::verifies_object_hashes` (default `false`; `true` for
+    `RedbStore`, forwarded by `Arc` and `Box`, kept `false` by
+    `FaultyStore`, whose overrides bypass the inner store) tells the cache
+    that the store checks `keccak256(bytes) == id` on every object it
+    returns, and the cache then decodes with the new
+    `NodeBox::decode_verified` and `decode_verified_value` (the same checks
+    without the hash). Every other reader, and every store that does not
+    say so (the memory store), still hashes at decode.
+  - Read sessions (`arkiv_db_storage::session`): the node begins one on the
+    blocking thread of every detached read (`Admitted::run`) and ends it
+    with the job, and the redb store answers the object reads made in it
+    from one read transaction and the tables opened in it, begun by the
+    first of them, instead of one transaction per object. An object that
+    transaction does not hold (committed after it began, or absent) is read
+    in a new transaction, as without a session, which the session keeps if
+    it holds the object. A commit that removed objects (garbage collection,
+    history expiry) ends the session's transaction at its next read; a
+    failure ends it; `recover`, `close` and dropping the store end every
+    session's transaction before the database handle goes. Answers are
+    unchanged: objects are content-addressed and never change, so a read
+    in a session answers what a read in a transaction of its own would
+    during the call (and garbage collection never deletes an object a
+    pinned snapshot reaches anyway). A session holds a transaction at most
+    as long as its job (the read deadline and the walk to its next charge),
+    which keeps redb from reusing the pages commits free meanwhile. Reads
+    outside a session (block import and production, every other request)
+    still use a transaction each. The argument is in the
+    [redb experiment](docs/redb-experiment.md#read-sessions).
+  - Object table names are formatted on the stack instead of in a `String`
+    per read.
+  - Read trace: `store` has `objectTransactions`, the redb read transactions
+    the object reads began (1 for a typical detached read). See
+    [read trace](docs/read-trace.md).
+  - On the synthetic store (two shared cores): a record read through the
+    engine (16 node loads, 2.1 store reads, page cache 8 MiB) took 64 µs of
+    CPU with one reader and 77 µs with eight, and takes 44-45 and 52-54 µs;
+    a store object read takes 0.5-1 µs less CPU in a session (3-7% of its
+    time with eight readers).
+  - `bench_object_reads` (`crates/arkiv-db-redb/examples`) generates a
+    synthetic store and measures object reads through the store, step by
+    step through redb, and through the engine.
+- `alloy-primitives` is built with its `asm-keccak` feature: keccak256 is the
+  `keccak-asm` crate (CRYPTOGAMS assembly, built with the C compiler through
+  `cc`) instead of the portable `sha3` crate, whose keccak permutation took
+  1.1 µs here instead of 0.33 µs. Hashes are identical; every keccak256 of
+  the node (state roots, staging, proofs, object checks) is 3.4-3.7 times
+  faster. With it a record read through the engine takes 28 µs of CPU with
+  one reader and 33 µs with eight (64 and 77 µs before both changes), and a
+  store object read 8 µs instead of 18. `keccak-asm` and `sha3-asm` were
+  already in `Cargo.lock` (BSD-3-Clause), which is unchanged; building now
+  needs `perl` and a C compiler (the build image `rust:1.90-bookworm` and
+  the `ubuntu-24.04` runners carry both). A CPU profile of the Kenobi
+  follower under the read study's mixed load (2 GiB decoded-node cache,
+  `perf record` of the whole process) had about 56% of its samples in the
+  portable permutation, which calls a function pointer for every lane
+  rotation. Independent of the change above: drop the feature in the
+  workspace `Cargo.toml` to go back to the portable hash.
+
 - `arkiv_getEntity` reads the entity by its key (the key map, then the
   row) instead of planning the one-row `$key` query, so it no longer walks
   the term map. Its answers, errors and refusals are those of the query

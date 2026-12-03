@@ -696,6 +696,18 @@ pub trait ObjectReader: Send + Sync {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Whether every object this reader returns has been checked to hash to
+    /// its id, `keccak256(bytes) == id`, on the bytes returned (an object
+    /// that does not is an error instead). `false` by default.
+    ///
+    /// A caller that would hash the bytes again only to check them may
+    /// skip its own check when this is `true`. A wrapper that can return
+    /// bytes its inner reader did not (an override, an injected fault) must
+    /// keep the default instead of forwarding.
+    fn verifies_object_hashes(&self) -> bool {
+        false
+    }
+
     /// Loads an object that a committed structure references: absence is
     /// [`StorageErrorKind::Missing`], never `None`.
     fn load_object(&self, space: SpaceId, id: &ObjectId) -> Result<Vec<u8>, StorageError> {
@@ -908,6 +920,9 @@ macro_rules! forward_to_pointee {
                 max_bytes: usize,
             ) -> Result<Option<Vec<u8>>, StorageError> {
                 (**self).read_object_bounded(space, id, max_bytes)
+            }
+            fn verifies_object_hashes(&self) -> bool {
+                (**self).verifies_object_hashes()
             }
         }
 

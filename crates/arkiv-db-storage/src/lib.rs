@@ -9,11 +9,15 @@
 //! thread that serves it counts what the cache, the store and the file
 //! backend below it read.
 //!
+//! [`session`] lets the object reads of one request on one thread share
+//! store state (the redb store's read transaction) until the request ends.
+//!
 //! With the `testing` feature, the `testing` module provides a
 //! fault-injecting wrapper and the behavioural suite every
 //! [`versioned::VersionedStore`] implementation runs.
 
 pub mod gc;
+pub mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod trace;

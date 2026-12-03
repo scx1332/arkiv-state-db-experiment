@@ -79,7 +79,8 @@ arkiv-node
   and quick repair (or, by configuration, a durable commit every N commits,
   which is how the node runs its state file:
   [write volume](state-write-volume.md)), one object table per namespace, a fresh read transaction
-  per read, content hashes verified on read, a swappable database handle
+  per read (object reads of one read session share one: a detached read's), content hashes
+  verified on read (once: the engine's cache relies on it), a swappable database handle
   that latches I/O failures, failed commits and failed recoveries until
   `recover()`, and new files built under a temporary name and renamed into
   place. `CountingBackend` counts backend I/O and forwards redb's file

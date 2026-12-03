@@ -5,7 +5,10 @@
 //! Objects are content-addressed, so an entry is valid for every snapshot,
 //! branch and historical state that reaches it, and commits never
 //! invalidate anything. A hit is an `Arc` clone: the bytes were verified
-//! against the id and decoded once, on the miss that inserted the node.
+//! against the id and decoded once, on the miss that inserted the node. A
+//! miss hashes the bytes once: the store does it if it checks every object
+//! it returns ([`ObjectReader::verifies_object_hashes`], the redb store),
+//! otherwise the decode here does.
 //!
 //! Concurrency: a lifecycle `RwLock` lets any number of loads run at once
 //! (each holds a read guard from its health check until its insert), while
@@ -30,7 +33,9 @@ use crate::state::MapKind;
 use alloy_primitives::map::HashMap;
 use arkiv_db_storage::{
     trace,
-    versioned::{Health, ObjectId, SpaceId, StorageError, StorageErrorKind, VersionedStore},
+    versioned::{
+        Health, ObjectId, ObjectReader, SpaceId, StorageError, StorageErrorKind, VersionedStore,
+    },
 };
 use arkiv_db_trie::{NodeBox, NodeKind, TrieError, TrieValue};
 use std::{
@@ -282,6 +287,10 @@ struct Lifecycle {
 
 pub(crate) struct Context {
     pub(crate) store: Arc<dyn VersionedStore>,
+    /// The store checks `keccak256(bytes) == id` on every object it returns
+    /// ([`ObjectReader::verifies_object_hashes`]), so a miss decodes without
+    /// hashing the bytes a second time.
+    store_verifies: bool,
     max_object_bytes: usize,
     lifecycle: RwLock<Lifecycle>,
     shards: Box<[Mutex<Shard>]>,
@@ -336,6 +345,7 @@ impl Context {
             })
             .collect();
         Self {
+            store_verifies: store.verifies_object_hashes(),
             store,
             max_object_bytes,
             lifecycle: RwLock::new(Lifecycle {
@@ -472,10 +482,15 @@ impl Context {
             )
             .into());
         }
-        // Verifies the hash; corrupt bytes are never retained.
+        // Verifies the hash (here or in the store); corrupt bytes are never
+        // retained.
         let started = Instant::now();
-        let node =
-            NodeBox::<V>::decode_stored(&(*id).into(), &bytes).map_err(LoadFailure::Decode)?;
+        let node = if self.store_verifies {
+            NodeBox::<V>::decode_verified(&(*id).into(), &bytes)
+        } else {
+            NodeBox::<V>::decode_stored(&(*id).into(), &bytes)
+        }
+        .map_err(LoadFailure::Decode)?;
         counters.decode_ns.fetch_add(elapsed_ns(started), Relaxed);
         // The read guard is still held, so no recovery ran since the health
         // check: the node belongs to the current generation.
@@ -550,10 +565,15 @@ impl Context {
             )
             .into());
         }
-        // Verifies the hash; corrupt bytes are never retained.
+        // Verifies the hash (here or in the store); corrupt bytes are never
+        // retained.
         let started = Instant::now();
-        let value = arkiv_db_trie::decode_stored_value::<V>(&(*id).into(), &bytes)
-            .map_err(LoadFailure::Decode)?;
+        let value = if self.store_verifies {
+            arkiv_db_trie::decode_verified_value::<V>(&(*id).into(), &bytes)
+        } else {
+            arkiv_db_trie::decode_stored_value::<V>(&(*id).into(), &bytes)
+        }
+        .map_err(LoadFailure::Decode)?;
         counters.decode_ns.fetch_add(elapsed_ns(started), Relaxed);
         let charge =
             2 * std::mem::size_of::<usize>() + std::mem::size_of::<V>() + value.heap_bytes();
@@ -807,6 +827,22 @@ mod tests {
         let stats = context.stats();
         assert_eq!((stats.misses, stats.hits, stats.entries), (2, 0, 0));
         assert_eq!(stats.inserts, 0);
+    }
+
+    #[test]
+    fn a_store_that_does_not_verify_hashes_leaves_the_check_to_the_decode() {
+        // Another object's bytes under `id`: only a hash check notices.
+        let (id, _) = object(1);
+        let (_, other) = object(2);
+        let store = store_with(0, &[(SPACE, id, other)]);
+        assert!(!store.verifies_object_hashes());
+        let context = Context::new(store, 1024, &options(64 * 1024, 64));
+        assert!(!context.store_verifies);
+        assert!(matches!(
+            context.load::<Vec<u8>>(SPACE, MapKind::Records, &id),
+            Err(LoadFailure::Decode(TrieError::HashMismatch { .. }))
+        ));
+        assert_eq!(context.stats().entries, 0);
     }
 
     #[test]

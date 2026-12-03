@@ -128,11 +128,14 @@ directory is synced; the temporary file is locked (`flock`) throughout, so
 concurrent `create`s of one path cannot both initialize it. redb writes its
 magic number last when it creates a file, and a non-empty file without it is
 refused, so creating in place (as `RedbStore::with_backend` does on an empty
-backend) is not crash-safe. Every read opens a fresh `ReadTransaction`. The `Database` lives in a
+backend) is not crash-safe. Every read opens a fresh `ReadTransaction`, except object reads in a
+[read session](#read-sessions), which share one. The `Database` lives in a
 `RwLock<Option<Database>>` slot with an epoch; `recover()` takes the writer
 lock and the slot exclusively (waiting for reads in flight), drops the
 handle, reopens and checks the database identity. Object reads verify
-`keccak256(bytes) == id` (`alloy-primitives`). The redb page cache is set
+`keccak256(bytes) == id` (`alloy-primitives`), and say so
+(`ObjectReader::verifies_object_hashes`), so the engine's decoded-node cache
+does not hash them again. The redb page cache is set
 explicitly: 8 MiB by default (`RedbConfig::cache_size`; redb's default is
 1 GiB). No savepoint is ever created.
 
@@ -578,6 +581,275 @@ claim.
   trailing free space); redb's own `unsafe` code and `libc` dependency are
   outside the workspace's `unsafe_code = "forbid"`.
 
+## Object read cost
+
+Measured on 2026-12-03 with `bench_object_reads`
+(`crates/arkiv-db-redb/examples`), to find where the CPU time of one state
+object read goes and to cut it. The node's read trace on the 89 GB follower
+store had shown 65 µs per store object read, of which about 7 µs were file
+reads (three 4 KiB `pread`s from the operating system's page cache).
+
+### Setup
+
+- **Store.** `bench_object_reads generate`: 3,587,065 objects with 32-byte
+  keccak ids in one namespace table, through `stage_objects`: 5.0 GiB of
+  values in a 10.8 GB file. Sizes: 20% 36-44 bytes (extension nodes), 55%
+  300-600 (branches, buckets), 20% 1-4 KB (rows), 4.5% 4-16 KB, 0.5% 16-100
+  KB; mean 1.5 KB. The object table is 5 levels high (root, three branch
+  levels, leaves; 26,855 branch pages, 105 MiB), so with 8 MiB of page cache
+  the root and the two upper branch levels stay cached and a read makes 2.3
+  file reads (the live store, about 8 times larger, makes about 3).
+- **Engine state.** `engine-build`: 100,000 records (four attributes and a
+  200-3,000-byte field each), 539 MB. A record read (`try_get_record` on the
+  head) loads 16 nodes, of which 2.1 miss an 8 MiB decoded-node cache and
+  read the store (3.2 file reads).
+- **Runs.** `read` reads random objects through `read_object_bounded` from 1
+  or 8 threads, beside a writer committing a block of 300 new objects every
+  250 ms non-durably (`durable_every` 64) or not; `steps` times each step of
+  the store's object read through redb directly; `engine-read` reads records
+  through the engine. `/proc/thread-self/schedstat` splits each thread's wall
+  time into CPU, run-queue wait and the rest (blocked: lock waits and I/O).
+- **Machine.** Ryzen 5 3600 (6 cores, 12 threads), the files in the
+  operating system's page cache. A follower was being measured on the same
+  machine, so every run was pinned to two hardware threads on two cores
+  (`taskset -c 10,11`, nice 19). With 8 reader threads on two cores, wall time
+  per read is mostly run-queue wait: compare CPU time per read; parallel
+  speed-ups and lock contention are understated and are to be re-measured on
+  an idle machine.
+
+### Where the time goes
+
+One thread, no writer, before the changes below (`steps`, ns per object
+read):
+
+| Step | 8 MiB cache | 256 MiB | 2 GiB |
+| --- | ---: | ---: | ---: |
+| `begin_read` (transaction tracker mutex, snapshot) | 156 | 154 | 153 |
+| table name (`format!` into a `String`) | 164 | 172 | 166 |
+| `open_table` (table directory lookup, root page) | 452 | 476 | 587 |
+| `get`: B-tree descent and page loads | 4,017 | 3,876 | 5,457 |
+| of which `pread` (2.28 / 1.16 / 0.85 per read, 1.2-1.4 µs each) | 2,732 | 1,585 | 1,201 |
+| value copy | 95 | 144 | 484 |
+| keccak256 of the value | 13,516 | 13,401 | 13,399 |
+| dropping the value guard and the table | 75 | 72 | 74 |
+| dropping the transaction (tracker mutex) | 95 | 96 | 81 |
+| `StatsRecorder::object_read` (a mutex) | 44 | 43 | 43 |
+| **sum (wall 18.9 / 18.8 / 20.8 µs, all CPU)** | **18,614** | **18,433** | **20,445** |
+
+- **keccak256 is 70% of a store object read**, and the engine hashed every
+  object a second time when it decoded it after a decoded-node cache miss
+  (`NodeBox::decode_stored`). `alloy-primitives` hashes with the portable
+  `sha3` crate by default, whose `keccak 0.2` backend runs the permutation in
+  a rolled loop: 1.1 µs per 136-byte block here, so 1.1 µs for 40 bytes, 4.4
+  µs for 500, 12.8 µs for 1.5 KB, 750 µs for 100 KB (about 8 ns per byte).
+  This is the size-dependent part of a read.
+- The fixed cost of a call apart from the B-tree (transaction, name, table
+  open, drops, statistics) is about 1 µs uncontended.
+- A page-cache miss allocates and zeroes the page buffer (53 ns for 4 KiB,
+  1.1 µs for 128 KiB), reads it, inserts it into one of redb's 131 cache
+  stripes and evicts one entry; redb checks no page checksum on reads.
+  Beyond the `pread`s, the descent costs about 1.3 µs at 8 MiB.
+- A larger page cache saves file reads but makes the cached path slower: at
+  2 GiB, `get` and the copy take longer (a much larger LRU hash map; pages
+  that are cold in the CPU cache). Over the whole read the three sizes come
+  out within 1 µs of each other in the runs below.
+- Eight threads on two cores add about 1 µs of CPU per read and 2-3.5 µs
+  of blocked time; the rest of the 75-79 µs wall time is the run queue.
+  With the writer, a read costs 1.5-3.6 µs more CPU (its commits copy the
+  pages on their paths, so more misses, and it runs on the same cores) and
+  7-15 µs more blocked time. Per size class, the 8-thread in-call times (33 µs for
+  extension nodes, 46 µs for 300-600-byte nodes, 110 µs for rows) resemble
+  the live node's (32, 42-63 and 95 µs): there too, most of a read is
+  likely CPU time stretched by scheduling, not lock waits.
+
+### What changed
+
+- **Hash once.** `ObjectReader::verifies_object_hashes` says that a store
+  checks `keccak256(bytes) == id` on every object it returns (`RedbStore`:
+  yes; `MemoryVersionedStore` and `FaultyStore`: no). The decoded-node cache
+  then decodes with `NodeBox::decode_verified` / `decode_verified_value`,
+  which skip only the hash. The store's check is the one kept: the storage
+  contract has a store that reads from a medium verify what it read, and it
+  covers every caller (garbage collection's graph walks, copies, history),
+  not only the cache. Every other path still hashes at decode.
+- **Read sessions** (below).
+- **Table names** are formatted on the stack.
+- **`asm-keccak`** (a separate, optional change): `alloy-primitives` hashes
+  with `keccak-asm` (CRYPTOGAMS assembly): 0.33 µs per block instead of 1.1,
+  2.1-2.4 ns per byte. The hashes are the same.
+
+### Read sessions
+
+`arkiv_db_storage::session` is a thread-local scope. The node begins one on
+the blocking thread of every detached read, in `Admitted::run`
+(`crates/arkiv-node/src/signed/reads.rs`), after the read's permit and before
+its trace, and the guard drops when the job returns, errs, panics or stops
+after its deadline. Inside it, `RedbStore::object_bounded` answers object
+reads through `RedbStore::session_object`: one read transaction per store,
+begun by the first object read, and the object tables opened in it. Outside
+a session (block import and production, every other request, the engine's
+own maintenance) reads are as before.
+
+**A read in a session answers what a read in a transaction of its own
+answers during the call.**
+
+1. Objects never change. Ids are content hashes; a commit refuses other
+   bytes under a stored id (`object_conflict`, in `stage_removing` and in
+   `arkiv_db_storage::gc::plan` for a commit that collects garbage), and the
+   store checks every object it returns against its id
+   (`RedbStore::object_bounded`). Any transaction that holds an object
+   returns the same bytes.
+2. An object the session's transaction does not hold is read in a new
+   transaction, exactly as outside a session (`fresh_object`); the session
+   keeps that transaction if it holds the object. So "absent" is only ever
+   answered by a transaction begun during the call.
+3. Objects are removed only by commits: garbage collection's deletions in
+   `commit_gc` (`stage_gc`, `Plan::apply_collection`) and a plain commit's
+   `remove_objects` (`stage_removing`; the history store expires block bodies
+   this way, `signed::history`; a store that collects garbage refuses them).
+   Each commit that removes objects, or a garbage collection commit that
+   planned to delete some, increments `RedbStore::removals` before the
+   commit call returns, failed ones included. A session reuses its transaction only if
+   the counter is what it was before the transaction began; otherwise it
+   begins a new one. So the session's transaction is used only while every
+   object it holds is still stored, apart from a removal that is concurrent
+   with the read, which a read in its own transaction may also miss.
+4. The read runs under the store's shared slot (`with_slot`), like every
+   read: a latched failure answers it first; a failure inside it ends the
+   session's transaction. `recover` and `close` take the slot exclusively
+   (no read in progress), end every session's transaction
+   (`end_sessions`, through the store's list of sessions) and only then
+   drop the database handle; a session that reads again begins a
+   transaction on the new handle, or gets `Closed`. Dropping the store ends
+   them too (a session can outlive the last other reference to the store by
+   the end of its job), and a session's own end takes its transaction under
+   the same lock, so no transaction of a handle outlives the handle.
+
+**Without the removal check, the session's transaction would still hold
+every object a pinned snapshot needs**, for the state file (`node.redb`):
+
+1. A block's objects, records and head are one redb write transaction
+   (`transact_locked`); redb shows a commit to every transaction begun after
+   it returns, the non-durable ones too. The engine publishes the new head
+   only after the commit returned `Committed` (`DurableEngine::commit`), and
+   `DurableEngine::snapshot` refuses heights above that head, so every height
+   a read can pin was committed before the pin. A detached read pins under
+   the node lock, and its first object read (which begins the session's
+   transaction, on the same thread) comes after the pin; a staging walk
+   stops at stored nodes, so everything the pinned root reaches was
+   committed by then.
+2. Garbage collection deletes an object only once it died (became
+   unreachable from the head) at or before the epoch of the horizon,
+   `min(durable floor, lowest pinned height)` (`DurableEngine::gc_horizon`,
+   `arkiv_db_storage::gc`, step 4 of `plan`). A read registers its pin
+   before checking the floor (`snapshot_hooked`), and the floor only rises,
+   so from the pin on the horizon is at most the pinned height, and an object
+   that height reaches did not die at or before it. Nothing else removes
+   objects from `node.redb`.
+3. The two recovery paths (`DurableEngine::recover` and `recover_pending`)
+   both run `Context::recover`, which waits for every load in progress and
+   calls `RedbStore::recover`, which ends every session's transaction before
+   it reopens the file. A reopened file can lack non-durable commits
+   (`durable_every`); reads after it see the reopened file in or out of a
+   session.
+
+So in a detached read the fallback of point 2 above never fires for the
+pinned snapshot's objects, and the removal check only costs a new
+transaction after a block whose garbage collection deleted something (most
+blocks of a node with a retention window). The check exists because the
+argument above is about what detached reads read today, and the history
+store does remove objects.
+
+**What a session's transaction costs redb.** A commit frees the pages it
+replaced only up to the oldest live read transaction
+(`free_until = oldest_local_referenced_transaction() + 1` in redb's
+`process_data_freed_pages_after_commit`), so while a session holds a
+transaction, the pages commits free cannot be reused and the file can grow
+by them; they are reused once it ends. A session holds one transaction at a
+time, for at most its job: the read deadline (30 s by default,
+`--read-deadline-secs` up to 3,600) plus the walk to its next charge. On a
+node that collects garbage it begins a new one at its first read after a
+block that deleted objects, so a transaction rarely lives beyond a block
+interval and the next read. With `durable_every` 64,
+redb already keeps the pages freed since the last durable commit (it holds
+the durable ancestor of the non-durable commits), so a session adds only
+what is freed during its own life. A session's thread holds nothing after
+its job: the guard ends with the job, before the job's permit is returned.
+
+### Results
+
+CPU time per store object read, µs (`read`, 12 s per run after 5-10 s of
+warm-up, each configuration measured with the four builds back to back;
+in-call wall time in parentheses for 8 threads):
+
+| Cache, threads, writer | Before | Changes, no session | Changes, sessions of 50 reads | + `asm-keccak` |
+| --- | ---: | ---: | ---: | ---: |
+| 8 MiB, 1 | 18.6 | 18.8 | 18.3 | 7.9 |
+| 8 MiB, 1, writer | 22.6 | 22.6 | 21.7 | 11.5 |
+| 8 MiB, 8 | 19.8 (78.9) | 19.8 (78.5) | 19.1 (75.8) | 8.8 (34.7) |
+| 8 MiB, 8, writer | 23.7 (96.8) | 23.6 (96.6) | 23.0 (93.3) | 12.8 (51.4) |
+| 256 MiB, 1 | 18.8 | 18.7 | 18.0 | 7.9 |
+| 256 MiB, 1, writer | 20.6 | 20.5 | 19.8 | 9.6 |
+| 256 MiB, 8 | 19.6 (78.2) | 19.6 (77.8) | 18.6 (73.9) | 8.4 (33.0) |
+| 256 MiB, 8, writer | 21.2 (87.0) | 21.1 (86.3) | 20.3 (81.3) | 10.1 (40.3) |
+| 2 GiB, 1 | 17.9 | 17.7 | 17.0 | 7.0 |
+| 2 GiB, 1, writer | 19.0 | 18.9 | 18.4 | 7.8 |
+| 2 GiB, 8 | 18.6 (74.6) | 18.2 (72.5) | 17.9 (70.9) | 7.4 (29.1) |
+| 2 GiB, 8, writer | 19.7 (80.7) | 19.3 (78.5) | 18.5 (73.7) | 8.3 (32.6) |
+
+A store read hashes once before and after; the store-level gain of the
+first three columns is the session (0.5-1 µs CPU, 3-7% of the in-call time
+at 8 threads). The hash-once gain shows through the engine, where a miss
+hashed twice:
+
+| Cache, threads | Before | Changes, no session | Changes, sessions of 20 records | + `asm-keccak` |
+| --- | ---: | ---: | ---: | ---: |
+| 8 MiB, 1 | 64.4 | 44.2 | 45.3 | 27.8 |
+| 8 MiB, 8 | 76.9 (308) | 54.0 (217) | 52.1 (209) | 33.3 (136) |
+| 2 GiB, 1 | 70.5 | 48.0 | 45.8 | 25.6 |
+| 2 GiB, 8 | 83.0 (334) | 52.0 (209) | 52.8 (214) | 31.1 (128) |
+
+CPU time per record read through the engine, µs (`engine-read`, 10 s per
+run; in-call wall time in parentheses for 8 threads; 16 node loads, 2.1
+store reads and 3.2 file reads per record at 8 MiB). Hashing once takes 31-37%
+off a record read; the session's expected 1.5 µs per record is inside this
+benchmark's run-to-run noise (about ±1.5 µs); `asm-keccak` takes off another
+16-22 µs, to 36-43% of the time before.
+
+### Not measured, next
+
+- Everything ran on two shared cores. Contention among more readers on more
+  cores (redb's transaction tracker mutex, which every `begin_read` and
+  every drop of a transaction takes, its 131 cache stripes, the store's
+  statistics mutex, the decoded-node cache's shard locks) is understated;
+  sessions remove two tracker-mutex acquisitions per object read, which may
+  matter more there. Re-measure `read` with 8 and 32 threads, sessions on
+  and off, on an idle machine with all cores.
+- The live trace's `objectUs` and `cpuMs` after these changes: the store
+  read should lose most of its size-dependent part with `asm-keccak`, and
+  `nodeMissUs - objectUs` (decode) should lose the second hash without it.
+- With the writer, readers spend 7-15 µs per read blocked (8 threads). redb
+  writing out pages a non-durable commit left buffered, on reader threads
+  (`flush_buffered_pages` on a page-cache miss), is little of it: 0.045
+  writes and 0.15 µs per read at 8 MiB, 0.038 and 0.13 µs at 256 MiB
+  (`read --trace`). The `pread`s themselves take longer while the writer
+  writes (11.5 µs per read of wall time without it, 17 with it, at 8 MiB);
+  the rest (waits on redb's locks against the writer) was not separated.
+- Later runs, while the follower on the same machine used about 11 of the
+  12 hardware threads, took 1.6 times the CPU time per read (12.8 µs instead
+  of 7.9 with `asm-keccak`, one reader): the sibling hardware threads of the
+  two cores were busy. The live node's reads share its cores the same way.
+- The page cache: at 8 MiB the B-tree's lowest branch level (100 MiB here;
+  on the live store, by file size, roughly 8 times that) never fits; at 256
+  MiB here every branch page fits and a read makes 1.2 file reads instead of
+  2.3, but CPU per read is about the same, because a cached page costs a
+  lookup in a larger map and a copy from memory that is cold in the CPU
+  cache, and the `pread`s it saves cost 1.2-1.4 µs each from the operating
+  system's page cache.
+- Pages: a value larger than a page is read as one larger page (up to 128
+  KiB for 100 KB), allocated and zeroed first. Not a cost worth changing at
+  this size mix.
+
 ## Reproduce
 
 ```sh
@@ -590,3 +862,16 @@ cargo +1.90.0 check --workspace --all-targets --offline
 ```
 
 `ARKIV_BENCH_DIR` moves the measurement files; it must be on a real disk.
+
+The [object read cost](#object-read-cost) measurements (about 11 GB in
+`DIR`; the first command takes about two minutes):
+
+```sh
+B="cargo run --release -p arkiv-db-redb --offline --example bench_object_reads --"
+$B generate --dir DIR --gib 5 --max-file-gib 10.5
+$B engine-build --dir DIR --records 100000
+$B steps --dir DIR --threads 1 --reads 300000 --cache-mib 8
+$B read --dir DIR --threads 8 --cache-mib 8 --writer --seconds 12 --session 50
+$B engine-read --dir DIR --threads 1 --cache-mib 8 --seconds 10 --session 20
+$B keccak
+```

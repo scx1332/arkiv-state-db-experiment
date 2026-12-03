@@ -10,6 +10,8 @@
 //! - [`object_read`]: an object the engine read from the store for a map,
 //!   on a cache miss or as a raw read that bypasses the cache;
 //! - [`store_read`]: an object or record read answered by the store;
+//! - [`object_transaction`]: a read transaction the store began for object
+//!   reads;
 //! - [`backend_read`] and [`backend_write`]: a read or write of the file
 //!   below redb's page cache, with its offset and length.
 //!
@@ -185,6 +187,22 @@ pub fn store_read(started: Started, read: StoreRead, bytes: usize) {
     });
 }
 
+/// A store read transaction begun to answer object reads: one per object
+/// read outside a read session ([`crate::session`]), one per session (plus
+/// one per object its transaction did not hold) inside one.
+#[inline]
+pub fn object_transaction() {
+    if active() {
+        object_transaction_armed();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn object_transaction_armed() {
+    with(|trace| trace.store.object_transactions += 1);
+}
+
 /// A read of `len` bytes at `offset` of `file` since `started`, below the
 /// store's page cache.
 #[cold]
@@ -258,6 +276,8 @@ pub struct StoreCounts {
     pub object_reads: u64,
     pub object_bytes: u64,
     pub object_ns: u64,
+    /// Read transactions the store began for object reads.
+    pub object_transactions: u64,
     pub record_reads: u64,
     pub record_bytes: u64,
     pub record_ns: u64,
@@ -499,10 +519,11 @@ impl Trace {
         let _ = write!(
             out,
             "}},\"store\":{{\"objectReads\":{},\"objectBytes\":{},\"objectUs\":{},\
-             \"recordReads\":{},\"recordBytes\":{},\"recordUs\":{}}}",
+             \"objectTransactions\":{},\"recordReads\":{},\"recordBytes\":{},\"recordUs\":{}}}",
             s.object_reads,
             s.object_bytes,
             us(s.object_ns),
+            s.object_transactions,
             s.record_reads,
             s.record_bytes,
             us(s.record_ns),
@@ -652,6 +673,7 @@ mod tests {
             backend_read(io, "node.redb", 4096 * (u64::from(id) + i), 4096);
         }
         let store = start().unwrap();
+        object_transaction();
         store_read(store, StoreRead::Object, 100);
         object_read(started, map, object, &[id; 32], 100);
     }
@@ -661,6 +683,7 @@ mod tests {
         assert!(!active());
         assert!(start().is_none());
         cache_hit(TERMS, Object::Branch);
+        object_transaction();
         let armed = arm(16);
         assert!(active());
         cache_hit(ROWS, Object::Bucket);
@@ -702,6 +725,7 @@ mod tests {
         assert_eq!(names, ["rows", "terms"]);
         let store = trace.store();
         assert_eq!((store.object_reads, store.object_bytes), (4, 400));
+        assert_eq!(store.object_transactions, 4);
         assert_eq!((store.record_reads, store.record_bytes), (1, 7));
         let backend = trace.backend();
         assert_eq!((backend.reads, backend.bytes), (4, 4 * 4096));
@@ -832,7 +856,8 @@ mod tests {
                 r#""valueMissUs":0,"rawReads":0,"rawBytes":0,"rawUs":0,"branchHits":1,"#,
                 r#""branchMisses":0,"extensionHits":0,"extensionMisses":0,"bucketHits":0,"#,
                 r#""bucketMisses":2}},"store":{"objectReads":2,"objectBytes":200,"#,
-                r#""objectUs":0,"recordReads":0,"recordBytes":0,"recordUs":0},"#,
+                r#""objectUs":0,"objectTransactions":2,"recordReads":0,"recordBytes":0,"#,
+                r#""recordUs":0},"#,
                 r#""backend":{"reads":2,"bytes":8192,"us":0,"writes":0,"writeBytes":0,"#,
                 r#""writeUs":0},"files":["a\"b"],"#,
                 r#""events":[["terms","bucket","abababababababab",100,1,1]],"#,
@@ -845,7 +870,8 @@ mod tests {
             empty,
             concat!(
                 r#""maps":{},"store":{"objectReads":0,"objectBytes":0,"objectUs":0,"#,
-                r#""recordReads":0,"recordBytes":0,"recordUs":0},"backend":{"reads":0,"#,
+                r#""objectTransactions":0,"recordReads":0,"recordBytes":0,"recordUs":0},"#,
+                r#""backend":{"reads":0,"#,
                 r#""bytes":0,"us":0,"writes":0,"writeBytes":0,"writeUs":0},"files":[],"#,
                 r#""events":[],"io":[],"eventsDropped":0,"ioDropped":0"#,
             )

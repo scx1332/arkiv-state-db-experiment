@@ -314,9 +314,13 @@ before the read is planned.
 A pinned snapshot is consistent while blocks are produced: it fixes one
 published state header, every trie node below it is a committed,
 content-addressed and hash-verified object that later commits never change or
-delete, each object read is its own short redb read transaction, and the
-decoded-node cache is keyed by object id. The snapshot pins its height against
-retention while it is read. See `crates/arkiv-node/src/signed/reads.rs`.
+delete, and the decoded-node cache is keyed by object id. The snapshot pins
+its height against retention while it is read. The read's object reads share
+one redb read transaction (a read session on the read's blocking thread,
+begun by its first object read and ended with the job); an object that
+transaction does not hold is read in a new one. See
+`crates/arkiv-node/src/signed/reads.rs` and the
+[redb experiment](redb-experiment.md#read-sessions).
 
 `history.redb` stores framed content-addressed bodies under raw Keccak IDs,
 with its own profile, identity and storage sequence. `node.redb` stores engine

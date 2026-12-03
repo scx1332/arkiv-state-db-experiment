@@ -206,7 +206,9 @@ re-hash and no re-decode; the bytes were verified (`keccak256(bytes) == id`)
 and decoded once, on the miss that inserted them.
 
 Insert only after a successful `NodeBox::decode_stored` in the correct map
-context. No errors, missing-object answers, uncommitted (dirty) nodes, or
+context (or `NodeBox::decode_verified`, the same without the hash check, when
+the store checks the hash of every object it returns:
+`ObjectReader::verifies_object_hashes`, which the redb store does). No errors, missing-object answers, uncommitted (dirty) nodes, or
 bytes that fail hashing or decoding are cached. A decoded node references
 other committed nodes only by id, and values decoded from the store hold
 nested maps only as stored roots, so a cached node never keeps a larger

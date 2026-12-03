@@ -15,7 +15,8 @@
 //! - `recover()` waits for a read that is in flight inside the backend.
 //! - A simulated process kill fails every later call of the old handle.
 //! - Object bytes damaged on the medium read as `Corrupt` (content hash
-//!   check), do not latch the store, and leave other objects readable.
+//!   check), do not latch the store, and leave other objects readable;
+//!   through the engine too, which leaves that check to the store.
 //! - A missing catalog or host object table (both exist from
 //!   initialization) is `Corrupt`, like a missing record table, never
 //!   "absent"; a namespace without a table is absent.
@@ -235,6 +236,46 @@ fn damaged_object_bytes_are_corrupt_and_do_not_latch() {
     for (space, id, bytes) in genesis.objects.iter().filter(|(_, id, _)| *id != damaged) {
         assert_eq!(store.read_object(*space, id).unwrap().as_ref(), Some(bytes));
     }
+}
+
+/// The engine no longer hashes what the redb store returns
+/// (`ObjectReader::verifies_object_hashes`): the store's check is the one
+/// that refuses damaged bytes on a decoded-node cache miss.
+#[test]
+fn damaged_object_bytes_are_corrupt_through_the_engine() {
+    use crate::engine_support::{
+        disk_store, genesis, initialize, key, namespace, ns, options, publish, row,
+    };
+    use arkiv_db::{Budget, Projection, durable::DurableEngine};
+
+    let disk = CrashDisk::new();
+    let store = disk_store(&disk);
+    let mut engine = initialize(store.clone(), 0);
+    let mut branch = engine.begin(engine.head(), None).unwrap();
+    namespace(&mut branch, "rows");
+    for n in 1..=8 {
+        row(&mut branch, ns(1), n);
+    }
+    publish(&mut engine, branch);
+    let mut image = disk.crash((engine, store), CrashMode::DurableOnly);
+    // Every stored copy of row 7's payload.
+    let payload = [7u8; 64];
+    let mut damaged = 0;
+    while let Some(at) = image.windows(64).position(|window| window == payload) {
+        image[at + 32] ^= 0x40;
+        damaged += 1;
+    }
+    assert!(damaged > 0);
+
+    let store = disk_store(&CrashDisk::from_image(image));
+    assert!(store.verifies_object_hashes());
+    let engine = DurableEngine::open(store.clone(), genesis(), options(0)).unwrap();
+    let head = engine.head_snapshot();
+    let read = |n| head.try_get_record(ns(1), &key(n), &Projection::ALL, Budget::unlimited());
+    let error = read(7).unwrap_err();
+    assert_eq!(error.kind, StorageErrorKind::Corrupt, "{error}");
+    // Damage does not latch the store.
+    assert_eq!(store.health(), Health::Available);
 }
 
 #[test]

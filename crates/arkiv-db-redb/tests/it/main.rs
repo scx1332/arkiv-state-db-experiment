@@ -23,6 +23,7 @@ mod history;
 mod initialization;
 mod isolation;
 mod latching;
+mod read_sessions;
 mod reconciliation;
 mod records;
 mod recovery;

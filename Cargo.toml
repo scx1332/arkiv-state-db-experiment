@@ -24,7 +24,7 @@ arkiv-db-redb = { path = "crates/arkiv-db-redb" }
 arkiv-db-storage = { path = "crates/arkiv-db-storage" }
 arkiv-db-trie = { path = "crates/arkiv-db-trie" }
 alloy-trie = { path = "vendor/alloy-trie", default-features = false, features = ["std"] }
-alloy-primitives = { version = "1.0", default-features = false, features = ["std", "map-foldhash"] }
+alloy-primitives = { version = "1.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak"] }
 alloy-rlp = { version = "0.3.9", default-features = false, features = ["std"] }
 # Exact pin: redb is the storage candidate under evaluation (docs/redb-experiment.md).
 redb = { version = "=4.3.0", default-features = false, features = ["std"] }

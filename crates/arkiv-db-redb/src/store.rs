@@ -6,7 +6,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use arkiv_db_storage::{
         self as collect, GC_STATE_KEY, GC_STORE_FORMAT, GcCommit, GcError, GcReport, GcState,
         ObjectGraph, Seeder, gc_key,
     },
-    trace,
+    session, trace,
     versioned::{
         BackendStats, CommitBatch, CommitOutcome, DatabaseId, GcDump, Head, Health, ObjectId,
         ObjectReader, RESERVED_META_PREFIX, Relabel, SpaceId, StatsRecorder, StorageError,
@@ -28,8 +28,9 @@ use arkiv_db_storage::{
     },
 };
 use redb::{
-    Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    StorageBackend, TableDefinition, WriteTransaction, backends::FileBackend,
+    Builder, Database, Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, StorageBackend, TableDefinition, WriteTransaction,
+    backends::FileBackend,
 };
 
 use crate::{
@@ -64,17 +65,150 @@ const BLOCK_INDEX: TableDefinition<&[u8; 32], u64> = TableDefinition::new("block
 
 /// The redb table holding the objects of `space`: `objects_catalog`,
 /// `objects_host`, or `objects_ns_` followed by the namespace id as 16
-/// lowercase hex digits.
-pub(crate) fn object_table_name(space: SpaceId) -> String {
+/// lowercase hex digits. Formatted on the stack: object reads name a table
+/// each time they open one.
+pub(crate) fn object_table_name(space: SpaceId) -> TableName {
+    const PREFIX: &[u8] = b"objects_ns_";
+    let mut name = TableName {
+        bytes: [0; TableName::MAX],
+        len: 0,
+    };
+    let mut push = |part: &[u8]| {
+        let start = usize::from(name.len);
+        name.bytes[start..start + part.len()].copy_from_slice(part);
+        name.len += part.len() as u8;
+    };
     match space {
-        SpaceId::Catalog => "objects_catalog".to_owned(),
-        SpaceId::Host => "objects_host".to_owned(),
-        SpaceId::Namespace(id) => format!("objects_ns_{id:016x}"),
+        SpaceId::Catalog => push(b"objects_catalog"),
+        SpaceId::Host => push(b"objects_host"),
+        SpaceId::Namespace(id) => {
+            push(PREFIX);
+            let mut digits = [0u8; 16];
+            for (i, digit) in digits.iter_mut().enumerate() {
+                let nibble = (id >> (60 - 4 * i)) & 0xf;
+                *digit = b"0123456789abcdef"[nibble as usize];
+            }
+            push(&digits);
+        }
+    }
+    name
+}
+
+/// An object table's name ([`object_table_name`]): ASCII, at most
+/// [`TableName::MAX`] bytes.
+pub(crate) struct TableName {
+    bytes: [u8; TableName::MAX],
+    len: u8,
+}
+
+impl TableName {
+    /// `objects_ns_` and 16 hex digits.
+    const MAX: usize = 27;
+}
+
+impl std::ops::Deref for TableName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // Always ASCII; the empty fallback is unreachable.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for TableName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
     }
 }
 
 pub(crate) fn object_table(name: &str) -> TableDefinition<'_, &'static [u8; 32], &'static [u8]> {
     TableDefinition::new(name)
+}
+
+/// An object table opened for reading.
+type ObjectTable = ReadOnlyTable<&'static [u8; 32], &'static [u8]>;
+
+/// Numbers stores apart in a thread's read session.
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+/// One store's read transaction for the object reads of one thread's read
+/// session ([`RedbStore::session_object`]); `None` until the first read and
+/// after a failure or a `recover`. The store keeps a weak handle to it, so
+/// that `recover`, `close` and dropping the store end it first.
+type SessionSlot = Arc<Mutex<Option<SessionTxn>>>;
+
+/// What a read session keeps for one store (`arkiv_db_storage::session`).
+struct SessionReads {
+    store: u64,
+    slot: SessionSlot,
+}
+
+impl Drop for SessionReads {
+    /// Ends the transaction under the slot's lock: `recover`, `close` and
+    /// dropping the store either find it gone or wait until it is.
+    fn drop(&mut self) {
+        lock(&self.slot).take();
+    }
+}
+
+/// A read session's transaction and the object tables opened in it.
+struct SessionTxn {
+    /// The handle it was begun on ([`Slot::epoch`]).
+    epoch: u64,
+    /// [`RedbStore::removals`] read before it began.
+    removals: u64,
+    txn: ReadTransaction,
+    /// By space; `None` where the transaction has no such table.
+    tables: Vec<(SpaceId, Option<ObjectTable>)>,
+}
+
+impl SessionTxn {
+    /// The object table of `space` in this transaction, opened on first use.
+    fn table(&mut self, space: SpaceId) -> Result<Option<&ObjectTable>, Fault> {
+        let index = match self.tables.iter().position(|(opened, _)| *opened == space) {
+            Some(index) => index,
+            None => {
+                let table = open_object_table(&self.txn, space)?;
+                self.tables.push((space, table));
+                self.tables.len() - 1
+            }
+        };
+        Ok(self.tables[index].1.as_ref())
+    }
+}
+
+/// The object table of `space` in `txn`. A namespace's table is created by
+/// its first object, so its absence is `None`; the catalog and host tables
+/// exist from initialization, so their absence is damage (`Corrupt`, from
+/// the conversion).
+fn open_object_table(txn: &ReadTransaction, space: SpaceId) -> Result<Option<ObjectTable>, Fault> {
+    let name = object_table_name(space);
+    match txn.open_table(object_table(&name)) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) if matches!(space, SpaceId::Namespace(_)) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Object `id` of `space` read the way a read outside a session does: in a
+/// transaction of its own.
+fn fresh_object(
+    db: &Database,
+    space: SpaceId,
+    id: &ObjectId,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Fault> {
+    trace::object_transaction();
+    let txn = db.begin_read()?;
+    let Some(table) = open_object_table(&txn, space)? else {
+        return Ok(None);
+    };
+    Ok(table
+        .get(id)?
+        .map(|value| copy_bounded(value.value(), max_bytes))
+        .transpose()?)
 }
 
 /// Settings of a [`RedbStore`].
@@ -220,6 +354,8 @@ type Opener = Box<
 
 struct Slot {
     db: Option<Database>,
+    /// Counts the handles `recover` opened; a read session's transaction
+    /// belongs to the handle of its epoch.
     epoch: u64,
 }
 
@@ -255,6 +391,26 @@ pub struct RedbStore {
     /// Wall time of the garbage collection work inside commits (see
     /// [`Self::gc_seconds`]).
     gc_nanos: AtomicU64,
+    /// This store among the stores a read session reads.
+    instance: u64,
+    /// Commits that removed objects (garbage collection, history expiry),
+    /// counted when each returns, failed ones included. A read session
+    /// reuses its transaction only while this is what it was before the
+    /// transaction began ([`Self::session_object`]).
+    removals: AtomicU64,
+    /// The transactions of the read sessions that read this store
+    /// ([`Self::session_object`]), so that [`Self::end_sessions`] reaches
+    /// them. Dead entries are pruned when a session joins.
+    sessions: Mutex<Vec<Weak<Mutex<Option<SessionTxn>>>>>,
+}
+
+impl Drop for RedbStore {
+    /// Read sessions end their transactions here, before the database handle
+    /// they belong to closes (a session can outlive the last other handle on
+    /// the store by the end of its request).
+    fn drop(&mut self) {
+        self.end_sessions();
+    }
 }
 
 impl std::fmt::Debug for RedbStore {
@@ -383,6 +539,9 @@ impl RedbStore {
             gc: Mutex::new(gc),
             gc_report: Mutex::new(None),
             gc_nanos: AtomicU64::new(0),
+            instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
+            removals: AtomicU64::new(0),
+            sessions: Mutex::new(Vec::new()),
         })
     }
 
@@ -511,6 +670,15 @@ impl RedbStore {
         &self,
         read: impl FnOnce(&Database) -> Result<T, Fault>,
     ) -> Result<T, StorageError> {
+        self.with_slot(|db, _| read(db))
+    }
+
+    /// [`Self::with_db`], also passing the handle's epoch. The slot stays
+    /// shared until `read` returns, so `recover` and `close` wait for it.
+    fn with_slot<T>(
+        &self,
+        read: impl FnOnce(&Database, u64) -> Result<T, Fault>,
+    ) -> Result<T, StorageError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -518,10 +686,47 @@ impl RedbStore {
         let Some(db) = slot.db.as_ref() else {
             return Err(self.failure().unwrap_or_else(closed));
         };
-        read(db).map_err(|fault| {
+        read(db, slot.epoch).map_err(|fault| {
             self.observe(&fault.0);
             fault.0
         })
+    }
+
+    /// Registers a read session of this thread with this store (the first
+    /// object read the session makes here).
+    fn join_session(&self) -> SessionReads {
+        let slot: SessionSlot = Arc::new(Mutex::new(None));
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.push(Arc::downgrade(&slot));
+        SessionReads {
+            store: self.instance,
+            slot,
+        }
+    }
+
+    /// Read sessions holding a transaction of this store now.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn session_transactions(&self) -> usize {
+        lock(&self.sessions)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|slot| lock(slot).is_some())
+            .count()
+    }
+
+    /// Ends the transaction of every read session, before `recover` or
+    /// `close` drops the database handle (with the slot held exclusively,
+    /// so no read is using one) and when the store is dropped. A session
+    /// that reads again begins a new transaction on the handle then
+    /// current, or gets the store's error.
+    fn end_sessions(&self) {
+        let sessions = lock(&self.sessions);
+        for session in sessions.iter() {
+            if let Some(slot) = session.upgrade() {
+                lock(&slot).take();
+            }
+        }
     }
 
     /// Measures the physical layout: the table directory height and the
@@ -705,6 +910,7 @@ impl RedbStore {
             return Err(error);
         }
         let mut slot = self.slot.write().unwrap_or_else(PoisonError::into_inner);
+        self.end_sessions();
         // Dropping the handle is redb's clean close: one last durable
         // commit that also carries the commits made without a flush.
         slot.db = None;
@@ -1371,8 +1577,10 @@ pub fn read_only_head(path: impl AsRef<Path>) -> Result<Option<Head>, StorageErr
 }
 
 impl RedbStore {
-    /// [`ObjectReader::read_object_bounded`] without the read trace's hook,
-    /// which wraps it so that this body compiles as it did before the hook.
+    /// [`ObjectReader::read_object_bounded`] without the read trace's
+    /// store-read hook, which wraps it: in this thread's read session if
+    /// one is open ([`Self::session_object`]), else in a transaction of its
+    /// own. Either way the bytes are checked against the id here, once.
     #[inline(never)]
     fn object_bounded(
         &self,
@@ -1381,26 +1589,15 @@ impl RedbStore {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let mut timing = self.timings[0].start();
-        let found = self.with_db(|db| {
-            let txn = db.begin_read()?;
-            let name = object_table_name(space);
-            let table = match txn.open_table(object_table(&name)) {
-                Ok(table) => table,
-                // A namespace's table is created by its first object; the
-                // catalog and host tables exist from initialization, so
-                // their absence is damage (`Corrupt`, from the conversion).
-                Err(redb::TableError::TableDoesNotExist(_))
-                    if matches!(space, SpaceId::Namespace(_)) =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            Ok(table
-                .get(id)?
-                .map(|value| copy_bounded(value.value(), max_bytes))
-                .transpose()?)
-        })?;
+        let in_session = session::with_state(
+            |reads: &SessionReads| reads.store == self.instance,
+            || self.join_session(),
+            |reads| self.session_object(&reads.slot, space, id, max_bytes),
+        );
+        let found = match in_session {
+            Some(found) => found,
+            None => self.with_db(|db| fresh_object(db, space, id, max_bytes)),
+        }?;
         if let Some(bytes) = &found
             && keccak256(bytes).0 != *id
         {
@@ -1412,6 +1609,84 @@ impl RedbStore {
         self.stats.object_read(space, found.as_ref().map(Vec::len));
         timing.success();
         Ok(found)
+    }
+
+    /// An object read inside a read session of this thread: from the
+    /// session's transaction, begun by its first object read here.
+    ///
+    /// It answers what [`fresh_object`] would answer during the call.
+    /// Objects are content-addressed and never change (a commit refuses
+    /// other bytes under a stored id), so an object the session's
+    /// transaction holds has the bytes any transaction holding it finds,
+    /// and the caller checks them against the id either way. The session's
+    /// transaction is reused only while no commit that removed objects has
+    /// returned since it began ([`Self::removals`]), so what it holds is
+    /// still stored, short of a removal concurrent with this read. An
+    /// object it does not hold (committed after it began, or absent) is
+    /// read in a new transaction exactly as outside a session; if that one
+    /// holds it, it replaces the session's. `docs/redb-experiment.md` has
+    /// the argument, and why the transaction would also hold every object
+    /// a pinned snapshot reaches without the removal check.
+    ///
+    /// A failure ends the session's transaction (the next read begins a new
+    /// one), and the read runs under the shared slot like any other, so a
+    /// latched failure answers it first and `recover` and `close` wait.
+    fn session_object(
+        &self,
+        slot: &SessionSlot,
+        space: SpaceId,
+        id: &ObjectId,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.with_slot(|db, epoch| {
+            let mut state = lock(slot);
+            // Read before any transaction this read begins: a removal that
+            // returns later makes the next read begin a new one.
+            let removals = self.removals.load(Ordering::SeqCst);
+            let read = (|| {
+                let open = match &mut *state {
+                    Some(open) if open.epoch == epoch && open.removals == removals => open,
+                    stale => {
+                        *stale = None;
+                        trace::object_transaction();
+                        stale.insert(SessionTxn {
+                            epoch,
+                            removals,
+                            txn: db.begin_read()?,
+                            tables: Vec::new(),
+                        })
+                    }
+                };
+                if let Some(table) = open.table(space)?
+                    && let Some(value) = table.get(id)?
+                {
+                    return Ok(Some(copy_bounded(value.value(), max_bytes)?));
+                }
+                trace::object_transaction();
+                let txn = db.begin_read()?;
+                let table = open_object_table(&txn, space)?;
+                let found = match &table {
+                    Some(table) => table
+                        .get(id)?
+                        .map(|value| copy_bounded(value.value(), max_bytes))
+                        .transpose()?,
+                    None => None,
+                };
+                if found.is_some() {
+                    *open = SessionTxn {
+                        epoch,
+                        removals,
+                        txn,
+                        tables: vec![(space, table)],
+                    };
+                }
+                Ok::<_, Fault>(found)
+            })();
+            if read.is_err() {
+                *state = None;
+            }
+            read
+        })
     }
 
     /// [`VersionedStore::read_record_bounded`] without the read trace's
@@ -1482,6 +1757,11 @@ impl ObjectReader for RedbStore {
         trace::store_read(started, trace::StoreRead::Object, bytes);
         Ok(found)
     }
+
+    /// Every object read checks `keccak256(bytes) == id` before it answers.
+    fn verifies_object_hashes(&self) -> bool {
+        true
+    }
 }
 
 impl VersionedStore for RedbStore {
@@ -1529,6 +1809,9 @@ impl VersionedStore for RedbStore {
             },
             |txn| stage_batch(txn, batch),
         );
+        if !batch.remove_objects.is_empty() {
+            self.removals.fetch_add(1, Ordering::SeqCst);
+        }
         if matches!(outcome, CommitOutcome::Committed) {
             timing.success();
         }
@@ -1573,6 +1856,8 @@ impl VersionedStore for RedbStore {
         // slot exclusively waits for every in-flight read.
         let _writer = lock(&self.writer);
         let mut slot = self.slot.write().unwrap_or_else(PoisonError::into_inner);
+        // No read session keeps a transaction of the handle being replaced.
+        self.end_sessions();
         // Dropping the handle closes redb; after an I/O failure redb skips
         // its clean-close writes and the reopen repairs instead.
         slot.db = None;
@@ -1672,6 +1957,10 @@ impl VersionedStore for RedbStore {
             collecting.get().as_nanos().min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,
         );
+        // Planned deletions, committed or not.
+        if planned.get().is_some_and(|(_, report)| report.deleted > 0) {
+            self.removals.fetch_add(1, Ordering::SeqCst);
+        }
         if outcome.is_ok() {
             if let Some((state, report)) = planned.take() {
                 *lock(&self.gc) = Some(state);
@@ -1940,6 +2229,23 @@ mod metrics_tests {
         assert!(stats.leaf_pages > 0);
         assert_eq!(after.writes, before.writes);
         assert_eq!(after.syncs, before.syncs);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// The names are on disk: they must stay the ones `format!` wrote.
+    #[test]
+    fn object_table_names_are_the_stored_ones() {
+        assert_eq!(&*object_table_name(SpaceId::Catalog), "objects_catalog");
+        assert_eq!(&*object_table_name(SpaceId::Host), "objects_host");
+        for id in [0, 1, 9, 10, 0xabc, 0x1234_5678_9abc_def0, u64::MAX] {
+            let name = object_table_name(SpaceId::Namespace(id));
+            assert_eq!(&*name, format!("objects_ns_{id:016x}"));
+            assert_eq!(name.to_string(), format!("objects_ns_{id:016x}"));
+        }
     }
 }
 

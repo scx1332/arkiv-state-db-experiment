@@ -57,8 +57,18 @@
 //!   tables. The store never creates savepoints and never restores one to
 //!   answer a read.
 //! - Every read opens a fresh redb `ReadTransaction` and drops it before
-//!   returning, so no read pins an old redb version across calls. Object
-//!   reads verify `keccak256(bytes) == id`.
+//!   returning, so no read pins an old redb version across calls, except
+//!   object reads inside a read session (`arkiv_db_storage::session`): the
+//!   session's object reads on one thread share one transaction, begun by
+//!   the first of them and dropped when the session ends (the node opens
+//!   one per detached read). An object that transaction does not hold is
+//!   read in a new transaction, as outside a session, which the session
+//!   keeps if it holds the object; a commit that removed objects ends it
+//!   at the session's next read, and so does a failure; `recover`, `close`
+//!   and dropping the store end every session's transaction before the
+//!   database handle goes. Object reads verify `keccak256(bytes) == id`
+//!   ([`ObjectReader::verifies_object_hashes`](arkiv_db_storage::versioned::ObjectReader::verifies_object_hashes)
+//!   is `true`), so the engine does not hash them again.
 //! - Bounded object and record reads inspect the borrowed redb value guard's
 //!   length before copying it into the returned buffer. An oversized value
 //!   is `Corrupt`, does not count as an answered read, and does not latch

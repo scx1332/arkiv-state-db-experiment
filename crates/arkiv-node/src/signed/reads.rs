@@ -19,10 +19,13 @@
 //! The captured snapshot is a consistent view while blocks are produced:
 //! it fixes the state header (every map root) of a published height, and
 //! every trie node below those roots is a content-addressed, hash-verified,
-//! committed object that later commits never change or delete. Each object
-//! read is its own short redb read transaction; the decoded-node cache is
-//! keyed by object id and shared by all snapshots. The read pins its height
-//! against retention for as long as it runs. A detached read therefore
+//! committed object that later commits never change or delete. The read pins
+//! its height against retention for as long as it runs. Its object reads
+//! share one redb read transaction, begun by the first of them (a read
+//! session, `arkiv_db_storage::session`, open for the job on its blocking
+//! thread and ended with it); an object that transaction does not hold is
+//! read in a new one, as outside a session. The decoded-node cache is keyed
+//! by object id and shared by all snapshots. A detached read therefore
 //! returns what the same read would have returned under the lock at the
 //! moment it was captured.
 //!
@@ -252,7 +255,10 @@ impl Admitted {
         let permit = self.permit;
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            // The job reads on this thread only, so the trace is armed here.
+            // The job reads on this thread only, so the trace is armed here,
+            // and its object reads share one store read transaction until
+            // the job ends (declared after the permit, so it ends first).
+            let _session = arkiv_db_storage::session::begin();
             let running = recording.map(Recording::start);
             let started = Instant::now();
             let result = interrupt.scope(job);
@@ -276,5 +282,94 @@ impl Admitted {
             // `_raise` stops the abandoned job; its permit returns when it does.
             Err(_) => Err(ErrorCode::ReadDeadlineExceeded.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkiv_db_storage::session;
+    use serde_json::json;
+    use std::thread::ThreadId;
+
+    /// Whether a read session was open on the job's thread, and the thread.
+    fn probe() -> Result<Json> {
+        Ok(json!([
+            session::active(),
+            format!("{:?}", std::thread::current().id())
+        ]))
+    }
+
+    /// Whether a read session is open on the blocking pool's thread now
+    /// (the pool has one thread, so it is the jobs' thread), and the thread.
+    async fn after() -> (bool, String) {
+        tokio::task::spawn_blocking(|| {
+            (
+                session::active(),
+                format!("{:?}", std::thread::current().id()),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn a_read_session_spans_exactly_the_job() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reads = Reads::new(ReadLimits {
+                deadline: Duration::from_secs(1),
+                ..ReadLimits::default()
+            })
+            .unwrap();
+            let thread = |value: &Json| value[1].as_str().unwrap().to_owned();
+
+            // Answered: open inside, closed on the same thread after.
+            let inside = reads.admit().unwrap().run("probe", probe).await.unwrap();
+            assert_eq!(inside[0], true);
+            let (open, on) = after().await;
+            assert!(!open);
+            assert_eq!(on, thread(&inside));
+
+            // Refused by the job, and panicked.
+            let refused: Result<Json> = reads
+                .admit()
+                .unwrap()
+                .run("refused", || Err(ErrorCode::InvalidParams.into()))
+                .await;
+            assert!(refused.is_err());
+            assert!(!after().await.0);
+            let panicked: Result<Json> = reads
+                .admit()
+                .unwrap()
+                .run("panicked", || panic!("job failed"))
+                .await;
+            assert!(panicked.is_err());
+            assert!(!after().await.0);
+
+            // Past the deadline: the client is answered at the deadline and
+            // the session ends when the job does, before the next job.
+            let seen = Arc::new(std::sync::Mutex::new(None::<(bool, ThreadId)>));
+            let late = seen.clone();
+            let past: Result<Json> = reads
+                .admit()
+                .unwrap()
+                .run("late", move || {
+                    std::thread::sleep(Duration::from_millis(1_300));
+                    *late.lock().unwrap() = Some((session::active(), std::thread::current().id()));
+                    Ok(Json::Null)
+                })
+                .await;
+            assert!(past.is_err());
+            let (open, on) = after().await;
+            assert!(!open);
+            let (was_open, job) = seen.lock().unwrap().expect("the job ran to its end");
+            assert!(was_open);
+            assert_eq!(format!("{job:?}"), on);
+        });
     }
 }

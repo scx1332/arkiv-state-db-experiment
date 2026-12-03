@@ -68,9 +68,9 @@ restart (`maps` cut to one map, `events` and `io` to their first entries):
  "eventsDropped":0,"ioDropped":0}
 ```
 
-That line predates two changes: `arkiv_getEntity` now reads by key, so the
-same read loads `keys` and `rows` objects and no `terms`, and pinning the
-head reads no record.
+That line predates three changes: `arkiv_getEntity` now reads by key, so the
+same read loads `keys` and `rows` objects and no `terms`; pinning the head
+reads no record; and `store` has `objectTransactions` (1 for this read).
 
 Every line has every member below; a value that does not apply is `null`.
 Times are milliseconds with three decimals (`ms`, `queueMs`, `lockMs`,
@@ -120,7 +120,7 @@ of an event).
 | Member | Meaning |
 | --- | --- |
 | `maps` | One object per map the read loaded from, by name: `catalog`, `host`, `records`, `keys`, `rows`, `terms`, `postings`. Maps the read never touched are absent. |
-| `store` | Reads answered by the redb stores: `objectReads`, `objectBytes`, `objectUs` (trie nodes and value objects), `recordReads`, `recordBytes`, `recordUs` (manifests, block index, blocks, metadata). Each is its own redb read transaction. An absent object or record counts with 0 bytes; a failed read is not counted. |
+| `store` | Reads answered by the redb stores: `objectReads`, `objectBytes`, `objectUs` (trie nodes and value objects), `recordReads`, `recordBytes`, `recordUs` (manifests, block index, blocks, metadata), and `objectTransactions`, the redb read transactions the object reads began (see below). Each record read is its own redb read transaction. An absent object or record counts with 0 bytes; a failed read is not counted (its transaction is). |
 | `backend` | Calls to the file below redb's page cache: `reads`, `bytes`, `us`, and `writes`, `writeBytes`, `writeUs` (a read can write: redb writes out pages a non-durable commit left in its buffer when a page-cache miss needs their room). |
 | `files` | The files of `io`, by name (`node.redb`, `history.redb`), in order of first read. |
 | `events` | The first N object reads, in order: `[map, kind, id, bytes, backendReads, us]`. `kind` is `branch`, `extension` or `bucket` (a trie node), `value` (a value object: a value too large to sit in its node) or `raw` (bytes read past the cache, see below). `id` is the first 8 bytes of the object id in hex, `bytes` its encoded size, `backendReads` the file reads made while it was loaded, `us` the whole load. |
@@ -147,14 +147,29 @@ used), otherwise its manifest and the block index entries of it and its
 parent (two at height 0). A store read with no file read was
 answered by redb's page cache: an event with `backendReads` 0.
 
+A detached read runs in a read session: its object reads share one redb
+read transaction per file, begun by the first of them and ended with the
+job. An object that transaction does not hold is read in a new one (which
+the session keeps if it holds the object), and so is every absent object.
+So `store.objectTransactions` is 0 for a read that read no object, 1 per
+file it read objects from when all of them were in the snapshot it pinned,
+and one more for each object read past the session's transaction: an object
+committed after the transaction began (a read of a newer height, or one
+whose first object read came before its pin), an absent one, or the first
+read after a store failure or after a commit that removed objects (garbage
+collection deletes some in most blocks of a node with a retention window, so
+a read that spans blocks begins about one transaction per block). Outside a session (no detached read is outside
+one) every object read is its own transaction.
+
 ## Cost
 
 Off (no `--read-trace`): no collector is ever armed. Every hook (a cache hit
-or miss, a store read, a backend read or write, the node lock wait, the
+or miss, a store read or transaction, a backend read or write, the node lock wait, the
 height and units notes) is one read of a thread-local flag: a `%fs`-relative
 byte load and a branch, about a nanosecond. It takes no time measurement and
 allocates nothing; the armed paths are out of line, and the store's read
-bodies sit unchanged behind thin wrappers. Block import and production run
+bodies sit behind thin wrappers (the object read body itself has only the
+transaction hook's flag check). Block import and production run
 the same hooks with the flag off.
 
 On: a hit adds a thread-local borrow and a few counter increments; a miss, a

@@ -10,7 +10,7 @@ use crate::{
     nibbles::{self, common_prefix, join},
     node::{BUCKET_WEIGHT, Entry, Held, Node, check_bucket_at, entry_weight},
     proof::ProofIter,
-    range::Range,
+    range::{Range, RevRange},
     stage::{
         NestedStageVisitor, ObjectSink, StageBudget, StageError, TryObjectSink, preflight_link,
         stage_link, try_stage_link,
@@ -193,7 +193,8 @@ pub(crate) fn key_nibbles<K: TrieKey>(key: &K) -> Vec<u8> {
 /// update returns a new handle and shares every node off the updated path
 /// with the old one, which stays valid. Operations that may follow a stored
 /// link take a [`NodeLoader`] by reference and return its error type.
-/// Iteration is in encoded key order.
+/// Iteration is in encoded key order, or descending within one prefix
+/// ([`MerkleMap::prefix_rev`]).
 pub struct MerkleMap<K, V> {
     pub(crate) root: Link<V>,
     len: u64,
@@ -551,6 +552,20 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         L: NodeLoader<V> + ?Sized,
     {
         Range::new(self.root.clone(), Some(nibbles::unpack(lower)), loader)
+    }
+
+    /// Iterates lazily, in descending encoded key order, over the entries
+    /// whose encoded keys start with the raw byte string `prefix` (every
+    /// entry for an empty one), which need not be the encoding of a key.
+    ///
+    /// Nothing is visited until the first call to `next`, which descends
+    /// along the prefix. Each item is a `Result`; after an error the
+    /// iterator ends.
+    pub fn prefix_rev<'l, L>(&self, prefix: &[u8], loader: &'l L) -> RevRange<'l, K, V, L>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
+        RevRange::new(self.root.clone(), nibbles::unpack(prefix), loader)
     }
 
     /// Iterates lazily over all entries in encoded key order.

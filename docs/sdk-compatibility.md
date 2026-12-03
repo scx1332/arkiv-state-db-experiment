@@ -137,12 +137,20 @@ posting sizes show that it passes more matches than the budget pays for
 (1,250,000 at 20 units a match). Deeper pages follow the cursor. A query beyond
 the group and literal bounds (an untyped `EXISTS(x)` is nine groups) takes
 the scan fallback for its page, its offset and its `select.count` alike;
-`arkiv_getEntityCount` still refuses it. `ORDER BY` is upstream's
-fetch-and-sort: every page reads the key and sort cell of every match, keeps
-the first `offset + limit` in order and reads only that window's rows, so its
-cost grows with the match set, not the page, and a match set too large to
-sort within the budget is refused as `limits`: at once when posting sizes
-show more than 480,769 matches (52 units a match).
+`arkiv_getEntityCount` still refuses it. `ORDER BY` answers what
+upstream's fetch-and-sort answers, read one of two ways. Fetch-and-sort
+reads the key and sort cell of every match, keeps the first `offset + limit`
+in order and reads only that window's rows, so its cost grows with the match
+set. The index walk reads the sort attribute's index in order and tests each
+entity against the query until `offset + limit` matches are in order, so its
+cost grows with the entities it passes: small for a window of a large match
+set ("the 20 newest"), large for a small one, which fetch-and-sort keeps.
+The node estimates both from posting sizes and takes the cheaper; an index
+walk far past its estimate gives way to fetch-and-sort. A sort neither can
+finish within the budget is refused as `limits`, at once when posting sizes
+show more than 480,769 matches (52 units a match) and the index walk is not
+estimated to fit. A query beyond the group and literal bounds keeps
+fetch-and-sort over its scan fallback.
 
 Upstream orders matches, and `ORDER BY` ties, by creating transaction, then
 by entity key among the entities one transaction creates; this node orders

@@ -35,6 +35,9 @@ use crate::{
 };
 
 mod planner;
+mod sorted;
+
+pub(crate) use sorted::sorted;
 
 use planner::PostingCursor;
 

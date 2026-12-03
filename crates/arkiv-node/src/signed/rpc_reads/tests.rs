@@ -122,28 +122,9 @@ fn fixture_in(
     period_ms: u64,
     extra: Vec<Vec<&str>>,
 ) -> Host {
-    use crate::{
-        accounts::AccountConfig,
-        genesis_bundle::*,
-        signed::{crypto::Signer, history::History, protocol::*},
-    };
+    use crate::{genesis_bundle::*, signed::crypto::Signer};
     use arkiv_db::Cell;
     let signer = Signer::from_bytes([1; 32]).unwrap();
-    let mut native = crate::signed::protocol::default_native_genesis(9515, 1_000, period_ms);
-    native.limits.max_page = 2;
-    let genesis = SignedGenesis {
-        genesis: native,
-        run_id: [7; 16],
-        proposer: *signer.address().as_bytes(),
-        block_period_ms: period_ms,
-        limits: Default::default(),
-        accounts: AccountConfig::new(vec![(
-            signer.address(),
-            U256::from(1_000_000_000_000_000_000u64),
-        )])
-        .unwrap(),
-        prefill: None,
-    };
     let indexed = |name: &str, value| (CellName::new(name).unwrap(), Cell::attribute(value));
     let field = |name: &str, value| (CellName::new(name).unwrap(), Cell::field(value));
     let mut rows = (0..4)
@@ -182,6 +163,37 @@ fn fixture_in(
                 .collect(),
         });
     }
+    host_from_rows(store, options, period_ms, rows)
+}
+
+/// A host whose genesis prefill is `rows`, created by the fixture signer.
+fn host_from_rows(
+    store: Arc<MemoryVersionedStore>,
+    options: arkiv_db::durable::Options,
+    period_ms: u64,
+    rows: Vec<crate::genesis_bundle::PrefillEntity>,
+) -> Host {
+    use crate::{
+        accounts::AccountConfig,
+        genesis_bundle::*,
+        signed::{crypto::Signer, history::History, protocol::*},
+    };
+    let signer = Signer::from_bytes([1; 32]).unwrap();
+    let mut native = crate::signed::protocol::default_native_genesis(9515, 1_000, period_ms);
+    native.limits.max_page = 2;
+    let genesis = SignedGenesis {
+        genesis: native,
+        run_id: [7; 16],
+        proposer: *signer.address().as_bytes(),
+        block_period_ms: period_ms,
+        limits: Default::default(),
+        accounts: AccountConfig::new(vec![(
+            signer.address(),
+            U256::from(1_000_000_000_000_000_000u64),
+        )])
+        .unwrap(),
+        prefill: None,
+    };
     let genesis = build_genesis(
         genesis,
         PrefillLimits {
@@ -1645,6 +1657,8 @@ fn between_and_ranges_take_every_indexable_type() {
 
 #[test]
 fn offset_sort_and_count_walks_are_charged_to_the_read_budget() {
+    // Fetch-and-sort's charges; the index walk's are below.
+    paths::force(Some(paths::Path::Fetch));
     let mut host = fixture();
     let mut nonce = 0;
     for i in 0..40u64 {
@@ -1727,6 +1741,17 @@ fn offset_sort_and_count_walks_are_charged_to_the_read_budget() {
             .map(|&(_, i)| every[i].clone())
             .collect::<Vec<_>>()
     );
+    // The cost choice reads a page of one from the index: it passes one
+    // record, so it costs about what the unsorted page does, far less
+    // than sorting all 40.
+    paths::force(None);
+    paths::take();
+    let indexed = least("TYPEOF(w) = u64 ORDER BY w:u64", json!({"limit": 1}));
+    assert!(
+        indexed < sort / 3 && indexed < 2 * page,
+        "{indexed} {sort} {page}"
+    );
+    assert_eq!(paths::take()[paths::Path::Fetch as usize], 0);
 }
 
 /// The fixture with 40 more entities: `w` is `i % 7` and `v` is `i`, so a
@@ -1777,6 +1802,8 @@ fn least_budget(host: &Host, params: &Json, max_page: usize) -> u64 {
 
 #[test]
 fn walk_pages_change_charges_not_answers() {
+    // Engine pages are fetch-and-sort's; the index walk reads none.
+    paths::force(Some(paths::Path::Fetch));
     let host = walk_fixture();
     let sources = [
         "*",
@@ -1854,6 +1881,9 @@ fn refused_up_front(host: &Host, params: &Json, budget: u64) -> Option<QueryErro
 
 #[test]
 fn walks_the_budget_cannot_finish_are_refused_before_they_start() {
+    // Fetch-and-sort's refusals; sorts the index walk takes are in
+    // `the_index_walk_takes_sorts_fetch_and_sort_is_refused`.
+    paths::force(Some(paths::Path::Fetch));
     let host = walk_fixture();
     let pricing = host.genesis.genesis.pricing.clone();
     let skip = least_per_match(&pricing, 0);
@@ -2124,4 +2154,715 @@ fn timing_uses_numeric_height_and_observed_whole_seconds() {
         timing(&host),
         json!({"current_block":2,"current_block_time":4,"duration":2})
     );
+}
+
+/// SplitMix64: the sort fixture's deterministic pseudo-random sequence.
+struct Mix(u64);
+
+impl Mix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// The attributes of the sort fixture's entity `i`, ascending by name: one
+/// attribute of every sortable type, with many ties, each held by most
+/// entities indexed, by some unindexed (a field the sort reads and no
+/// predicate matches), by some as another type and by some not at all; a
+/// category `c` and a flag `f` to filter on; `g` spread over 0..1000 and
+/// `h`, `lo` for the low values of `g` (a filter correlated with an order).
+fn sort_entity(i: u64, mix: &mut Mix) -> Vec<(CellName, arkiv_db::Cell)> {
+    use arkiv_db::Cell;
+    let mut cells = Vec::new();
+    let mut vary = |mix: &mut Mix, name: &str, value: Value, other: Value| {
+        let cell = match mix.below(20) {
+            0..15 => Some(Cell::attribute(value)),
+            15 | 16 => Some(Cell::field(value)),
+            17 => Some(Cell::attribute(other)),
+            18 => Some(Cell::field(other)),
+            _ => None,
+        };
+        if let Some(cell) = cell {
+            cells.push((CellName::new(name).unwrap(), cell));
+        }
+    };
+    let word = |byte: u8| {
+        let mut word = [0u8; 32];
+        word[0] = byte / 3;
+        word[31] = byte;
+        word
+    };
+    let x = mix.below(4) as u8;
+    vary(mix, "ad", Value::Addr([x * 60; 20]), Value::U64(1));
+    let flag = mix.below(2) == 0;
+    vary(mix, "bo", Value::Bool(flag), Value::I32(0));
+    let decimal = ["-1.5", "0", "0.25", "2", "1000"][mix.below(5) as usize];
+    let decimal = Value::Dec(arkiv::parse_decimal(decimal).unwrap());
+    vary(mix, "d", decimal, Value::str("d"));
+    let number = mix.below(11) as i32 - 5;
+    vary(mix, "i", Value::I32(number), Value::U64(9));
+    let x = mix.below(5) as u8;
+    vary(mix, "k", Value::Key([x * 50; 32]), Value::Bytes32([x; 32]));
+    let text = ["", "a", "ab", "abc", "b", "zz"][mix.below(6) as usize];
+    vary(mix, "s", Value::str(text), Value::U64(3));
+    let tie = mix.below(13);
+    vary(mix, "t", Value::U64(tie), Value::str("t"));
+    let x = mix.below(6) as u8;
+    vary(mix, "u", Value::U256(word(x * 40)), Value::Dec(word(1)));
+    let x = mix.below(4) as u8;
+    vary(mix, "y", Value::Bytes32(word(x * 70)), Value::Key(word(2)));
+    let category = match mix.below(100) {
+        0..50 => "a",
+        50..80 => "b",
+        80..99 => "c",
+        _ => "rare",
+    };
+    cells.push((
+        CellName::new("c").unwrap(),
+        Cell::attribute(Value::str(category)),
+    ));
+    if mix.below(10) < 7 {
+        let flag = mix.below(2) == 0;
+        cells.push((
+            CellName::new("f").unwrap(),
+            Cell::attribute(Value::Bool(flag)),
+        ));
+    }
+    let spread = i.wrapping_mul(7_919) % 1_000;
+    cells.push((
+        CellName::new("g").unwrap(),
+        Cell::attribute(Value::U64(spread)),
+    ));
+    let half = if spread < 150 { "lo" } else { "hi" };
+    cells.push((
+        CellName::new("h").unwrap(),
+        Cell::attribute(Value::str(half)),
+    ));
+    cells.sort_by(|a, b| a.0.cmp(&b.0));
+    cells
+}
+
+/// The sort fixture: 240 entities at genesis, then 24 more created over
+/// several blocks, some patched (sort values changed, removed, made
+/// unindexed) and some deleted. Returns the host and a height before the
+/// patches and deletes, which `atBlock` reads.
+fn sort_fixture() -> (Host, u64) {
+    use crate::{genesis_bundle::PrefillEntity, signed::crypto::Signer};
+    use arkiv_db::Cell;
+    let signer = Signer::from_bytes([1; 32]).unwrap();
+    let mut mix = Mix(0x5eed);
+    let rows = (0..240)
+        .map(|i| PrefillEntity {
+            creator: *signer.address().as_bytes(),
+            create_nonce: i,
+            salt: u128::from(i),
+            expires_at_height: 400 + i % 60,
+            flags: 0,
+            attributes: sort_entity(i, &mut mix),
+        })
+        .collect();
+    let mut host = host_from_rows(
+        Arc::new(MemoryVersionedStore::new()),
+        arkiv_db::durable::Options::default(),
+        1_000,
+        rows,
+    );
+    let mut nonce = 0;
+    for i in 240..264u64 {
+        let attributes = sort_entity(i, &mut mix);
+        let op = arkiv::ArkivOperation::Create {
+            salt: u128::from(i),
+            flags: 0,
+            expiry: crate::Expiry {
+                expires_at: 0,
+                min_lifetime: 200,
+            },
+            attributes,
+        };
+        submit(&mut host, &mut nonce, vec![op]);
+    }
+    host.produce().unwrap();
+    let before = host.head.height;
+    let every = keys(&query(&host, &json!(["*", {"limit": 200}])).unwrap());
+    let record = |key: &Json| {
+        RecordKey::new(&crate::simulator::wire::unhex(key.as_str().unwrap(), 32).unwrap()).unwrap()
+    };
+    let name = |text: &str| CellName::new(text).unwrap();
+    for (n, key) in every.iter().enumerate().filter(|(n, _)| n % 9 == 4) {
+        let set = match n % 4 {
+            0 => vec![(name("t"), Cell::attribute(Value::U64(7)))],
+            1 => vec![(name("t"), Cell::field(Value::U64(2)))],
+            2 => vec![(name("g"), Cell::attribute(Value::U64(999)))],
+            _ => vec![(name("s"), Cell::attribute(Value::str("ab")))],
+        };
+        let remove = if n % 2 == 0 { vec![name("i")] } else { vec![] };
+        let op = arkiv::ArkivOperation::Patch {
+            key: record(key),
+            set,
+            remove,
+        };
+        submit(&mut host, &mut nonce, vec![op]);
+    }
+    for key in every.iter().skip(3).step_by(17) {
+        submit(&mut host, &mut nonce, vec![delete(key)]);
+    }
+    host.produce().unwrap();
+    assert!(host.head.height > before);
+    (host, before)
+}
+
+/// `params` answered with the sort path `path` forced (`None`: the cost
+/// choice), and the paths its sorted page took.
+fn sorted_by(host: &Host, params: &Json, path: Option<paths::Path>) -> (Read<Json>, [u32; 3]) {
+    paths::force(path);
+    paths::take();
+    let answer = query(host, params);
+    let taken = paths::take();
+    paths::force(None);
+    (answer, taken)
+}
+
+/// The sort keys of the fixture: every user attribute as its type and as
+/// another, a name nobody holds, and the sortable system attributes.
+const SORT_KEYS: &[&str] = &[
+    "ad:addr",
+    "bo:bool",
+    "d:dec",
+    "i:i32",
+    "k:key",
+    "s:str",
+    "t:u64",
+    "u:u256",
+    "y:bytes32",
+    "g:u64",
+    "c:str",
+    "t:str",
+    "s:u64",
+    "i:u64",
+    "nobody:u64",
+    "$createdAt",
+    "$key",
+    "$owner",
+    "$expiresAt",
+    "$creator",
+];
+
+/// Filters over the fixture: none, one literal (common, rare, absent),
+/// several AND literals, OR groups, negations, ranges and prefixes on the
+/// sort attributes and on others, and literals beyond the posting tests.
+const SORT_FILTERS: &[&str] = &[
+    "*",
+    "c = str('a')",
+    "c = str('rare')",
+    "c = str('none')",
+    "c = str('a') AND f = true",
+    "c = str('b') AND TYPEOF(t) = u64",
+    "c = str('a') OR c = str('rare')",
+    "(c = str('b') AND f = true) OR t = u64(3)",
+    "NOT c = str('a')",
+    "c != str('a')",
+    "NOT EXISTS(t)",
+    "EXISTS(i)",
+    "t >= u64(5)",
+    "t BETWEEN u64(2) AND u64(4) AND c = str('a')",
+    "s STARTSWITH str('a')",
+    "g < u64(300)",
+    "NOT g >= u64(500)",
+    "t != u64(3) AND NOT f = true",
+    "h = str('lo')",
+    "h = str('hi') AND NOT (s STARTSWITH str('a'))",
+];
+
+/// The matches of a full answer that hold `key`'s attribute as its type,
+/// indexed or not.
+fn held_in(data: &[Json], key: &str) -> usize {
+    let Some((name, tag)) = key.split_once(':') else {
+        return data.len();
+    };
+    data.iter()
+        .filter(|entity| {
+            entity["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["name"] == name && a["type"] == tag)
+        })
+        .count()
+}
+
+#[test]
+fn sorted_pages_from_the_index_are_fetch_and_sort_pages() {
+    let (host, before) = sort_fixture();
+    let mut mix = Mix(7);
+    let (mut index_chosen, mut fetch_chosen, mut cases) = (0, 0, 0);
+    let select = json!({"key": true, "attributes": true, "createdAt": true, "count": true});
+    for at in [None, Some(before)] {
+        for (f, filter) in SORT_FILTERS.iter().enumerate() {
+            for pick in 0..5 {
+                let key = SORT_KEYS[(f * 5 + pick + mix.below(3) as usize) % SORT_KEYS.len()];
+                // Beyond the read bounds a query scans, on fetch-and-sort.
+                let scanned = scans(&parse_query(filter).unwrap().query, bounds(&host));
+                for direction in ["ASC", "DESC"] {
+                    let source = format!("{filter} ORDER BY {key} {direction}");
+                    let options = |offset: usize, limit: usize| {
+                        let mut options =
+                            json!({"offset": offset, "limit": limit, "select": select});
+                        if let Some(height) = at {
+                            options["atBlock"] = json!(height);
+                        }
+                        json!([source, options])
+                    };
+                    // The whole order, by fetch-and-sort.
+                    let mut full = Vec::new();
+                    let mut total = 0;
+                    for offset in [0, 200] {
+                        let page =
+                            sorted_by(&host, &options(offset, 200), Some(paths::Path::Fetch))
+                                .0
+                                .unwrap();
+                        total = usize::from_str_radix(
+                            page["count"].as_str().unwrap().trim_start_matches("0x"),
+                            16,
+                        )
+                        .unwrap();
+                        full.extend(page["data"].as_array().unwrap().iter().cloned());
+                    }
+                    assert_eq!(full.len(), total, "{source}");
+                    let held = held_in(&full, key);
+                    let windows = [
+                        (0, 1),
+                        (0, 20),
+                        (5, 7),
+                        (0, 200),
+                        (held.saturating_sub(1), 3),
+                        (held, 2),
+                        (held + 1, 1),
+                        (total.saturating_sub(1), 5),
+                        (total, 1),
+                        (total + 3, 2),
+                    ];
+                    for (offset, limit) in windows {
+                        let params = options(offset, limit);
+                        let (fetched, taken) = sorted_by(&host, &params, Some(paths::Path::Fetch));
+                        assert_eq!(taken, [0, 1, 0]);
+                        let fetched = fetched.unwrap();
+                        let from = offset.min(total);
+                        let to = (offset + limit).min(total);
+                        assert_eq!(fetched["data"].as_array().unwrap()[..], full[from..to]);
+                        let (indexed, taken) = sorted_by(&host, &params, Some(paths::Path::Index));
+                        let expected = if scanned { [0, 1, 0] } else { [1, 0, 0] };
+                        assert_eq!(taken, expected, "{source} {offset} {limit}");
+                        assert_eq!(indexed.unwrap(), fetched, "{source} {offset} {limit}");
+                        let (chosen, taken) = sorted_by(&host, &params, None);
+                        assert_eq!(chosen.unwrap(), fetched, "{source} {offset} {limit}");
+                        assert_eq!(taken[2], 0, "no fallback here: {source}");
+                        index_chosen += taken[0];
+                        fetch_chosen += taken[1];
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 3_000, "{cases}");
+    // The cost choice takes both paths, the index more often here (most
+    // windows are small beside their match sets).
+    assert!(
+        index_chosen > 1_000 && fetch_chosen > 300,
+        "{index_chosen} {fetch_chosen}"
+    );
+}
+
+#[test]
+fn the_cost_choice_takes_the_index_where_it_is_cheaper() {
+    let (host, _) = sort_fixture();
+    let taken = |source: &str, limit: usize| {
+        let (answer, taken) = sorted_by(&host, &json!([source, {"limit": limit}]), None);
+        let (fetched, _) = sorted_by(
+            &host,
+            &json!([source, {"limit": limit}]),
+            Some(paths::Path::Fetch),
+        );
+        assert_eq!(answer.unwrap(), fetched.unwrap(), "{source}");
+        taken
+    };
+    // The newest, the largest, a broad filter: a few records of the index.
+    assert_eq!(taken("* ORDER BY $createdAt DESC", 20), [1, 0, 0]);
+    assert_eq!(taken("* ORDER BY g:u64 DESC", 5), [1, 0, 0]);
+    assert_eq!(taken("c = str('a') ORDER BY $key", 10), [1, 0, 0]);
+    // `t` is missing, unindexed or another type in a quarter of the
+    // entities: a filter's matches outside the index are found by posting
+    // checks and their rows read, which is cheaper than all its rows; with
+    // no filter, finding them walks every row, which is not.
+    assert_eq!(taken("c = str('a') ORDER BY t:u64 DESC", 5), [1, 0, 0]);
+    assert_eq!(taken("* ORDER BY t:u64 DESC", 5), [0, 1, 0]);
+    // A rare filter: its few rows are cheaper than the walk to them.
+    assert_eq!(taken("c = str('rare') ORDER BY g:u64 DESC", 5), [0, 1, 0]);
+    assert_eq!(taken("c = str('none') ORDER BY g:u64", 5), [0, 1, 0]);
+    // A page as long as the match set.
+    assert_eq!(taken("g < u64(100) ORDER BY t:u64", 200), [0, 1, 0]);
+    // The scan fallback keeps fetch-and-sort.
+    let nine = std::iter::repeat_n("c = str('a')", 9)
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    assert_eq!(taken(&format!("{nine} ORDER BY g:u64"), 3), [0, 1, 0]);
+}
+
+#[test]
+fn an_index_walk_past_its_allowance_falls_back_to_fetch_and_sort() {
+    let (host, _) = sort_fixture();
+    // `h = 'lo'` holds the lowest values of `g`: walking `g` downwards
+    // passes every `hi` record first.
+    let params = json!(["h = str('lo') ORDER BY g:u64 DESC", {"limit": 3}]);
+    let page = plan_query(&host, &params, bounds(&host), None).unwrap();
+    let window = Window {
+        snapshot: &page.snapshot,
+        query: &page.query,
+        limits: &page.limits,
+        bounds: page.bounds,
+        limit: page.limit,
+        offset: page.offset,
+    };
+    let order = page.order.clone().unwrap();
+    let rows = |path: SortPath, budget: u64| {
+        paths::take();
+        let mut left = budget;
+        let rows = sort(&window, &order, path, &mut left);
+        (
+            rows.map(|rows| rows.iter().map(|row| row.id).collect::<Vec<_>>()),
+            left,
+            paths::take(),
+        )
+    };
+    let (expected, _, _) = rows(SortPath::Fetch, READ_BUDGET);
+    let expected = expected.unwrap();
+    assert_eq!(expected.len(), 3);
+    let index = |cap, refusal| SortPath::Index {
+        cap,
+        matches: None,
+        refusal,
+    };
+    // With room, the walk answers; with too little it gives up, its units
+    // are charged, and fetch-and-sort answers with the rest.
+    let (walked, left, taken) = rows(index(READ_BUDGET, None), READ_BUDGET);
+    assert_eq!((walked.unwrap(), taken), (expected.clone(), [1, 0, 0]));
+    let spent = READ_BUDGET - left;
+    let (fallen, left, taken) = rows(index(spent / 2, None), READ_BUDGET);
+    assert_eq!((fallen.unwrap(), taken), (expected.clone(), [0, 0, 1]));
+    assert!(
+        left < READ_BUDGET - spent / 4,
+        "the walk is charged: {left}"
+    );
+    // A fallback is refused up front as fetch-and-sort would be.
+    let matches = Some(1_000_000);
+    let path = SortPath::Index {
+        cap: spent / 2,
+        matches,
+        refusal: None,
+    };
+    let (refused, _, taken) = rows(path, READ_BUDGET);
+    assert_eq!(taken, [0, 0, 1]);
+    assert!(
+        matches!(&refused, Err(ReadError::Query(q)) if q.message.starts_with("ORDER BY sorts all 1000000 matches")),
+        "{refused:?}"
+    );
+    // A walk that had the whole budget is refused with fetch-and-sort's
+    // refusal when there was one, else as exhausted.
+    let refusal = sort_refusal(400, 3);
+    let (refused, left, _) = rows(index(spent / 2, Some(refusal.clone())), spent / 2);
+    assert_eq!(left, 0);
+    assert!(matches!(refused, Err(ReadError::Query(q)) if q == refusal));
+    let (exhausted, _, _) = rows(index(spent / 2, None), spent / 2);
+    assert_eq!(kind(exhausted.map(|_| json!(null))), QueryErrorKind::Limits);
+}
+
+#[test]
+fn small_budgets_answer_the_page_or_refuse_it_on_either_path() {
+    let (host, _) = sort_fixture();
+    let run = |params: &Json, budget: u64, path: Option<paths::Path>| {
+        paths::force(path);
+        let answer =
+            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        paths::force(None);
+        answer
+    };
+    for source in [
+        "* ORDER BY g:u64 DESC",
+        "c = str('a') ORDER BY t:u64",
+        "c = str('b') AND f = true ORDER BY s:str DESC",
+        "NOT EXISTS(t) ORDER BY i:i32",
+        "h = str('lo') ORDER BY g:u64 DESC",
+    ] {
+        for options in [
+            json!({"limit": 5}),
+            json!({"limit": 3, "offset": 20, "select": {"key": true, "count": true}}),
+        ] {
+            let params = json!([source, options]);
+            let full = run(&params, READ_BUDGET, Some(paths::Path::Fetch)).unwrap();
+            let mut answered = [0; 3];
+            for budget in (0..40).map(|step| 1u64 << (step / 2)).map(|b| b + b / 3) {
+                for (slot, path) in [None, Some(paths::Path::Fetch), Some(paths::Path::Index)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    match run(&params, budget, path) {
+                        Ok(answer) => {
+                            assert_eq!(answer, full, "{source} {budget} {path:?}");
+                            answered[slot] += 1;
+                        }
+                        Err(error) => {
+                            assert_eq!(kind(Err(error)), QueryErrorKind::Limits, "{source}")
+                        }
+                    }
+                }
+            }
+            assert!(answered.iter().all(|n| *n > 0), "{source} {answered:?}");
+        }
+    }
+}
+
+#[test]
+fn the_index_walk_takes_sorts_fetch_and_sort_is_refused() {
+    let host = walk_fixture();
+    let sort = least_per_match(&host.genesis.genesis.pricing, KEY_BYTES);
+    let run = |params: &Json, budget: u64| {
+        paths::take();
+        let answer =
+            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        (answer, paths::take())
+    };
+    // Fetch-and-sort of all 40 matches is refused under this budget (see
+    // `walks_the_budget_cannot_finish_are_refused_before_they_start`); the
+    // index walk reads one term and answers.
+    let sorted = json!(["TYPEOF(w) = u64 ORDER BY v:u64 DESC", {"limit": 1}]);
+    let (answer, taken) = run(&sorted, 40 * sort - 1);
+    assert_eq!(taken, [1, 0, 0]);
+    assert_eq!(answer.unwrap(), run(&sorted, READ_BUDGET).0.unwrap());
+    // A walk that cannot fit is refused as fetch-and-sort was.
+    let (refused, _) = run(&sorted, 300);
+    assert_eq!(kind(refused), QueryErrorKind::Limits);
+}
+
+/// Measures sorted pages on a synthetic state shaped like the Sourcify
+/// data (`SORT_MEASURE_ENTITIES` entities, 100,000 by default, in a durable
+/// engine on the memory store with an 8 MiB decoded-node cache): for each
+/// request, fetch-and-sort ("before") and the cost choice ("after"), the
+/// path taken, the units charged to the read budget, the node loads
+/// through the cache (hits and misses, the probes of the choice included)
+/// and the store reads of a first and a repeated run. Run with
+/// `cargo test -p arkiv-node --lib measure_sorted_pages -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "measurement: prints the cost of sorted pages on a synthetic state"]
+fn measure_sorted_pages() {
+    use arkiv_db::{
+        Budget, NamespaceName, OwnerId, WriteOp,
+        durable::{DurableEngine, EngineGenesis, Initialization, Options},
+    };
+    use arkiv_db_storage::trace;
+    let entities: u64 = std::env::var("SORT_MEASURE_ENTITIES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000);
+    let genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
+    let limits = genesis.limits;
+    let options = Options {
+        cache_bytes: 8 * 1024 * 1024,
+        ..Options::default()
+    };
+    let Initialization::Committed(mut engine) =
+        DurableEngine::initialize(Arc::new(MemoryVersionedStore::new()), genesis, options).unwrap()
+    else {
+        panic!("initialization did not commit")
+    };
+    let owner = OwnerId::new([1; 20]);
+    let name = |text: &str| CellName::new(text).unwrap();
+    let started = std::time::Instant::now();
+    for chunk in (0..entities).step_by(10_000) {
+        let mut branch = engine.begin(engine.head(), None).unwrap();
+        if chunk == 0 {
+            let op = WriteOp::CreateNamespace {
+                name: NamespaceName::new("entities").unwrap(),
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        for i in chunk..(chunk + 10_000).min(entities) {
+            let hash = keccak256(i.to_be_bytes()).0;
+            let h = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            let version = match h % 2_000 {
+                n if n % 5 == 0 => "large".to_owned(),
+                n if n % 50 == 1 => "mid".to_owned(),
+                2 => "tiny".to_owned(),
+                n => format!("v{}", n % 40),
+            };
+            let mut attributes = vec![
+                (
+                    name("address"),
+                    arkiv_db::Cell::attribute(Value::Addr(hash[..20].try_into().unwrap())),
+                ),
+                (
+                    name("chainid"),
+                    arkiv_db::Cell::attribute(Value::U64(h % 8)),
+                ),
+                (
+                    name("compilerversion"),
+                    arkiv_db::Cell::attribute(Value::str(&version)),
+                ),
+                // Held by 99% of the entities, by a third of the rest
+                // unindexed.
+                match h % 100 {
+                    7 if h % 3 == 0 => (
+                        name("deployedat"),
+                        arkiv_db::Cell::field(Value::U64(h % 1_000_000)),
+                    ),
+                    7 => (name("deployedat2"), arkiv_db::Cell::field(Value::U64(0))),
+                    _ => (
+                        name("deployedat"),
+                        arkiv_db::Cell::attribute(Value::U64(h % 1_000_000)),
+                    ),
+                },
+                (
+                    name("match"),
+                    arkiv_db::Cell::attribute(Value::str(if h % 3 == 0 {
+                        "partial"
+                    } else {
+                        "perfect"
+                    })),
+                ),
+                (
+                    name("metadata"),
+                    arkiv_db::Cell::field(Value::bytes(&[7; 200])),
+                ),
+                (
+                    name("name"),
+                    arkiv_db::Cell::field(Value::str(&format!("Contract{i}"))),
+                ),
+                (
+                    name("verifiedat"),
+                    arkiv_db::Cell::attribute(Value::U64(1_700_000_000 + i * 3 + h % 3)),
+                ),
+            ];
+            attributes.sort_by(|a, b| a.0.cmp(&b.0));
+            let cells = arkiv::create_cells(hash, [2; 20], 0, 1_000_000, 0, &attributes);
+            let op = WriteOp::CreateRecord {
+                namespace: arkiv::entity_namespace(),
+                key: RecordKey::new(&hash).unwrap(),
+                cells,
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        engine.prepare(branch.try_seal().unwrap()).unwrap();
+        engine.commit().unwrap();
+    }
+    eprintln!("built {entities} entities in {:?}", started.elapsed());
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let loads = |trace: &trace::Trace| {
+        trace
+            .maps()
+            .map(|(_, c)| c.node_hits + c.node_misses + c.value_hits + c.value_misses)
+            .sum::<u64>()
+    };
+    let misses = |trace: &trace::Trace| {
+        trace
+            .maps()
+            .map(|(_, c)| c.node_misses + c.value_misses)
+            .sum::<u64>()
+    };
+    eprintln!(
+        "| request | dir | path | units | node loads | store reads (first, repeat) | ms (debug, repeat) |"
+    );
+    eprintln!("|---|---|---|---:|---:|---|---:|");
+    for (label, filter, attribute) in [
+        (
+            "mid filter (2%)",
+            "compilerversion = str('mid')",
+            "verifiedat",
+        ),
+        (
+            "large filter (20%)",
+            "compilerversion = str('large')",
+            "verifiedat",
+        ),
+        ("no filter", "*", "verifiedat"),
+        (
+            "tiny filter (0.05%)",
+            "compilerversion = str('tiny')",
+            "verifiedat",
+        ),
+        (
+            "two literals",
+            "compilerversion = str('large') AND chainid = u64(3)",
+            "verifiedat",
+        ),
+        (
+            "large filter, 1% lack it",
+            "compilerversion = str('large')",
+            "deployedat",
+        ),
+        ("no filter, 1% lack it", "*", "deployedat"),
+    ] {
+        for direction in ["DESC", "ASC"] {
+            let source = format!("{filter} ORDER BY {attribute}:u64 {direction}");
+            let Statement { query, order } = parse_query(&source).unwrap();
+            let order = order.unwrap();
+            let window = Window {
+                snapshot: &snapshot,
+                query: &query,
+                limits: &limits,
+                bounds,
+                limit: 20,
+                offset: 0,
+            };
+            let mut answers = Vec::new();
+            for (stage, choose) in [("before", false), ("after", true)] {
+                let mut row = (String::new(), 0, 0, [0; 2], 0);
+                for run in 0..2 {
+                    let armed = trace::arm(0);
+                    let started = std::time::Instant::now();
+                    let mut budget = READ_BUDGET;
+                    let path = if choose {
+                        plan_sort(&snapshot, &query, &order, 0, 20, bounds, budget).unwrap()
+                    } else {
+                        SortPath::Fetch
+                    };
+                    paths::take();
+                    let rows = sort(&window, &order, path, &mut budget).unwrap();
+                    let elapsed = started.elapsed();
+                    let traced = armed.finish();
+                    let taken = paths::take();
+                    let path =
+                        ["index", "fetch", "fallback"][taken.iter().position(|n| *n == 1).unwrap()];
+                    row.0 = path.to_owned();
+                    row.1 = READ_BUDGET - budget;
+                    row.2 = loads(&traced);
+                    row.3[run] = misses(&traced);
+                    row.4 = elapsed.as_millis();
+                    answers.push(rows.iter().map(|r| r.id).collect::<Vec<_>>());
+                }
+                eprintln!(
+                    "| {label} ({stage}) | {direction} | {} | {} | {} | {}, {} | {} |",
+                    row.0, row.1, row.2, row.3[0], row.3[1], row.4
+                );
+            }
+            assert!(
+                answers.windows(2).all(|pair| pair[0] == pair[1]),
+                "{source}"
+            );
+        }
+    }
 }

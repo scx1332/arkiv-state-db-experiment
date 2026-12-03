@@ -160,3 +160,35 @@ fn block_execution_inside_a_raised_scope_is_unchanged() {
     assert_eq!(stopped.reason, Rejection::OutOfBudget);
     assert_eq!(stopped.receipt.spent.units(), 0);
 }
+
+#[test]
+fn a_raised_interrupt_stops_a_sorted_read_that_opted_in() {
+    let (engine, namespace) = fixture();
+    let snapshot = engine.head_snapshot();
+    let sort = arkiv_db::SortKey {
+        name: name("group"),
+        tag: arkiv_db::TypeTag::U64,
+        descending: true,
+    };
+    let read = |budget: Budget| {
+        snapshot.sorted(
+            namespace,
+            &group(1),
+            &sort,
+            &Projection::KEY_ONLY,
+            3,
+            5,
+            budget,
+        )
+    };
+    let sorted = read(Budget::unlimited()).unwrap();
+    assert_eq!(sorted.value.len(), 5);
+    let interrupt = Interrupt::new();
+    interrupt.raise();
+    interrupt.scope(|| {
+        assert_eq!(read(Budget::unlimited()).unwrap(), sorted);
+        let stopped = read(Budget::unlimited().interruptible()).unwrap_err();
+        assert_eq!(stopped.reason, Rejection::OutOfBudget);
+        assert_eq!(stopped.receipt.spent.units(), 0);
+    });
+}

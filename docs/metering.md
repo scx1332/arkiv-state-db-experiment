@@ -337,6 +337,87 @@ Under the vectors below, a planned count of match-all is 1 + 5 = 6, of
 `Exists(price, I64)` 1 + 5 + 4 = 10, and of `NotEq(kind, "pen")` 1 + 5 + 4 + 4
 = 14 (the existence posting of 3 less the value posting of 1: 2).
 
+## Sorted reads
+
+`Snapshot::try_sorted` (local reads only) returns the `[offset, offset +
+limit)` window of a query's matches in the order of one cell (`SortKey`:
+the cell `name` read as `tag`, attribute or field; a record without one
+below every value; `descending` reverses the values; ties in id order),
+read from the term map instead of from every match's row. It is admitted as
+a query (groups, literals, values, projection), a sort type that is never
+indexed (`bytes`) is `NotIndexable`, and a zero `limit` is `ZeroLimit`; the
+window is bounded by the budget, not by `max_page`. After `DirectoryLookup`
+1 it charges, in order (the full statement is the `typed::sorted` module
+documentation):
+
+1. *Outside the index*: the query with `NOT Exists(name, tag)` added to
+   every group, evaluated as a planned walk (its `QueryGroup`, `TermSeek`,
+   `PostingEntry`, `RowVisit` and `RecordProbe` charges as above), and
+   `RecordProbe` 1 per match, whose row is read for a `name` field of type
+   `tag`. When the existence posting of `(name, tag)` holds every live
+   record, the planner empties every group from sizes: `QueryGroup` 1 and
+   `TermSeek` 1 per group, nothing per record.
+2. *The groups' postings*: `TermSeek` 1 per posting a group tests (positive
+   and negated `Eq`/`Exists`, a positive `NotEq`'s existence and value
+   terms); a missing positive term rules its group out. Literals on `name`
+   itself are decided by the walked term's value and charge nothing.
+3. *The walk* (skipped when the window is already ordered, or no group can
+   hold): `TermSeek` 1, then `TermVisit` 1 per value term of `(name, tag)`
+   in the sort's direction, `PostingEntry` 1 per id of each term's posting
+   (in id order), and per candidate, group by group until one admits it:
+   each posting check `RecordProbe` 1 (a lookup by id), until that posting
+   has been checked as many times as an eighth of its size; then, if it
+   holds at most 2^20 ids, it is read once (`PostingEntry` 1 per id) and its
+   later checks are searches in memory, not charged; each other literal
+   (ranges, prefixes, negated `NotEq`) `RecordProbe` 1, the row read once
+   per candidate. The walk stops when `offset + limit` matches are ordered;
+   records outside the index with a value are merged in by value and id,
+   those without one come first ascending and last descending.
+4. *The window*: per row, `ResultRow` 1 and `ReadByte` p for the
+   projection, as a page emits.
+
+Every per-entry charge is taken after the node step that reveals the entry
+and before it is used, so an `OutOfBudget` ends the read with no partial
+window, and an `Interrupt` stops it at its next charge.
+
+**A node's sorted page.** `arkiv_query` with `ORDER BY` is charged one of
+two walks to its 25-million-unit read budget, plus the planned count when
+`select.count` asks for it:
+
+- *Fetch-and-sort*: engine pages of up to 16,384 matches projecting the key
+  and the sort cell (`ResultRow` 1 and `ReadByte` for the 32-byte key and
+  the cell per match, beside each match's source step), then each window
+  row by key (`DirectoryLookup` 1, `PointRead` 1, `ResultRow` 1, `ReadByte`
+  per byte of the row). At least 52 units a match.
+- *The index walk*: `try_sorted` above with the key projection (`ResultRow`
+  1 and 32 `ReadByte` per window row), then each window row by key as
+  fetch-and-sort reads it. A walk over a fully populated attribute with
+  unique values costs 20 to 30 units per record it passes (its term, its
+  posting entry and at most one posting check), beside a few hundred for
+  the seeks and groups and the window rows.
+
+The node chooses before the count, from three counts of at most 20,000
+units each that are not charged to the request (the match count of the
+up-front check, the existence posting's size, the live count). It estimates
+fetch-and-sort at `matches × 17` steps (a posting entry and a row read of
+16 steps: about nine node loads, nearly all cold, on the 16.8-million-entity
+store) and the walk at its passed records (`(offset + limit) × held /
+min(matches, held)`) times two, plus the posting checks, plus 16 steps per
+record outside the index and per row a literal needs; when some live record
+lacks the attribute, finding the matches outside the index adds two steps
+per match, or 17 when a group has no positive literal (the row map drives
+it and every row is read). The walk is taken
+when it is the cheaper, with an allowance of four times its estimated units
+plus 20,000; a walk that spends it is charged what it spent and
+fetch-and-sort answers with what is left (refused up front, as below, when
+the rest cannot sort the matches). When fetch-and-sort would be refused up
+front (more matches than the budget sorts at 52 units each), the walk gets
+the whole budget if its estimate is within four budgets, and the sort is
+refused with fetch-and-sort's message otherwise or when the walk runs out.
+When the matches cannot be counted within the probe, the walk is tried with
+a quarter of the budget first. A query beyond the read bounds sorts its scan
+fallback by fetch-and-sort.
+
 ## Covered work
 
 Covered work. The following bounded steps are not charged separately; each

@@ -41,11 +41,11 @@ use std::ops::Bound;
 
 use arkiv_db::{
     Branch, Budget, Cursor, Effect, Engine, Literal, NamespaceId, PriceSchedule, Projection, Query,
-    QueryFault, QueryLimits, Rejection, Snapshot, Term, TypeTag, Value,
+    QueryFault, QueryLimits, Rejection, Snapshot, SortKey, Term, TypeTag, Value,
 };
 
 use crate::support::{
-    model::Model,
+    model::{Model, query_holds},
     random::Generator64,
     vocab::{
         ALICE, Cells, add_namespace, apply, attr, begin, create_record, delete_record, field, name,
@@ -810,4 +810,204 @@ fn read_side_query_limits_admit_wider_queries() {
             Rejection::InvalidQuery(QueryFault::TooManyLiterals)
         );
     }
+}
+
+/// The model's matches of `query` in `sort`'s order, as ordinals: by the
+/// cell read as the sort's type, attribute or field, a record without one
+/// below every value, `descending` reversing values, ties by id.
+fn model_sorted(model: &Model, query: &Query, sort: &SortKey) -> Vec<u64> {
+    let mut ranked: Vec<(Option<Value>, u64)> = model
+        .records()
+        .filter(|(_, record)| query_holds(query, &record.cells))
+        .map(|(id, record)| {
+            let value = record
+                .cells
+                .get(&sort.name)
+                .filter(|cell| cell.value.tag() == sort.tag)
+                .map(|cell| cell.value.clone());
+            (value, id.ordinal())
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        let by_value = match (&a.0, &b.0) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.cmp_ordered(y).unwrap(),
+        };
+        let by_value = if sort.descending {
+            by_value.reverse()
+        } else {
+            by_value
+        };
+        by_value.then(a.1.cmp(&b.1))
+    });
+    ranked.into_iter().map(|(_, ordinal)| ordinal).collect()
+}
+
+/// Sort keys over the fixture: every record holds `at` (one value each),
+/// `addr` and `kind` (heavy ties); `lang` is missing from some; `mixed`
+/// is several types, and some records hold it as a `str` field, which the
+/// sort reads though no predicate can; `opt` is two values; `none` is held
+/// by nobody; `at` as `str` by nobody.
+fn sort_keys() -> Vec<SortKey> {
+    let mut keys = Vec::new();
+    for (text, tag) in [
+        ("at", TypeTag::U64),
+        ("addr", TypeTag::U64),
+        ("kind", TypeTag::Str),
+        ("lang", TypeTag::Str),
+        ("mixed", TypeTag::Str),
+        ("mixed", TypeTag::U64),
+        ("mixed", TypeTag::I64),
+        ("opt", TypeTag::Bool),
+        ("viair", TypeTag::Bool),
+        ("none", TypeTag::U64),
+        ("at", TypeTag::Str),
+    ] {
+        for descending in [false, true] {
+            keys.push(SortKey {
+                name: name(text),
+                tag,
+                descending,
+            });
+        }
+    }
+    keys
+}
+
+#[test]
+fn sorted_reads_are_the_model_sort_of_every_window() {
+    let Fixture { engine, ns, model } = fixture();
+    let snapshot = engine.head_snapshot();
+    let keys = sort_keys();
+    let mut queries = vec![
+        Query::match_all(),
+        Query::term(Term::eq(name("kind"), s("blob"))),
+        Query::all(vec![eq("kind", s("code")), eq("lang", s("sol"))]),
+        Query::term(Term::eq(name("clus"), Value::Bool(true))),
+        Query::term(Term::eq(name("kind"), s("none"))),
+        Query::all(vec![Literal::not(Term::exists(name("lang"), TypeTag::Str))]),
+        // Literals on the sort name itself are decided by the term.
+        Query::term(Term::range(
+            name("at"),
+            Bound::Included(Value::U64(5_000)),
+            Bound::Excluded(Value::U64(9_000)),
+        )),
+        Query::all(vec![
+            Literal::of(Term::starts_with(name("mixed"), "m")),
+            Literal::not(Term::eq(name("mixed"), s("m2"))),
+        ]),
+    ];
+    queries.extend(random_queries(120));
+    let mut windows = 0;
+    for (index, query) in queries.iter().enumerate() {
+        for sort in [
+            &keys[index % keys.len()],
+            &keys[(index * 7 + 3) % keys.len()],
+        ] {
+            let order = model_sorted(&model, query, sort);
+            let total = order.len();
+            let held = model
+                .records()
+                .filter(|(_, record)| query_holds(query, &record.cells))
+                .filter(|(_, record)| {
+                    record
+                        .cells
+                        .get(&sort.name)
+                        .is_some_and(|cell| cell.value.tag() == sort.tag)
+                })
+                .count();
+            for (offset, limit) in [
+                (0, 1),
+                (0, 7),
+                (3, 5),
+                (0, 200),
+                (held.saturating_sub(1), 3),
+                (held, 2),
+                (total.saturating_sub(1), 4),
+                (total, 1),
+                (total + 5, 3),
+            ] {
+                let rows = snapshot
+                    .sorted(ns, query, sort, &Projection::ALL, offset, limit, PLANNED)
+                    .unwrap_or_else(|rejected| panic!("{query:?} {sort:?}: {rejected}"))
+                    .value;
+                let ids: Vec<u64> = rows.iter().map(|row| row.id.ordinal()).collect();
+                let from = offset.min(total);
+                let to = (offset + limit).min(total);
+                assert_eq!(ids, order[from..to], "{query:?} {sort:?} {offset} {limit}");
+                for row in &rows {
+                    let record = model.record(row.id).unwrap();
+                    assert_eq!(
+                        *row,
+                        model.row(record.key.as_bytes(), &Projection::ALL).unwrap()
+                    );
+                }
+                windows += 1;
+            }
+        }
+    }
+    assert!(windows > 2_000, "{windows}");
+}
+
+#[test]
+fn a_sorted_read_answers_exactly_or_stops_at_its_budget() {
+    let Fixture { engine, ns, model } = fixture();
+    let snapshot = engine.head_snapshot();
+    let keys = sort_keys();
+    for (index, query) in random_queries(30).iter().enumerate() {
+        let sort = &keys[index % keys.len()];
+        let order = model_sorted(&model, query, sort);
+        let full = snapshot
+            .sorted(ns, query, sort, &Projection::KEY_ONLY, 2, 10, PLANNED)
+            .unwrap()
+            .receipt
+            .spent
+            .units();
+        for limit in [0, 1, full / 3, full / 2, full - 1, full] {
+            match snapshot.sorted(
+                ns,
+                query,
+                sort,
+                &Projection::KEY_ONLY,
+                2,
+                10,
+                Budget::limit(limit).planned(),
+            ) {
+                Ok(read) => {
+                    assert_eq!(limit, full, "{query:?} {sort:?}");
+                    let ids: Vec<u64> = read.value.iter().map(|row| row.id.ordinal()).collect();
+                    let from = 2.min(order.len());
+                    assert_eq!(ids, order[from..12.min(order.len())]);
+                }
+                Err(rejected) => {
+                    assert!(limit < full);
+                    assert_eq!(rejected.reason, Rejection::OutOfBudget);
+                    assert!(rejected.receipt.spent.units() <= limit);
+                }
+            }
+        }
+    }
+    // A sort type that is never indexed is refused before any charge.
+    let rejected = snapshot
+        .sorted(
+            ns,
+            &Query::match_all(),
+            &SortKey {
+                name: name("at"),
+                tag: TypeTag::Bytes,
+                descending: false,
+            },
+            &Projection::KEY_ONLY,
+            0,
+            1,
+            PLANNED,
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected.reason,
+        Rejection::InvalidQuery(QueryFault::NotIndexable)
+    );
+    assert_eq!(rejected.receipt.spent.units(), 0);
 }

@@ -53,15 +53,39 @@
 //! `ORDER BY name:type [ASC|DESC]` sorts by one attribute, read as one type
 //! whether or not it is indexed; an entity without it, or holding another
 //! type there, sorts below every value, and ties come in record-id order in
-//! either direction. A sorted page is a fetch-and-sort, as upstream's: it
-//! reads the sort cell (and the key) of every match at the pinned snapshot,
-//! keeps the first `offset + limit` in order in a bounded heap, then reads the
-//! `[offset, offset + limit)` window's rows in full. The walk is charged to the
-//! read budget, so a match set too large to sort within it is refused as
-//! `limits`. Sorted pages have no cursor: they page by `offset`, pinned with
-//! `atBlock` for a consistent order, and a `cursor` beside `ORDER BY` is
-//! refused. `select.count` adds the match set's size from the planned count
-//! path.
+//! either direction. A sorted page is read one of two ways, with the same
+//! rows ([`plan_sort`] chooses):
+//!
+//! - *Fetch-and-sort*, as upstream's ([`sorted_page`]): it reads the sort
+//!   cell (and the key) of every match at the pinned snapshot, keeps the
+//!   first `offset + limit` in order in a bounded heap, then reads the
+//!   `[offset, offset + limit)` window's rows in full. Its cost grows with
+//!   the match set.
+//! - *From the index* ([`indexed_page`], [`Snapshot::try_sorted`]): the
+//!   matches without the attribute are enumerated first (from sizes alone
+//!   when every entity holds it), then the attribute's value terms are
+//!   walked in the sort's direction, each record tested against the query
+//!   by posting membership, until `offset + limit` matches are in order;
+//!   the window's rows are then read in full by key. Its cost grows with
+//!   the records the walk passes, about `(offset + limit)` times the
+//!   records holding the attribute over the matches holding it. An
+//!   unindexed value is a field the index does not hold, so the walk reads
+//!   the row of every match outside the index and sorts those holding the
+//!   attribute as a field among the rest: the index walk is exact for any
+//!   attribute, and cheap when (nearly) every match holds it indexed.
+//!
+//! The index walk is taken when its estimate (from the match count behind
+//! `unaffordable`, the attribute's existence posting size and the live
+//! count) is lower than fetch-and-sort's, and is allowed a few times its
+//! estimated units before it gives up and fetch-and-sort answers with the
+//! rest of the budget. A query beyond the read bounds keeps the scan
+//! fallback's fetch-and-sort. Every walk is charged to the read budget, so
+//! a sort neither path can finish within it is refused as `limits`; when
+//! fetch-and-sort would be refused up front, the index walk is tried first
+//! if its estimate is within reach. Sorted pages have no cursor: they page
+//! by `offset`, pinned with `atBlock` for a consistent order, and a
+//! `cursor` beside `ORDER BY` is refused. `select.count` adds the match
+//! set's size from the planned count path.
 
 mod error;
 mod syntax;
@@ -75,7 +99,7 @@ use crate::{arkiv, entity_json::scalar, text::hex};
 use alloy_primitives::keccak256;
 use arkiv_db::{
     Budget, CellName, Cursor, Limits, OperationClass, PriceSchedule, Projection, Query,
-    QueryLimits, QueryPage, RecordId, RecordKey, Row, Snapshot, Term, TypeTag, Value,
+    QueryLimits, QueryPage, RecordId, RecordKey, Row, Snapshot, SortKey, Term, TypeTag, Value,
 };
 use error::{Read, cursor_mismatch, limits, unknown_block};
 use serde_json::{Value as Json, json};
@@ -759,7 +783,17 @@ impl PageRead {
             binding,
             height,
         } = self;
+        // A sorted page chooses its path first: the up-front refusal of a
+        // sort applies to fetch-and-sort, and only when the index walk
+        // cannot take the sort instead.
+        let sort_path = match &order {
+            Some(order) if selection.rows && !scans(&query, bounds) => Some(plan_sort(
+                &snapshot, &query, order, offset, limit, bounds, budget,
+            )?),
+            _ => None,
+        };
         if selection.rows
+            && sort_path.is_none()
             && let Some(refusal) =
                 unaffordable(&snapshot, &query, order.as_ref(), offset, bounds, budget)
         {
@@ -791,7 +825,15 @@ impl PageRead {
                 let page = read_page(&window, cursor, &mut budget)?;
                 (page.rows, page.next)
             }
-            Some(order) => (sorted_page(&window, order, &mut budget)?, None),
+            Some(order) => (
+                sort(
+                    &window,
+                    order,
+                    sort_path.unwrap_or(SortPath::Fetch),
+                    &mut budget,
+                )?,
+                None,
+            ),
         };
         let mut data = rows
             .iter()
@@ -897,12 +939,304 @@ fn unaffordable(
                 ))
             })
         }
-        Some(_) => (matches > most).then(|| {
-            limits(&format!(
-                "ORDER BY sorts all {matches} matches; the read budget sorts at most {most}: \
-                 narrow the query, or drop ORDER BY and page with the cursor"
-            ))
+        Some(_) => (matches > most).then(|| sort_refusal(matches, most)),
+    }
+}
+
+/// The refusal of a fetch-and-sort of `matches` when the budget sorts at
+/// most `most`.
+fn sort_refusal(matches: u64, most: u64) -> QueryError {
+    limits(&format!(
+        "ORDER BY sorts all {matches} matches; the read budget sorts at most {most}: \
+         narrow the query, or drop ORDER BY and page with the cursor"
+    ))
+}
+
+/// A row load, in index steps: what one match costs fetch-and-sort beside
+/// its posting entry, for the cost choice of [`plan_sort`]. A fetched match
+/// loads its row object, about nine node loads on the 16.8-million-entity
+/// follower, nearly all of them cold; an index step (a term, a posting
+/// entry, an id checked against a posting) is at most one node load, and
+/// the walk's are mostly the hot top of the index.
+const ROW_LOAD: u64 = 16;
+
+/// How many times its estimate an index walk may spend before it gives up
+/// for fetch-and-sort, plus [`COUNT_PROBE`].
+const WALK_SLACK: u64 = 4;
+
+/// How a sorted page is read.
+#[derive(Clone, Debug, PartialEq)]
+enum SortPath {
+    /// Fetch-and-sort ([`sorted_page`]).
+    Fetch,
+    /// From the sort attribute's index ([`indexed_page`]), allowed `cap`
+    /// units. When `refusal` is set fetch-and-sort was refused up front and
+    /// an exhausted walk is refused with it; otherwise a walk that spends
+    /// its cap below the read budget gives up for fetch-and-sort.
+    Index {
+        cap: u64,
+        matches: Option<u64>,
+        refusal: Option<QueryError>,
+    },
+}
+
+/// What the index walk of a sorted page is estimated to cost: `work` in
+/// index steps (a row load is [`ROW_LOAD`] of them) and `units` charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkEstimate {
+    work: u64,
+    units: u64,
+}
+
+/// The estimated cost of an index walk for `want` ordered matches of a
+/// query with `matches` matches, of which `held` records (the sort's
+/// existence posting) of `live` hold the sort attribute, assuming the
+/// matches are spread over the attribute's values like any other record.
+/// The records outside the index are enumerated first: from sizes when
+/// `held` is every live record, else by checking every match against the
+/// existence posting (reading every row when a group has no positive
+/// literal, which the row map drives) and reading the row of each one
+/// outside it. The walk
+/// then passes about `want · held / min(matches, held)` records of the
+/// index, each a posting entry and a share of a term, checked against the
+/// query's postings (read once when smaller than the walk) and, when a
+/// literal needs it, its row.
+fn walk_estimate(
+    query: &Query,
+    order: &Order,
+    matches: u64,
+    held: u64,
+    live: u64,
+    want: u64,
+) -> WalkEstimate {
+    let wide = |x: u64| u128::from(x);
+    let narrow = |x: u128| u64::try_from(x).unwrap_or(u64::MAX);
+    let (outside_work, outside_units) = if held >= live {
+        (0, 0)
+    } else {
+        // Matches outside the index, were they spread evenly.
+        let outside = narrow(wide(matches) * wide(live - held) / wide(live.max(1)));
+        // A group without a positive literal is driven by the row map,
+        // whose walk reads every row.
+        let by_rows = query
+            .groups
+            .iter()
+            .any(|group| group.iter().all(|literal| literal.negated));
+        let per_match = if by_rows { 1 + ROW_LOAD } else { 2 };
+        (
+            matches
+                .saturating_mul(per_match)
+                .saturating_add(outside.saturating_mul(ROW_LOAD)),
+            matches
+                .saturating_mul(20)
+                .saturating_add(outside.saturating_mul(10)),
+        )
+    };
+    let present = matches.min(held);
+    let passed = if present == 0 {
+        held
+    } else {
+        narrow((wide(want) * wide(held)).div_ceil(wide(present))).min(held)
+    };
+    let rows = query.groups.iter().flatten().any(|literal| {
+        *literal.term.name() != order.name
+            && match &literal.term {
+                Term::Range { .. } | Term::StartsWith { .. } => true,
+                Term::NotEq { .. } => literal.negated,
+                Term::Eq { .. } | Term::Exists { .. } => false,
+            }
+    });
+    let checks = passed.min(matches);
+    let walk_work = passed
+        .saturating_mul(if rows { 2 + ROW_LOAD } else { 2 })
+        .saturating_add(checks);
+    // The window's keys: `ResultRow` 1 and 32 bytes each.
+    let walk_units = passed
+        .saturating_mul(if rows { 40 } else { 20 })
+        .saturating_add(checks.saturating_mul(10))
+        .saturating_add(want.saturating_mul(42));
+    WalkEstimate {
+        work: outside_work.saturating_add(walk_work),
+        units: outside_units
+            .saturating_add(walk_units)
+            .saturating_add(COUNT_PROBE / 20),
+    }
+}
+
+/// How the sorted page of `query` is read, decided before the count and the
+/// walk, from three [`COUNT_PROBE`] counts that are not charged to the
+/// read (as [`unaffordable`]'s is not): the matches, the records holding
+/// the sort attribute (its existence posting's size) and the live records.
+///
+/// Fetch-and-sort reads every match's row: about `matches · (1 +
+/// ROW_LOAD)` steps. The index walk is taken when its [`walk_estimate`] is
+/// lower, allowed [`WALK_SLACK`] times its estimated units (plus
+/// [`COUNT_PROBE`]) before it gives up for fetch-and-sort. When
+/// fetch-and-sort would be refused up front (more matches than the budget
+/// sorts at [`least_per_match`]) the walk takes the whole budget if its
+/// estimate is within [`WALK_SLACK`] times it, and the sort is refused only
+/// otherwise, or when the walk runs out. When the matches cannot be counted
+/// within the probe, the walk is tried with a quarter of the budget first.
+fn plan_sort(
+    snapshot: &Snapshot,
+    query: &Query,
+    order: &Order,
+    offset: u64,
+    limit: usize,
+    bounds: QueryLimits,
+    budget: u64,
+) -> std::result::Result<SortPath, QueryError> {
+    let most = budget / least_per_match(snapshot.pricing(), KEY_BYTES);
+    let probe = |query: &Query| {
+        let mut units = COUNT_PROBE;
+        count_matches(snapshot, query, bounds, &mut units).ok()
+    };
+    let matches = probe(query);
+    let refusal = matches
+        .filter(|&matches| matches > most)
+        .map(|matches| sort_refusal(matches, most));
+    #[cfg(test)]
+    if let Some(forced) = paths::forced() {
+        return match (forced, refusal) {
+            (paths::Path::Fetch, Some(refusal)) => Err(refusal),
+            (paths::Path::Fetch, None) => Ok(SortPath::Fetch),
+            (_, refusal) => Ok(SortPath::Index {
+                cap: budget,
+                matches,
+                refusal,
+            }),
+        };
+    }
+    let Some(matches) = matches else {
+        return Ok(SortPath::Index {
+            cap: budget / 4,
+            matches: None,
+            refusal: None,
+        });
+    };
+    let held = probe(&Query::term(Term::exists(order.name.clone(), order.tag)));
+    let live = probe(&Query::match_all());
+    let (Some(held), Some(live)) = (held, live) else {
+        return refusal.map_or(Ok(SortPath::Fetch), Err);
+    };
+    let want = offset.saturating_add(limit as u64);
+    let estimate = walk_estimate(query, order, matches, held, live, want);
+    match refusal {
+        Some(refusal) if estimate.units <= budget.saturating_mul(WALK_SLACK) => {
+            Ok(SortPath::Index {
+                cap: budget,
+                matches: Some(matches),
+                refusal: Some(refusal),
+            })
+        }
+        Some(refusal) => Err(refusal),
+        None if estimate.work < matches.saturating_mul(1 + ROW_LOAD) => Ok(SortPath::Index {
+            cap: estimate
+                .units
+                .saturating_mul(WALK_SLACK)
+                .saturating_add(COUNT_PROBE)
+                .min(budget),
+            matches: Some(matches),
+            refusal: None,
         }),
+        None => Ok(SortPath::Fetch),
+    }
+}
+
+/// A sorted page by `path` (see [`plan_sort`]), charged to `budget`.
+fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) -> Read<Vec<Row>> {
+    let SortPath::Index {
+        cap,
+        matches,
+        refusal,
+    } = path
+    else {
+        #[cfg(test)]
+        paths::taken(paths::Path::Fetch);
+        return sorted_page(window, order, budget);
+    };
+    let cap = cap.min(*budget);
+    if let Some(rows) = indexed_page(window, order, cap, budget)? {
+        #[cfg(test)]
+        paths::taken(paths::Path::Index);
+        return Ok(rows);
+    }
+    // The walk spent its allowance without filling the window.
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
+    }
+    // A walk that had the whole budget leaves none.
+    if *budget == 0 {
+        return Err(exhausted());
+    }
+    #[cfg(test)]
+    paths::taken(paths::Path::Fallback);
+    let most = *budget / least_per_match(window.snapshot.pricing(), KEY_BYTES);
+    if let Some(matches) = matches.filter(|&matches| matches > most) {
+        return Err(sort_refusal(matches, most).into());
+    }
+    sorted_page(window, order, budget)
+}
+
+/// An `ORDER BY` page read from the sort attribute's index, charged to
+/// `budget`: the keys of the `[offset, offset + limit)` window from
+/// [`Snapshot::try_sorted`] with at most `cap` units, then their rows, read
+/// in full by key as [`sorted_page`] reads its window's. The rows are
+/// exactly those [`sorted_page`] reads. `None` when the walk ran out of
+/// `cap` (its units are charged; the caller falls back or refuses).
+fn indexed_page(
+    window: &Window<'_>,
+    order: &Order,
+    cap: u64,
+    budget: &mut u64,
+) -> Read<Option<Vec<Row>>> {
+    let &Window {
+        snapshot,
+        query,
+        limits: _,
+        bounds,
+        limit,
+        offset,
+    } = window;
+    let sort = SortKey {
+        name: order.name.clone(),
+        tag: order.tag,
+        descending: order.descending,
+    };
+    match snapshot
+        .try_sorted(
+            arkiv::entity_namespace(),
+            query,
+            &sort,
+            &Projection::KEY_ONLY,
+            usize::try_from(offset).unwrap_or(usize::MAX),
+            limit,
+            read_budget(cap, bounds),
+        )
+        .map_err(Error::from)?
+    {
+        Ok(read) => {
+            charge(budget, &read.receipt)?;
+            let keys = read
+                .value
+                .into_iter()
+                .map(|row| row.key.ok_or(ErrorCode::StorageCorrupt))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            read_rows(snapshot, &keys, bounds, budget).map(Some)
+        }
+        // Before the entity namespace exists there are no entities.
+        Err(r) if r.reason == arkiv_db::Rejection::UnknownNamespace => Ok(Some(Vec::new())),
+        Err(r) if r.reason == arkiv_db::Rejection::OutOfBudget && cap < *budget => {
+            super::read_trace::note_units(r.receipt.spent.units());
+            *budget -= r.receipt.spent.units().min(*budget);
+            Ok(None)
+        }
+        Err(r) if r.reason == arkiv_db::Rejection::OutOfBudget => {
+            super::read_trace::note_units(r.receipt.spent.units());
+            *budget = 0;
+            Ok(None)
+        }
+        Err(r) => Err(read_error(r)),
     }
 }
 
@@ -1185,7 +1519,9 @@ impl Ord for Ranked<'_> {
 }
 
 /// An `ORDER BY` page: the `[offset, offset + limit)` window of the matches
-/// in `order`, upstream's fetch-and-sort.
+/// in `order`, upstream's fetch-and-sort. The index walk
+/// ([`indexed_page`]) answers the same rows; this is its fallback, the path
+/// of small match sets and of the scan fallback, and its test oracle.
 ///
 /// Every match is visited, reading only its key and sort cell (whatever its
 /// kind: the sort reads unindexed attributes too), and the first
@@ -1262,12 +1598,28 @@ fn sorted_page(window: &Window<'_>, order: &Order, budget: &mut u64) -> Read<Vec
         }
     }
     let sorted = kept.into_sorted_vec();
+    let window = sorted
+        .iter()
+        .skip(start)
+        .take(limit)
+        .map(|ranked| &ranked.key);
+    read_rows(snapshot, window, bounds, budget)
+}
+
+/// The rows of a sorted page's window, in full, read by key and charged to
+/// `budget`: the last step of either path.
+fn read_rows<'k>(
+    snapshot: &Snapshot,
+    keys: impl IntoIterator<Item = &'k RecordKey>,
+    bounds: QueryLimits,
+    budget: &mut u64,
+) -> Read<Vec<Row>> {
     let mut rows = Vec::new();
-    for ranked in sorted.iter().skip(start).take(limit) {
+    for key in keys {
         let read = snapshot
             .try_get_record(
                 arkiv::entity_namespace(),
-                &ranked.key,
+                key,
                 &Projection::ALL,
                 read_budget(*budget, bounds),
             )
@@ -1368,4 +1720,48 @@ fn project(row: &Row, selected: &Json) -> Result<Json> {
         result.insert((*field).into(), value);
     }
     Ok(Json::Object(result))
+}
+
+/// Tests: which path each sorted page of this thread took, and a path to
+/// force instead of the cost choice.
+#[cfg(test)]
+mod paths {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Path {
+        /// From the index.
+        Index,
+        /// Fetch-and-sort, chosen.
+        Fetch,
+        /// Fetch-and-sort after an index walk gave up.
+        Fallback,
+    }
+
+    thread_local! {
+        static FORCED: Cell<Option<Path>> = const { Cell::new(None) };
+        static TAKEN: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    pub(super) fn forced() -> Option<Path> {
+        FORCED.get()
+    }
+
+    /// Forces `path` (`Index` or `Fetch`) on this thread's sorted pages,
+    /// or the cost choice with `None`.
+    pub(super) fn force(path: Option<Path>) {
+        FORCED.set(path);
+    }
+
+    pub(super) fn taken(path: Path) {
+        let mut taken = TAKEN.get();
+        taken[path as usize] += 1;
+        TAKEN.set(taken);
+    }
+
+    /// How many sorted pages each path answered since the last call:
+    /// `[index, fetch, fallback]`.
+    pub(super) fn take() -> [u32; 3] {
+        TAKEN.replace([0; 3])
+    }
 }

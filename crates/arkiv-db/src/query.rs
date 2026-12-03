@@ -151,6 +151,18 @@ impl Query {
     }
 }
 
+/// The order of a sorted read ([`Snapshot::try_sorted`](crate::Snapshot::try_sorted)):
+/// by the record's cell `name` (an attribute or a field) when it holds a
+/// `tag` value, a record without one below every value, `descending`
+/// reversing the value comparison, and ties in record-id order in either
+/// direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    pub name: CellName,
+    pub tag: TypeTag,
+    pub descending: bool,
+}
+
 /// Which cells a read returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellSelect {

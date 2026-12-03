@@ -12,7 +12,7 @@ use crate::{
     meter::{Budget, PriceSchedule},
     namespace::{NamespaceDescriptor, NamespaceId},
     nodes::{Nodes, corrupt},
-    query::{Cursor, CursorContext, Projection, Query, QueryPage},
+    query::{Cursor, CursorContext, Projection, Query, QueryPage, SortKey},
     record::{CellName, Limits, RecordId, RecordKey, Row, TypeTag, Value},
     state::{NamespaceRoots, StagedObject, StateHeader},
     typed,
@@ -378,6 +378,35 @@ impl Snapshot {
         self.view().query(&request, budget)
     }
 
+    /// The `[offset, offset + limit)` window of `query`'s matches in
+    /// `sort`'s order, projected, metered as a read: what reading every
+    /// match and sorting it by [`SortKey`] gives, read from the sort
+    /// attribute's index instead (see `docs/metering.md`, "Sorted reads").
+    ///
+    /// The matches that do not hold the sort attribute are enumerated first
+    /// (from sizes alone when its existence posting holds every live
+    /// record); then the attribute's value terms are walked in the sort's
+    /// direction, testing each record against the query by posting
+    /// membership where its literals allow it, until `offset + limit`
+    /// matches are in order. The walk costs the records it passes before
+    /// the window is full, not the number of matches; when some live record
+    /// lacks the attribute, finding the matches outside the index costs a
+    /// planned walk of the matches and a row read for each one outside.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_sorted(
+        &self,
+        namespace: NamespaceId,
+        query: &Query,
+        sort: &SortKey,
+        projection: &Projection,
+        offset: usize,
+        limit: usize,
+        budget: Budget,
+    ) -> Result<ReadResult<Vec<Row>>, StorageError> {
+        self.view()
+            .sorted(namespace, query, sort, projection, offset, limit, budget)
+    }
+
     /// A cursor of this snapshot that continues `query` with `projection`
     /// after record `after`, as if a page had ended there.
     ///
@@ -522,6 +551,20 @@ impl Snapshot {
         budget: Budget,
     ) -> ReadResult<QueryPage> {
         in_memory(self.try_query(namespace, query, projection, limit, cursor, budget))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sorted(
+        &self,
+        namespace: NamespaceId,
+        query: &Query,
+        sort: &SortKey,
+        projection: &Projection,
+        offset: usize,
+        limit: usize,
+        budget: Budget,
+    ) -> ReadResult<Vec<Row>> {
+        in_memory(self.try_sorted(namespace, query, sort, projection, offset, limit, budget))
     }
 
     pub fn scan_prefix(

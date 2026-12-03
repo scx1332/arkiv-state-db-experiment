@@ -13,6 +13,7 @@ mod interval_model;
 mod interval_security;
 mod map;
 mod proofs;
+mod reverse;
 mod sorted;
 mod store;
 mod variable_keys;

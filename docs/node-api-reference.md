@@ -168,13 +168,24 @@ which a `:` may repeat but not contradict; `bytes` and other system
 attributes are type errors. An entity without the attribute, or holding
 another type there, sorts below every value (first `ASC`, last `DESC`), and
 ties come in record-id order in either direction. `ORDER BY`, `BY`, `ASC`
-and `DESC` are words only where the clause stands. A sorted page is a
-fetch-and-sort, as upstream's: the node reads the key and sort cell of every
-match at the pinned snapshot, keeps the first `offset + limit` in order and
-reads that window's rows, all charged to the read budget, so a match set too
-large to sort within it answers `-32004`. A sort reads at least 52 units per
-match (its result row, 32-byte key and source step), so when posting sizes
-show more than 480,769 matches it is refused before the walk: narrow the
+and `DESC` are words only where the clause stands. The node reads a sorted
+page one of two ways, with the same answer. Fetch-and-sort, as upstream's,
+reads the key and sort cell of every match at the pinned snapshot, keeps the
+first `offset + limit` in order and reads that window's rows; it costs the
+match set. The index walk reads the attribute's index in the sort's
+direction (largest first for `DESC`), testing each entity against the query
+by its postings, until `offset + limit` matches are in order, then reads
+that window's rows; it costs about `offset + limit` times the entities
+holding the attribute over the matches holding it, plus a row read for each
+match that does not hold it indexed (an unindexed value is sorted among the
+rest), so "the 20 newest" of a large match set, or of every entity, is
+cheap. The node estimates both from posting sizes and takes the cheaper;
+an index walk that passes far more entities than estimated stops and
+fetch-and-sort answers instead. Every walk is charged to the read budget, so
+a sort neither can finish within it answers `-32004`. Fetch-and-sort reads
+at least 52 units per match (its result row, 32-byte key and source step),
+so when posting sizes show more than 480,769 matches and the index walk is
+not estimated to fit either, the sort is refused before any walk: narrow the
 query, or drop `ORDER BY` and page by cursor. Sorted pages carry no cursor and
 page by `offset` (pin `atBlock` for a stable order); a `cursor` beside
 `ORDER BY` is `-32005`, and a sorted window past the 8 MiB response cap is
@@ -308,7 +319,7 @@ table (`src/query/errors.ts`), with a message naming the kind:
 | `-32001` | `parse` | The query does not parse. `data` is `{position, expected, got}`: the UTF-8 byte offset, what the parser expected, and the source text there (`end of query` at the end). |
 | `-32002` | `type` | A predicate or sort is ill-typed: `STARTSWITH` on a type other than `str`, `BETWEEN` bounds of two types, an `ORDER BY` on a user attribute without its type, on `bytes` or on an unsortable system attribute, an unknown or unindexable type tag (`TYPEOF(x) = bytes`), a system attribute compared against the wrong type, `EXISTS($owner)`, or an unknown system attribute such as `$payload` or `$contentType`. `data` is `{position, got}`. |
 | `-32003` | `literal` | A literal fails validation: an `i32` out of range, a bad checksum, more than 18 decimal places. `data` is `{position, got}`. |
-| `-32004` | `limits` | A node budget is exceeded: more than 8192 bytes, 64 predicates or 32 levels of nesting, a Boolean expansion beyond 64 groups or 256 literals, an `arkiv_getEntityCount` beyond the read's group/literal bounds, an exhausted read budget (an `offset` walk and `select.count` included), an `offset` above the node's `--read-max-offset` (default 100,000), an `offset` or `ORDER BY` walk longer than the read budget pays for (refused before it starts when posting sizes show it), a scan fallback past 4,096 rows, or a single entity whose JSON alone exceeds the 8 MiB response cap. |
+| `-32004` | `limits` | A node budget is exceeded: more than 8192 bytes, 64 predicates or 32 levels of nesting, a Boolean expansion beyond 64 groups or 256 literals, an `arkiv_getEntityCount` beyond the read's group/literal bounds, an exhausted read budget (an `offset` walk and `select.count` included), an `offset` above the node's `--read-max-offset` (default 100,000), an `offset` or `ORDER BY` walk longer than the read budget pays for (refused before it starts when posting sizes show it; for `ORDER BY`, when neither fetch-and-sort nor the index walk is estimated to fit), a scan fallback past 4,096 rows, or a single entity whose JSON alone exceeds the 8 MiB response cap. |
 | `-32005` | `cursor` | The cursor expired, is malformed, or belongs to another query, block or selection (cursors also need an explicit `atBlock`), or it was sent with `ORDER BY`, whose pages have none. |
 | `-32006` | `block` | The requested height is above the head or below the state floor (`HistoryPruned`, with `data.requested`/`data.floor`). |
 

@@ -113,6 +113,6 @@ pub use proof::{
     BucketEntry, EntryValue, PathChild, PathNode, PathSource, PathTerminal, ProofError, ProofIter,
     VerifiedPath, inspect_path, walk,
 };
-pub use range::Range;
+pub use range::{Range, RevRange};
 pub use sorted::{SortedTrieBuilder, SortedTrieError};
 pub use stage::{NestedStageVisitor, ObjectSink, StageBudget, StageError, Staged, TryObjectSink};

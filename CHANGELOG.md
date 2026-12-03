@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+- `arkiv_query` pages with `ORDER BY name:type [ASC|DESC]` can be read from
+  the sort attribute's index instead of by fetch-and-sort, with the same
+  answers. Fetch-and-sort read the row of every match, so its cost grew with
+  the match set: `compilerversion = str('0.3.10+commit.91361694') ORDER BY
+  verifiedat:u64 DESC` (limit 20, about 9,200 matches) loaded 82,919 nodes
+  and 0.82 s of CPU per request on the 16.8-million-entity follower, and a
+  popular filter or none at all ("the 20 newest") was refused as
+  unaffordable.
+  - `Snapshot::try_sorted` (`arkiv-db`, new `SortKey`): the `[offset,
+    offset + limit)` window of a query's matches in the order of one cell,
+    attribute or field. The matches that do not hold the attribute indexed
+    are enumerated first by a planned walk of the query with `NOT
+    Exists(name, tag)` (from sizes alone when every live record holds it),
+    and each one's row is read, so a value held unindexed is sorted among
+    the rest and a record without one comes first ascending and last
+    descending. Then the attribute's value terms are walked in the sort's
+    direction, each posting's ids in id order (ties in id order both ways),
+    each record tested against the query's groups: literals on the sort
+    name by the term's value, `Eq`/`Exists`/positive `NotEq` by posting
+    membership (a posting probed for an eighth of its size is read into
+    memory once), other literals on the row. It stops when `offset + limit`
+    matches are in order. Charged by the existing classes at their prices
+    (`docs/metering.md`, "Sorted reads").
+  - `MerkleMap::prefix_rev` (`arkiv-db-trie`): lazy iteration in descending
+    key order over the keys with one prefix, which the descending walk uses;
+    tested against a `BTreeMap` model in memory, from a store and through a
+    cache that misses half its nodes, at every prefix length.
+  - The node chooses per page (`plan_sort`) from the match count of the
+    up-front check, the attribute's existence posting size and the live
+    count: fetch-and-sort is estimated at a row read (16 index steps) and a
+    posting entry per match, the index walk at the records it passes,
+    `(offset + limit) × held / min(matches, held)`, plus a row read per
+    match outside the index (and per match when some entity lacks the
+    attribute and a group has no positive literal, since the row map then
+    drives the search for them). The walk is taken when it is cheaper and
+    allowed four times its estimated units plus 20,000; past that it is
+    charged what it spent and fetch-and-sort answers with the rest. A sort
+    that fetch-and-sort would refuse up front is tried by the index walk
+    when its estimate is within reach, and refused with the same message
+    otherwise. Small match sets, queries beyond the read bounds (the scan
+    fallback) and cursors are unchanged; offsets, `select.count`, `atBlock`
+    and the 8 MiB cap behave and answer as before.
+  - On a synthetic state of 100,000 entities (memory store, 8 MiB node
+    cache; `measure_sorted_pages`, an ignored test), a page of 20 keys
+    sorted by a timestamp every entity holds, descending (ascending is
+    within a few percent): a filter of 2% loads 720 nodes instead of
+    13,830 (68,870 units instead of 150,500), of 20% 684 instead of
+    140,287 (19,750 units instead of 1,415,330), two literals (2.5%) 3,790
+    instead of 32,661, no filter 444 instead of 107,007 (16,457 units
+    instead of 7,016,277); a filter of 0.05% keeps fetch-and-sort (615
+    nodes, 628 with the choice's counts). Sorted by an attribute that 1% of
+    the entities lack (a third of those hold it unindexed), the filter of
+    20% loads 40,662 nodes instead of 140,287 (most of them checks against
+    the existence posting); with no filter, finding the 1% walks every row,
+    so fetch-and-sort is kept.
+  - Tests compare both paths with each other and with fetch-and-sort on
+    deterministic pseudo-random data and queries: both directions, ties,
+    missing and unindexed values, values of another type, every sortable
+    tag, system attributes, windows around the end of the values and of
+    the matches, an older `atBlock` after patches and deletes, and small
+    budgets (each path answers the page or refuses it as `limits`).
+
 - State object reads cost less CPU. Measured on a synthetic 10.8 GB redb
   store and through the engine (`bench_object_reads`, results in
   [redb experiment](docs/redb-experiment.md#object-read-cost)), keccak256

@@ -8,7 +8,7 @@ use crate::{
     meter::{Budget, Meter, OperationClass, Outcome, PriceSchedule, ReceiptKind, Rejection},
     namespace::{NamespaceDescriptor, NamespaceId},
     nodes::{Fault, NamespaceLoaders, Nodes},
-    query::{Cursor, CursorContext, Projection, Query, QueryPage},
+    query::{Cursor, CursorContext, Projection, Query, QueryPage, SortKey},
     record::{CellName, Limits, RecordId, RecordKey, Row, TypeTag, Value},
     typed::{self, Evaluation},
 };
@@ -231,6 +231,50 @@ impl View<'_> {
                 loaders,
                 query,
                 Evaluation::of(budget),
+                meter,
+            )
+        })
+    }
+
+    /// The `[offset, offset + limit)` window of `query`'s matches in
+    /// `sort`'s order, read from the sort attribute's index (see
+    /// `typed::sorted`). The query and projection are admitted as a
+    /// query's; a sort type that is not indexable and a zero `limit` are
+    /// refused. The window is bounded by the budget, which every ordered
+    /// match and emitted row is charged to, not by the page limit.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sorted(
+        &self,
+        namespace: NamespaceId,
+        query: &Query,
+        sort: &SortKey,
+        projection: &Projection,
+        offset: usize,
+        limit: usize,
+        budget: Budget,
+    ) -> Result<ReadResult<Vec<Row>>, StorageError> {
+        let admission = query_admission(self.limits, budget);
+        let admitted = typed::validate_query(&admission, query, limit.min(1))
+            .and_then(|()| typed::validate_projection(self.limits, projection))
+            .and_then(|()| {
+                if sort.tag.is_indexable() {
+                    Ok(())
+                } else {
+                    Err(crate::QueryFault::NotIndexable)
+                }
+            });
+        if let Err(fault) = admitted {
+            return self.refuse(budget, Rejection::InvalidQuery(fault));
+        }
+        self.read(namespace, budget, |existing, loaders, meter| {
+            typed::sorted(
+                &existing.typed,
+                loaders,
+                query,
+                sort,
+                projection,
+                offset,
+                limit,
                 meter,
             )
         })

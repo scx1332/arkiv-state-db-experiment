@@ -292,3 +292,246 @@ where
         }
     }
 }
+
+/// A lazy iterator over the entries of a [`MerkleMap`](crate::MerkleMap)
+/// whose encoded keys start with one byte string, in *descending* encoded
+/// key order, from [`prefix_rev`](crate::MerkleMap::prefix_rev).
+///
+/// Like [`Range`] it owns the nodes it walks, borrows only the loader,
+/// visits nodes (and loads stored ones and value objects) only as entries
+/// are requested, and ends after an error. The first step descends along
+/// the prefix to the subtree that holds it; every later step walks that
+/// subtree right to left: a branch's children from the last slot down, a
+/// bucket's entries from the last down. [`probe`](Self::probe) counts the
+/// visits as [`Range`] does: each node once as the walk reaches it, and
+/// each value held by hash that it yields.
+pub struct RevRange<'l, K, V, L: ?Sized> {
+    loader: &'l L,
+    /// The root, until the first step.
+    start: Option<Link<V>>,
+    /// The prefix, in nibbles.
+    prefix: Vec<u8>,
+    /// What is left to walk, the next item on top.
+    stack: Vec<Back<V>>,
+    /// The key length bound in nibbles.
+    max_nibbles: usize,
+    probe: Probe,
+    done: bool,
+    key: PhantomData<fn() -> K>,
+}
+
+/// One pending part of a reverse walk.
+enum Back<V> {
+    /// A node not visited yet, its role and the nibble path to it.
+    Link(Link<V>, Role, Vec<u8>),
+    /// A visited branch, its path and the slots below `next` still to
+    /// visit, the last first.
+    Branch(Arc<NodeBox<V>>, Vec<u8>, usize),
+    /// A visited bucket, the path to its entries (its shared part
+    /// included) and the entries below `next` still to yield, the last
+    /// first.
+    Bucket(Arc<NodeBox<V>>, Vec<u8>, usize),
+}
+
+impl<K, V, L: ?Sized> fmt::Debug for RevRange<'_, K, V, L> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RevRange")
+            .field("probe", &self.probe)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> RevRange<'l, K, V, L> {
+    pub(crate) fn new(root: Link<V>, prefix: Vec<u8>, loader: &'l L) -> Self {
+        Self {
+            loader,
+            start: Some(root),
+            prefix,
+            stack: Vec::new(),
+            max_nibbles: max_nibbles::<K>(),
+            probe: Probe::new(),
+            done: false,
+            key: PhantomData,
+        }
+    }
+
+    /// The nodes visited and loads made so far, the descent included.
+    pub const fn probe(&self) -> Probe {
+        self.probe
+    }
+
+    /// Descends along the prefix to the highest node whose subtree holds
+    /// every key that starts with it (a bucket may hold others too, which
+    /// the walk skips), leaving it on the stack; nothing when no key can.
+    fn seek(&mut self, root: Link<V>) -> Result<(), L::Error> {
+        let mut link = root;
+        let mut role = Role::Root;
+        let mut path = Vec::new();
+        loop {
+            let Some(node) = resolve(&link, role, self.loader, &mut self.probe)? else {
+                return Ok(());
+            };
+            let depth = path.len();
+            let rest = &self.prefix[depth.min(self.prefix.len())..];
+            match &node.node {
+                Node::Bucket { shared, entries } => {
+                    check_bucket(depth, self.max_nibbles, shared, entries)?;
+                    let count = entries.len();
+                    path.extend_from_slice(shared);
+                    self.stack.push(Back::Bucket(node, path, count));
+                    return Ok(());
+                }
+                Node::Extension {
+                    path: segment,
+                    child,
+                } => {
+                    check_inner_end(depth + segment.len(), self.max_nibbles)?;
+                    let common = segment.len().min(rest.len());
+                    if segment[..common] != rest[..common] {
+                        return Ok(());
+                    }
+                    path.extend_from_slice(segment);
+                    link = child.clone();
+                    role = Role::ExtensionChild;
+                }
+                Node::Branch { children, .. } => {
+                    check_inner_end(depth, self.max_nibbles)?;
+                    let Some(&nibble) = rest.first() else {
+                        self.stack.push(Back::Branch(node, path, 16));
+                        return Ok(());
+                    };
+                    path.push(nibble);
+                    link = children[usize::from(nibble)].clone();
+                    role = Role::Child;
+                }
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<(K, V)>, L::Error> {
+        if let Some(root) = self.start.take() {
+            self.seek(root)?;
+        }
+        loop {
+            let Some(top) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            match top {
+                Back::Bucket(bucket, path, next) => {
+                    let Node::Bucket { entries, .. } = &bucket.node else {
+                        return Err(
+                            TrieError::inconsistent("iterator cursor is not a bucket").into()
+                        );
+                    };
+                    if *next == 0 {
+                        self.stack.pop();
+                        continue;
+                    }
+                    *next -= 1;
+                    let entry = &entries[*next];
+                    let full = path.len() + entry.rest.len();
+                    // A bucket reached by the descent may hold keys beside
+                    // the prefix; they are skipped without reading values.
+                    let starts = self.prefix.iter().enumerate().all(|(at, nibble)| {
+                        at < full
+                            && *nibble
+                                == if at < path.len() {
+                                    path[at]
+                                } else {
+                                    entry.rest[at - path.len()]
+                                }
+                    });
+                    if !starts {
+                        continue;
+                    }
+                    let mut nibbles = Vec::with_capacity(full);
+                    nibbles.extend_from_slice(path);
+                    nibbles.extend_from_slice(&entry.rest);
+                    let key = K::decode(&nibbles::pack(&nibbles))
+                        .map_err(|error| TrieError::Key { error })?;
+                    let value = read_value(&entry.value, self.loader, &mut self.probe)?;
+                    return Ok(Some((key, value)));
+                }
+                Back::Branch(branch, path, next) => {
+                    let Node::Branch { children, .. } = &branch.node else {
+                        return Err(
+                            TrieError::inconsistent("iterator frame is not a branch").into()
+                        );
+                    };
+                    match (0..*next).rev().find(|slot| !children[*slot].is_empty()) {
+                        Some(slot) => {
+                            *next = slot;
+                            let mut child_path = path.clone();
+                            child_path.push(slot as u8);
+                            let child = children[slot].clone();
+                            self.stack.push(Back::Link(child, Role::Child, child_path));
+                        }
+                        None => {
+                            self.stack.pop();
+                        }
+                    }
+                }
+                Back::Link(..) => {
+                    let Some(Back::Link(link, role, mut path)) = self.stack.pop() else {
+                        unreachable!("the top is a link");
+                    };
+                    let Some(node) = resolve(&link, role, self.loader, &mut self.probe)? else {
+                        continue;
+                    };
+                    let depth = path.len();
+                    match &node.node {
+                        Node::Bucket { shared, entries } => {
+                            check_bucket(depth, self.max_nibbles, shared, entries)?;
+                            let count = entries.len();
+                            path.extend_from_slice(shared);
+                            self.stack.push(Back::Bucket(node, path, count));
+                        }
+                        Node::Extension {
+                            path: segment,
+                            child,
+                        } => {
+                            check_inner_end(depth + segment.len(), self.max_nibbles)?;
+                            path.extend_from_slice(segment);
+                            let child = child.clone();
+                            self.stack
+                                .push(Back::Link(child, Role::ExtensionChild, path));
+                        }
+                        Node::Branch { .. } => {
+                            check_inner_end(depth, self.max_nibbles)?;
+                            self.stack.push(Back::Branch(node, path, 16));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<K, V, L> Iterator for RevRange<'_, K, V, L>
+where
+    K: TrieKey,
+    V: TrieValue,
+    L: NodeLoader<V> + ?Sized,
+{
+    type Item = Result<(K, V), L::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.step() {
+            Ok(Some(entry)) => Some(Ok(entry)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(error) => {
+                self.done = true;
+                self.stack.clear();
+                Some(Err(error))
+            }
+        }
+    }
+}

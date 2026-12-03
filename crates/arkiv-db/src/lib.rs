@@ -103,7 +103,9 @@ pub use namespace::{NamespaceDescriptor, NamespaceId, NamespaceName, OwnerId, Re
 pub use posting::{
     BITMAP_BYTES, BITMAP_MIN_IDS, CHUNK_IDS, POSTING_CHUNK_BITS, POSTING_DIRECT_MAX,
 };
-pub use query::{CellSelect, Cursor, Literal, Projection, Query, QueryFault, QueryPage, Term};
+pub use query::{
+    CellSelect, Cursor, Literal, Projection, Query, QueryFault, QueryPage, SortKey, Term,
+};
 pub use record::{
     ArgumentFault, Cell, CellKind, CellName, Float32, Float64, Limits, NameFault, RecordId,
     RecordKey, Row, TypeTag, Value,

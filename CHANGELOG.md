@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.2.0-alpha.2 — 2026-12-03
+
+The read path. **A drop-in upgrade from 0.2.0-alpha.1**: state layout 3,
+the block, transaction, snapshot and genesis formats and the node protocol
+are unchanged. A node of this version opens a 0.2.0-alpha.1 run directory
+as it is and continues it, nodes of the two versions follow each other,
+and 0.2.0-alpha.1 opens the directory again (`scripts/upgrade-smoke.py`
+against the 0.2.0-alpha.1 binary). Nothing is rebuilt and no chain gets a
+new genesis hash. What an operator notices:
+
+- Memory: the state's decoded-node cache defaults to 2 GiB (was 8 MiB), so
+  a node under read load on a large state grows by about 5 to 6 GiB of
+  resident memory. `--state-node-cache-mib` sets another size; the rule for
+  memory-restricted setups is in the first entry below.
+- Reads are no longer refused at 25 million read units; a read ends after
+  15 s instead (`--read-deadline-secs`, was 30). `--read-budget-units
+  25000000` restores the former budget.
+- `ARKIV_STATE_NODE_CACHE_MIB` or `ARKIV_STATE_PAGE_CACHE_MIB` out of range
+  or not a number refuses the start.
+
+On the 16.8-million-entity Kenobi follower, under the same read load and
+with 8 MiB caches, the CPU per read fell from 131 ms to 8.4 ms and the
+reads left unanswered from 805 to none; one client gets 133 reads per
+second instead of 17 ([read study](docs/read-study.md)).
+
 - **The state's cache sizes are node options**: `--state-node-cache-mib N`
   (the decoded-node cache, default 2048, N*2048 entries) and
   `--state-page-cache-mib N` (redb's page cache of `node.redb`, default 8),
@@ -449,9 +474,10 @@
   are attributed to.
 - Measurement switches for the read study (environment, not flags):
   `ARKIV_STATE_NODE_CACHE_MIB` and `ARKIV_STATE_PAGE_CACHE_MIB` resize the
-  state's decoded-node cache and redb page cache (8 MiB each by default) on
-  a producer or full node, which now logs the sizes it runs with
-  (`state_caches`).
+  state's decoded-node cache and redb page cache on a producer or full
+  node, which now logs the sizes it runs with (`state_caches`). The
+  entries above give the defaults of this release and the flags that set
+  the same sizes.
 
 - Conformance kit: the external harness (`golem-db-conformance-testing`) is
   retired. Upstream moved its conformance tests into golem-db and the

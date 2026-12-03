@@ -550,10 +550,11 @@ In the order of what the measurements say each costs on the new build.
    still charged and traced, and the read deadline, lowered to 15 s, is the
    one bound of a read. `--read-budget-units N` sets a budget again
    (`25000000` restores the former one); plans are sized by 25 million units
-   either way (`CHANGELOG.md`, Unreleased).
+   either way (`CHANGELOG.md`, 0.2.0-alpha.2).
 4. **A release.** The read-path changes need no migration and no new state
    layout: `0.2.0-alpha.1` state is read as it is, and the answers are the
-   same (the differential check). They are on `main`, not in a release.
+   same (the differential check). Released as 0.2.0-alpha.2 on 2026-12-03,
+   a drop-in upgrade.
 5. **Format changes** (items 4 and 5 above): subtree counts in the term
    map and object placement would each need a new layout version and a
    rebuilt state, as layout 3 did.

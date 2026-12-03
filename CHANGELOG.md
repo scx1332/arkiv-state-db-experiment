@@ -2,6 +2,98 @@
 
 ## Unreleased
 
+- Counts of conjunctions and the matches outside a sorted read's index are
+  computed by set operations on postings, container by container, instead
+  of id by id, with the same answers. A planned count of two large
+  postings stepped the smaller one id by id and sought each id in the other
+  (`name = str AND compilerversion = str` loaded 159,599 nodes and charged
+  10.3 million units on average on the 16.8-million-entity follower, 27%
+  of the requests refused for the 25-million-unit read budget), and a
+  sorted read looked every match up in the attribute's existence posting,
+  so `arkiv.schema = str('sourcify.v4.contract') ORDER BY verifiedat:u64
+  DESC` (9.27 million matches, the 20 newest wanted) was refused.
+  - `typed::sets` (`arkiv-db`): the ids of a driving posting that some
+    postings hold and others do not, chunk by chunk: the driver's directory
+    is walked in chunk order and each chunk's container is combined with
+    the same chunk of every other posting (a directory lookup; a direct
+    posting's ids in that chunk as a list): two bitmaps word by word, a list
+    and a bitmap by testing each list entry, two lists by searching the
+    shorter's entries in the longer. A kept posting is sought at the chunk:
+    none left ends the operation, a later chunk skips this one and, more
+    than one chunk ahead, repositions the driver there; a chunk whose
+    result empties skips the rest. `Container::to_lows`
+    and `Lows` (`posting.rs`) hold a chunk's running result. Counts take
+    each chunk's size; the sorted read yields its ids in order.
+  - Planned counts use it for a group whose plan is a driving posting of
+    more than seven ids, followers and absent postings and no row probe
+    (every literal `Eq` or `Exists` of either polarity, or a positive
+    `NotEq`), when sizes alone do not decide the count. A group with a
+    direct driver, a range, a prefix or a negated `NotEq`, a group with no
+    positive literal, and overlapping groups keep the stream.
+  - Sorted reads enumerate such a group of the query with `NOT Exists(name,
+    tag)` added the same way (`Evaluation::PlannedSets`), the existence
+    posting one of its absent postings; each match's row is still read to
+    tell a field from a missing value. Other groups, and the size shortcut
+    when every live record holds the attribute, are unchanged.
+  - Charges (`docs/metering.md`, "Set operations"): `PostingEntry` 1 per
+    driver chunk, `RecordProbe` 1 per seek or lookup of another posting's
+    chunk and per repositioning of the driver, and `PostingEntry` 1 per list entry or bitmap word a comparison
+    examines (256 for two bitmaps), less one per looked-up container, so a
+    chunk of one id costs what the stream charged for it. Two full postings
+    over the follower's 1,027 chunks are 2.64 million units, three about
+    5.3 million; two postings never exceed about 10.5 million (at most
+    1,024 charged steps per chunk: a list holds at most 1,023 ids).
+  - The node's sort choice (`walk_estimate`) estimates the matches outside
+    the index from chunks when postings decide every group: per posting a
+    lookup per chunk of ids (`live / 16,384`) and at most a bitmap's words
+    per chunk, instead of a lookup per match. On the follower's shape (a
+    schema of 55% of the records, every one holding the attribute)
+    fetch-and-sort is refused up front and the walk, estimated at 47 million
+    units instead of 227 million, is now within four budgets and tried; its
+    matches outside the index cost about 2.6 million units.
+  - The read trace has a `sort` member: `fetch`, `index` or `fallback` for
+    an `ORDER BY` page, `null` otherwise (`docs/read-trace.md`).
+  - On a synthetic state of 100,000 entities (memory store, 8 MiB node
+    cache; `measure_set_operations` and `measure_sorted_pages`, ignored
+    tests; units charged to the read budget and node loads per request,
+    before and after):
+
+    | request | units before | units after | node loads before | node loads after |
+    |---|---:|---:|---:|---:|
+    | count: two large postings (11% and 36% of the records) | 207,100 | 17,670 | 20,328 | 35 |
+    | count: large and small (2 matches) | 580 | 540 | 40 | 32 |
+    | count: three literals | 248,380 | 33,950 | 30,047 | 52 |
+    | count: with a negation (`NOT match = str('partial')`) | 218,020 | 17,670 | 21,783 | 35 |
+    | count: `name = str('Token') AND compilerversion = str('large')` | 116,810 | 56,460 | 6,985 | 38 |
+    | sorted, 20% filter, attribute missing on 1%, DESC | 419,250 | 37,820 | 40,662 | 680 |
+    | sorted, 20% filter, attribute missing on 1%, ASC | 420,668 | 39,238 | 40,763 | 781 |
+    | sorted, schema-wide filter (55%), 45% of all records lack it, DESC | 1,117,051 | 37,051 | 110,996 | 518 |
+
+    (The "two literals" sorted page keeps its units and loads 2,674 nodes
+    instead of 3,790: the choice's uncharged count probe is a set
+    operation now.) Counts with a list driver against a bitmap gain least,
+    about half the units, since each list entry is still examined. With
+    1,000,000 entities (`SETS_MEASURE_ENTITIES`, 62 chunks of ids): two
+    large postings 2,105,390 units and 206,812 node loads before, 157,720
+    and 200 after; three literals 2,515,930 and 304,040 before, 314,270 and
+    327 after; `name` and version 911,050 and 96,941 before, 551,790 and
+    203 after; the schema-wide sorted page 11,026,809 and 1,102,008 before,
+    171,989 and 664 after.
+  - Tests: set operations against a `BTreeSet` model (direct, list and
+    bitmap containers in every combination, chunk edges, empty results, up
+    to four other postings of either polarity, in memory and from a store,
+    every smaller budget refused, an interrupt between chunks, a kept
+    posting that skips chunks and ends early); counts and
+    sorted pages by set operations against the stream with them switched
+    off and against the written evaluation (random conjunctions and unions,
+    groups that keep the stream, an older height after patches and
+    deletes, sort cells held as fields, of another type or not at all,
+    both directions, small budgets answering exactly or refusing); on that
+    data no count or page charged more than the stream. A node test checks
+    the follower's shape: the estimate within reach at 9.27 of 16.83
+    million, and on 1,200 entities a budget that refuses fetch-and-sort
+    answering by the index walk.
+
 - `arkiv_query` pages with `ORDER BY name:type [ASC|DESC]` can be read from
   the sort attribute's index instead of by fetch-and-sort, with the same
   answers. Fetch-and-sort read the row of every match, so its cost grew with

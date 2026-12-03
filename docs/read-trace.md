@@ -68,9 +68,10 @@ restart (`maps` cut to one map, `events` and `io` to their first entries):
  "eventsDropped":0,"ioDropped":0}
 ```
 
-That line predates three changes: `arkiv_getEntity` now reads by key, so the
+That line predates four changes: `arkiv_getEntity` now reads by key, so the
 same read loads `keys` and `rows` objects and no `terms`; pinning the head
-reads no record; and `store` has `objectTransactions` (1 for this read).
+reads no record; `store` has `objectTransactions` (1 for this read); and
+`sort` follows `units` (`null` for this read).
 
 Every line has every member below; a value that does not apply is `null`.
 Times are milliseconds with three decimals (`ms`, `queueMs`, `lockMs`,
@@ -93,6 +94,7 @@ of an event).
 | `height` | The height of the snapshot the read pinned; `null` if it pinned none (refused before). |
 | `result` | What the answer held, `null` if refused. `arkiv_query`: `entities` (rows on the page), `count` (when `select.count` asked for it), `cursor` (whether a next page exists), `bytes`. `arkiv_getEntity`: `entities` (0 or 1), `bytes`. `arkiv_getEntityCount`: `count`, `bytes`. REST: `bytes`. `bytes` is the JSON size of the response (for JSON-RPC, with its envelope). |
 | `units` | Metered read units of the receipts the read was charged, summed: the evaluation, an affordability count probe, and the partial receipt of a read refused for its budget. `null` if no receipt was issued. |
+| `sort` | How an `arkiv_query` page with `ORDER BY` was read, the last walk it started: `fetch` (fetch-and-sort), `index` (from the sort attribute's index) or `fallback` (fetch-and-sort after an index walk spent its allowance). `null` for every other read and for a sort refused before either walk. |
 
 `request` by label:
 

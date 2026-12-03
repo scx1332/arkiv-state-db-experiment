@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod planner;
+mod sets;
 mod sorted;
 
 pub(crate) use sorted::sorted;
@@ -52,6 +53,10 @@ pub(crate) enum Evaluation {
     /// By estimated cost (see [`planner`]): the same rows, order, cursors
     /// and counts under different charges. Local reads only.
     Planned,
+    /// Planned, with every group whose postings decide it enumerated chunk
+    /// by chunk ([`sets`]): the matches of a sorted read outside the sort's
+    /// index. Never chosen by a budget.
+    PlannedSets,
 }
 
 impl Evaluation {
@@ -834,6 +839,9 @@ enum Source<'a> {
     /// A planned group's driving posting, which its leapfrog may move
     /// forward (see [`planner`]).
     Cursor(PostingCursor<'a>),
+    /// A planned group's matches by chunk-wise set operations over its
+    /// postings ([`sets`]), charged per chunk.
+    Sets(sets::SetIds<'a>),
     /// Nothing to yield.
     Empty,
 }
@@ -869,6 +877,7 @@ impl Source<'_> {
                 Ok(Some((id, Some(row))))
             }
             Self::Cursor(cursor) => Ok(cursor.step(meter)?.map(|id| (id, None))),
+            Self::Sets(ids) => Ok(ids.next(meter)?.map(|id| (id, None))),
             Self::Empty => Ok(None),
         }
     }
@@ -898,6 +907,7 @@ impl Source<'_> {
             }
             Self::Rows(range) => meter.note_record_nodes(range.probe().nodes),
             Self::Cursor(cursor) => cursor.note_physical(meter),
+            Self::Sets(ids) => ids.note_physical(meter),
             Self::Empty => {}
         }
     }
@@ -1186,7 +1196,10 @@ impl<'a, 'q> GroupStream<'a, 'q> {
     ) -> Result<Self, Fault> {
         match evaluation {
             Evaluation::Written => Self::open(state, loaders, group, from, meter),
-            Evaluation::Planned => planner::open_group(state, loaders, group, from, meter),
+            Evaluation::Planned => planner::open_group(state, loaders, group, from, false, meter),
+            Evaluation::PlannedSets => {
+                planner::open_group(state, loaders, group, from, true, meter)
+            }
         }
     }
 
@@ -1468,7 +1481,9 @@ pub(crate) fn count<'a>(
 ) -> Result<u64, Fault> {
     match evaluation {
         Evaluation::Written => enumerate(state, loaders, query, evaluation, meter),
-        Evaluation::Planned => planner::count(state, loaders, query, meter),
+        Evaluation::Planned | Evaluation::PlannedSets => {
+            planner::count(state, loaders, query, meter)
+        }
     }
 }
 

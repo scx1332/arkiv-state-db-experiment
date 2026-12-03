@@ -287,6 +287,180 @@ impl Container {
     }
 }
 
+/// The 64-bit words of a bitmap container: 256.
+pub(crate) const BITMAP_WORDS: usize = BITMAP_BYTES / 8;
+
+impl Container {
+    /// Word `index` of a bitmap: low parts `64 · index` to `64 · index + 63`,
+    /// the lowest at the most significant bit.
+    fn word(&self, index: usize) -> u64 {
+        let bytes = &self.bytes[8 * index..8 * index + 8];
+        u64::from_be_bytes(bytes.try_into().expect("eight bytes"))
+    }
+
+    /// The low parts of a list, ascending.
+    fn list(&self) -> impl Iterator<Item = u16> + '_ {
+        self.bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+    }
+
+    /// The low parts as a [`Lows`], a list or a bitmap as stored.
+    pub(crate) fn to_lows(&self) -> Lows {
+        if self.is_bitmap() {
+            Lows::Bits(Box::new(std::array::from_fn(|index| self.word(index))))
+        } else {
+            Lows::List(self.list().collect())
+        }
+    }
+}
+
+/// The low parts of one chunk's ids as a chunk-wise set operation holds its
+/// running result: a strictly ascending list, or a bitmap of
+/// [`BITMAP_WORDS`] words (the layout of a bitmap container read as
+/// big-endian words). Either form may hold any number of ids, none
+/// included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lows {
+    List(Vec<u16>),
+    Bits(Box<[u64; BITMAP_WORDS]>),
+}
+
+impl Lows {
+    /// The number of ids.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::List(lows) => lows.len(),
+            Self::Bits(words) => words.iter().map(|word| word.count_ones() as usize).sum(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::List(lows) => lows.is_empty(),
+            Self::Bits(words) => words.iter().all(|word| *word == 0),
+        }
+    }
+
+    /// What combining with `container` examines, the unit of its charge:
+    /// both bitmaps, their [`BITMAP_WORDS`] words; a list and a bitmap, the
+    /// list's entries (each tested against the bitmap); two lists, the
+    /// shorter one's entries (each searched in the longer).
+    pub(crate) fn examined(&self, container: &Container) -> u64 {
+        let examined = match (self, container.is_bitmap()) {
+            (Self::Bits(_), true) => BITMAP_WORDS,
+            (Self::Bits(_), false) => container.len(),
+            (Self::List(lows), true) => lows.len(),
+            (Self::List(lows), false) => lows.len().min(container.len()),
+        };
+        examined as u64
+    }
+
+    /// Keeps the ids `container` holds (`keep`) or does not hold.
+    pub(crate) fn combine(&mut self, container: &Container, keep: bool) {
+        match self {
+            Self::List(lows) if container.is_bitmap() || lows.len() <= container.len() => {
+                lows.retain(|low| container.contains(*low) == keep);
+            }
+            Self::List(lows) => {
+                // The container's list is the shorter: search each of its
+                // entries in ours.
+                let found: Vec<usize> = container
+                    .list()
+                    .filter_map(|low| lows.binary_search(&low).ok())
+                    .collect();
+                if keep {
+                    *lows = found.into_iter().map(|index| lows[index]).collect();
+                } else {
+                    let mut drop = found.into_iter().peekable();
+                    let mut index = 0;
+                    lows.retain(|_| {
+                        let dropped = drop.next_if_eq(&index).is_some();
+                        index += 1;
+                        !dropped
+                    });
+                }
+            }
+            Self::Bits(words) if container.is_bitmap() => {
+                for (index, word) in words.iter_mut().enumerate() {
+                    let other = container.word(index);
+                    *word &= if keep { other } else { !other };
+                }
+            }
+            Self::Bits(words) => {
+                let held = |words: &[u64; BITMAP_WORDS], low: u16| {
+                    words[usize::from(low >> 6)] & (1 << (63 - (low & 63))) != 0
+                };
+                if keep {
+                    *self = Self::List(container.list().filter(|low| held(words, *low)).collect());
+                } else {
+                    for low in container.list() {
+                        words[usize::from(low >> 6)] &= !(1 << (63 - (low & 63)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the ids below `low`.
+    pub(crate) fn drop_below(&mut self, low: u16) {
+        match self {
+            Self::List(lows) => lows.retain(|held| *held >= low),
+            Self::Bits(words) => {
+                let word = usize::from(low >> 6);
+                words[..word].fill(0);
+                if let Some(first) = words.get_mut(word) {
+                    *first &= u64::MAX >> (low & 63);
+                }
+            }
+        }
+    }
+
+    /// The low parts, ascending.
+    pub(crate) fn iter(&self) -> LowsIter<'_> {
+        LowsIter {
+            lows: self,
+            index: 0,
+            word: match self {
+                Self::List(_) => 0,
+                Self::Bits(words) => words[0],
+            },
+        }
+    }
+}
+
+/// The low parts of a [`Lows`], ascending.
+pub(crate) struct LowsIter<'l> {
+    lows: &'l Lows,
+    /// The list position, or the bitmap word being read.
+    index: usize,
+    /// The bitmap word's bits not yet yielded.
+    word: u64,
+}
+
+impl Iterator for LowsIter<'_> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        match self.lows {
+            Lows::List(lows) => {
+                let low = lows.get(self.index).copied();
+                self.index += 1;
+                low
+            }
+            Lows::Bits(words) => loop {
+                if self.word != 0 {
+                    let bit = self.word.leading_zeros();
+                    self.word &= !(1 << (63 - bit));
+                    return Some((self.index as u16) << 6 | bit as u16);
+                }
+                self.index += 1;
+                self.word = *words.get(self.index)?;
+            },
+        }
+    }
+}
+
 impl TrieValue for Container {
     fn encode(&self) -> Vec<u8> {
         self.bytes.to_vec()

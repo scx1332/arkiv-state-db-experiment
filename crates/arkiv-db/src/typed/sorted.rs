@@ -13,9 +13,15 @@
 //!
 //! 1. *Outside the index*: the matches of the query that do not hold that
 //!    attribute, the matches of each group with `NOT Exists(name, tag)`
-//!    added, enumerated by planned evaluation in id order. Each one's row is
-//!    read (`RecordProbe` 1): one holding a *field* `name` of type `tag`
-//!    sorts by its value like any other; the rest have no value. When the
+//!    added, enumerated in id order. A group that postings decide (every
+//!    literal `Eq` or `Exists` of either polarity or a positive `NotEq`,
+//!    its smallest positive posting more than seven ids) is the chunk-wise
+//!    difference of its postings' intersection and the existence posting
+//!    ([`super::sets`], charged per chunk and container); any other group
+//!    is enumerated by planned evaluation, which checks each candidate
+//!    against the existence posting. Each match's row is read
+//!    (`RecordProbe` 1): one holding a *field* `name` of type `tag` sorts
+//!    by its value like any other; the rest have no value. When the
 //!    existence posting holds every live record the planner empties every
 //!    group from that size (its `QueryGroup` and term lookups only), so no
 //!    record is read.
@@ -314,7 +320,7 @@ pub(crate) fn sorted<'a>(
         loaders,
         &outside,
         None,
-        Evaluation::Planned,
+        Evaluation::PlannedSets,
         meter,
         |evaluator, meter| {
             while let Some(id) = evaluator.peek() {

@@ -279,8 +279,44 @@ the `typed::planner` module documentation):
 4. `count`: pairwise disjoint groups (by the rule of step 1 on their union)
    are summed; a group left with its driver alone is its posting size, its
    run's summed matches or the live row count, less absent postings that are
-   pairwise disjoint and inside the driver; any other group, and overlapping
+   pairwise disjoint and inside the driver; a group that postings decide
+   (its driver a posting of more than seven ids, no row probe left) is
+   counted by set operations (below); any other group, and overlapping
    groups, are enumerated as in step 3 without row charges.
+
+**Set operations.** A group that postings decide is combined chunk by chunk
+instead of id by id (`typed::sets`): the driver's directory is walked in
+chunk order, and each chunk's container is intersected with the same
+chunk of each follower (smallest first) and then less that of each absent
+posting (largest first). A follower is sought at the chunk: with no chunk
+from there on it ends the operation; with a later one it skips the chunk
+and, when that one is more than one chunk ahead, the driver repositions
+there. An absent posting is looked up and without the chunk changes
+nothing; a direct absent posting contributes its ids in the chunk as a
+list. A chunk whose result empties skips its remaining postings. The
+charges, each before the work it covers:
+
+- `PostingEntry` 1 per chunk of the driver, after the directory step that
+  reveals it;
+- `RecordProbe` 1 per seek or lookup of another chunked posting's chunk,
+  and 1 per repositioning of the driver;
+- `PostingEntry` per comparison, one per list entry or bitmap word it
+  examines: two bitmaps 256 (their words), a list and a bitmap the list's
+  entries (each tested), two lists the shorter one's entries (each searched
+  in the longer); one less when the container came from a lookup, whose
+  `RecordProbe` covers its first entry.
+
+A driver chunk of one id therefore costs what the stream charges for that
+id (its entry and one repositioning per follower; an absent posting's probe
+becomes one examined entry), and any chunk at most 1 for the driver plus
+1,023 per other posting (a list holds at most 1,023 ids), or 1 + 256 per
+other posting when all are bitmaps: two postings of full bitmaps over the
+1,027 chunks of 16.8 million ids charge 264,000 entries and lookups (2.64
+million units on the GLM schedule, about a tenth of the node's read
+budget), three about 5.3 million, and two postings of any shape at most
+about 10.5 million. A count emits no id; the matches outside a sorted
+read's index (below) are yielded from each chunk's result in id order, and
+each is then charged as that read charges it.
 
 **Re-planning a page group.** A run stopped at 65,536 terms becomes row
 probes: the group's other source drives it, or the row map, and every
@@ -351,12 +387,14 @@ window is bounded by the budget, not by `max_page`. After `DirectoryLookup`
 documentation):
 
 1. *Outside the index*: the query with `NOT Exists(name, tag)` added to
-   every group, evaluated as a planned walk (its `QueryGroup`, `TermSeek`,
-   `PostingEntry`, `RowVisit` and `RecordProbe` charges as above), and
-   `RecordProbe` 1 per match, whose row is read for a `name` field of type
-   `tag`. When the existence posting of `(name, tag)` holds every live
-   record, the planner empties every group from sizes: `QueryGroup` 1 and
-   `TermSeek` 1 per group, nothing per record.
+   every group, each group planned as above (`QueryGroup`, `TermSeek`); a
+   group that postings decide is enumerated by set operations (above), the
+   existence posting one of its absent postings, and any other as a
+   planned walk (its `PostingEntry`, `RowVisit` and `RecordProbe` charges
+   as above); then `RecordProbe` 1 per match, whose row is read for a
+   `name` field of type `tag`. When the existence posting of `(name, tag)`
+   holds every live record, the planner empties every group from sizes:
+   `QueryGroup` 1 and `TermSeek` 1 per group, nothing per record.
 2. *The groups' postings*: `TermSeek` 1 per posting a group tests (positive
    and negated `Eq`/`Exists`, a positive `NotEq`'s existence and value
    terms); a missing positive term rules its group out. Literals on `name`
@@ -404,9 +442,12 @@ fetch-and-sort at `matches × 17` steps (a posting entry and a row read of
 store) and the walk at its passed records (`(offset + limit) × held /
 min(matches, held)`) times two, plus the posting checks, plus 16 steps per
 record outside the index and per row a literal needs; when some live record
-lacks the attribute, finding the matches outside the index adds two steps
-per match, or 17 when a group has no positive literal (the row map drives
-it and every row is read). The walk is taken
+lacks the attribute, finding the matches outside the index adds, when
+postings decide every group, one step per posting and chunk of ids
+(`live / 16,384`, at most one per match) and 10 units for each of those and
+of the words or entries a chunk examines (at most 256, in all at most the
+matches); otherwise two steps per match, or 17 when a group has no positive
+literal (the row map drives it and every row is read). The walk is taken
 when it is the cheaper, with an allowance of four times its estimated units
 plus 20,000; a walk that spends it is charged what it spent and
 fetch-and-sort answers with what is left (refused up front, as below, when

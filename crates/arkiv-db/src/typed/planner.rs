@@ -115,8 +115,12 @@
 //! posting's entry count, the run's summed matches, or the live row count,
 //! less the sizes of its absent postings when they are pairwise disjoint and
 //! each inside the driver (the row map, or a value term of the driver's
-//! existence term). Every other group is enumerated with no row loaded
-//! unless a row probe needs it.
+//! existence term). A group that postings decide, its driver a posting of
+//! more than seven ids and no literal left to a row probe, is counted by
+//! chunk-wise set operations ([`super::sets`]): the driver's containers
+//! intersected with its followers' and less its absent postings', chunk by
+//! chunk, without materializing ids. Every other group, and overlapping
+//! groups, are enumerated with no row loaded unless a row probe needs it.
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -130,6 +134,7 @@ use arkiv_db_trie::Probe;
 use super::{
     Evaluation, GroupStream, PostingRange, Source, TypedState, ValueRun, enumerate, lookup, prime,
     range_tag,
+    sets::{SetIds, Sets},
 };
 use crate::{
     layout::{Posting, TermKey},
@@ -917,6 +922,48 @@ fn position_run<'a>(
     Ok(Source::Run { heads, postings })
 }
 
+/// Whether groups that postings decide are enumerated chunk by chunk
+/// ([`super::sets`]): always, except where the tests of this module switch
+/// it off on their thread to compare with the stream.
+#[cfg(not(test))]
+const fn sets_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn sets_enabled() -> bool {
+    tests::SETS.get()
+}
+
+/// Whether postings decide a plan's group, so that it is enumerated by
+/// chunk-wise set operations ([`into_sets`]): its driver is a chunked
+/// posting (more than seven ids) and no literal is left to a row probe.
+fn decided_by_postings(plan: &Plan<'_>) -> bool {
+    sets_enabled()
+        && plan.probes.is_empty()
+        && matches!(&plan.driver, Driver::Posting(found) if found.posting.directory().is_some())
+}
+
+/// The chunk-wise set operation of a plan that postings decide
+/// ([`decided_by_postings`]) from `from`: its followers are kept and its
+/// absent postings removed, in the plan's order.
+fn into_sets<'a>(plan: Plan<'_>, loaders: &'a NamespaceLoaders<'a>, from: RecordId) -> Sets<'a> {
+    let Driver::Posting(driver) = plan.driver else {
+        unreachable!("a plan that postings decide is driven by a posting")
+    };
+    let directory = driver
+        .posting
+        .directory()
+        .expect("a plan that postings decide is driven by a chunked posting");
+    let others = plan
+        .followers
+        .into_iter()
+        .map(|found| (found.posting, true))
+        .chain(plan.absent.into_iter().map(|found| (found.posting, false)))
+        .collect();
+    Sets::new(directory, others, &loaders.postings, from)
+}
+
 /// A planned group's stream positioned at `from`.
 fn stream<'a, 'q>(
     state: &TypedState,
@@ -969,12 +1016,14 @@ fn stream<'a, 'q>(
 
 /// Opens one group for planned evaluation after the cursor: `QueryGroup` 1,
 /// then the plan (see the module docs); a cursor past every id plans
-/// nothing.
+/// nothing. With `sets`, a group that postings decide yields its matches
+/// from chunk-wise set operations ([`super::sets`]) instead of its stream.
 pub(crate) fn open_group<'a, 'q>(
     state: &TypedState,
     loaders: &'a NamespaceLoaders<'a>,
     group: &'q [Literal],
     from: Option<RecordId>,
+    sets: bool,
     meter: &mut Meter<'_>,
 ) -> Result<GroupStream<'a, 'q>, Fault> {
     meter.charge(OperationClass::QueryGroup, 1)?;
@@ -982,6 +1031,10 @@ pub(crate) fn open_group<'a, 'q>(
         return Ok(GroupStream::written(Source::Empty, Vec::new()));
     };
     let plan = plan(state, loaders, group, Purpose::Page, from, false, meter)?;
+    if sets && decided_by_postings(&plan) {
+        let ids = SetIds::new(into_sets(plan, loaders, from));
+        return Ok(GroupStream::written(Source::Sets(ids), Vec::new()));
+    }
     let capped = plan.capped;
     let mut opened = stream(state, loaders, plan, from, meter)?;
     if capped && meter.long_run_terms() > walk_cap() {
@@ -1065,8 +1118,10 @@ pub(crate) fn count<'a>(
     Ok(total)
 }
 
-/// Counts one group's matches: from sizes when its plan decides them,
-/// otherwise by enumerating its stream from the first id.
+/// Counts one group's matches: from sizes when its plan decides them, by
+/// chunk-wise set operations when its postings do
+/// ([`decided_by_postings`]), otherwise by enumerating its stream from the
+/// first id.
 fn count_group<'a>(
     state: &TypedState,
     loaders: &'a NamespaceLoaders<'a>,
@@ -1078,6 +1133,12 @@ fn count_group<'a>(
     let plan = plan(state, loaders, group, Purpose::Count, first, false, meter)?;
     if let Some(count) = closed_count(&plan, state.rows.len()) {
         return Ok(count);
+    }
+    if decided_by_postings(&plan) {
+        let mut sets = into_sets(plan, loaders, first);
+        let outcome = sets.count(meter);
+        sets.note_physical(meter);
+        return outcome;
     }
     let mut stream = stream(state, loaders, plan, first, meter)?;
     let mut walk = || {
@@ -1117,6 +1178,9 @@ mod tests {
         /// [`REPLAN_MISSES`] as the planner sees it on this thread.
         pub(super) static REPLAN_MISSES: std::cell::Cell<u64> =
             const { std::cell::Cell::new(super::REPLAN_MISSES) };
+        /// Whether the planner uses chunk-wise set operations on this
+        /// thread ([`super::sets_enabled`]).
+        pub(super) static SETS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn at(chunk: u64, low: u64) -> RecordId {
@@ -1262,6 +1326,335 @@ mod tests {
             &loaders.postings,
             &ids[..7].iter().copied().collect(),
         );
+    }
+
+    mod set_counts {
+        //! Counts by chunk-wise set operations against counts by the stream
+        //! (the same planner with set operations switched off) and the
+        //! written evaluation: random conjunctions and unions over postings
+        //! of every form, groups that stay on the stream, an older height
+        //! after patches and deletes, and small budgets.
+
+        use std::ops::Bound;
+
+        use super::SETS;
+        use crate::{
+            Branch, Budget, Cell, CellName, Engine, Literal, NamespaceId, NamespaceName, OwnerId,
+            PriceSchedule, Projection, Query, RecordKey, Rejection, Snapshot, SortKey, Term,
+            TypeTag, Value, WriteOp,
+        };
+
+        fn ns() -> NamespaceId {
+            NamespaceId::from_ordinal(1).unwrap()
+        }
+
+        fn name(text: &str) -> CellName {
+            CellName::new(text).unwrap()
+        }
+
+        fn mix(n: u64) -> u64 {
+            let mut h = n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 29;
+            h.wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 7
+        }
+
+        /// Cells of record `n`: `a` on every record (three values, bitmap
+        /// chunks), `b` (four large values, forty of list size, many of a
+        /// few ids), `c` on four in five, `rare` on about one in 1,500,
+        /// `r` for ranges.
+        fn cells(n: u64, salt: u64) -> Vec<(CellName, Cell)> {
+            let h = mix(n ^ salt);
+            let b = match h % 10 {
+                0..6 => format!("s{}", h % 4),
+                6..9 => format!("m{}", (h >> 8) % 40),
+                _ => format!("x{}", (h >> 8) % 3_000),
+            };
+            let mut cells = vec![
+                (name("a"), Cell::attribute(Value::U64((h >> 20) % 3))),
+                (name("b"), Cell::attribute(Value::str(&b))),
+                (name("r"), Cell::attribute(Value::U64((h >> 30) % 1_000))),
+            ];
+            if !h.is_multiple_of(5) {
+                cells.push((
+                    name("c"),
+                    Cell::attribute(Value::Bool((h >> 12).is_multiple_of(2))),
+                ));
+            }
+            if (h >> 40).is_multiple_of(1_500) {
+                cells.push((name("rare"), Cell::attribute(Value::U64((h >> 4) % 4))));
+            }
+            // A sort cell: an attribute on most records, a field of its
+            // type on some, of another type on a few, missing on the rest.
+            let f = (h >> 44) % 500;
+            match (h >> 50) % 9 {
+                0 => cells.push((name("f"), Cell::field(Value::U64(f)))),
+                1 => cells.push((name("f"), Cell::attribute(Value::I32(1)))),
+                2 => {}
+                _ => cells.push((name("f"), Cell::attribute(Value::U64(f)))),
+            }
+            cells.sort_by(|x, y| x.0.cmp(&y.0));
+            cells
+        }
+
+        fn key(n: u64) -> RecordKey {
+            RecordKey::new(&n.to_be_bytes()).unwrap()
+        }
+
+        fn create(branch: &mut Branch, n: u64) {
+            let op = WriteOp::CreateRecord {
+                namespace: ns(),
+                key: key(n),
+                cells: cells(n, 0),
+            };
+            branch
+                .execute(OwnerId::new([1; 20]), op, Budget::unlimited())
+                .unwrap();
+        }
+
+        /// The state after creating 36,000 records (three chunks of ids),
+        /// and after patching every eleventh, deleting every thirteenth
+        /// and creating 600 more; built once for the tests of this module.
+        fn snapshots() -> &'static [Snapshot; 2] {
+            static BUILT: std::sync::LazyLock<[Snapshot; 2]> = std::sync::LazyLock::new(build);
+            &BUILT
+        }
+
+        fn build() -> [Snapshot; 2] {
+            let owner = OwnerId::new([1; 20]);
+            let mut engine = Engine::new(PriceSchedule::FIXTURE);
+            let mut branch = engine.begin(engine.head(), None).unwrap();
+            let namespace = WriteOp::CreateNamespace {
+                name: NamespaceName::new("sets").unwrap(),
+            };
+            branch
+                .execute(owner, namespace, Budget::unlimited())
+                .unwrap();
+            for n in 0..36_000 {
+                create(&mut branch, n);
+            }
+            engine.publish(&branch.seal()).unwrap();
+            let older = engine.head_snapshot();
+            let mut branch = engine.begin(engine.head(), None).unwrap();
+            for n in (0..36_000u64).filter(|n| n % 11 == 3) {
+                let remove = if n.is_multiple_of(2) {
+                    vec![name("c")]
+                } else {
+                    Vec::new()
+                };
+                let mut set = cells(n, 1);
+                set.retain(|(cell, _)| !remove.contains(cell));
+                let op = WriteOp::PatchRecord {
+                    namespace: ns(),
+                    key: key(n),
+                    set,
+                    remove,
+                };
+                branch.execute(owner, op, Budget::unlimited()).unwrap();
+            }
+            for n in (0..36_000u64).filter(|n| n % 13 == 5) {
+                let op = WriteOp::DeleteRecord {
+                    namespace: ns(),
+                    key: key(n),
+                };
+                branch.execute(owner, op, Budget::unlimited()).unwrap();
+            }
+            for n in 36_000..36_600 {
+                create(&mut branch, n);
+            }
+            engine.publish(&branch.seal()).unwrap();
+            [older, engine.head_snapshot()]
+        }
+
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, bound: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % bound
+            }
+        }
+
+        fn literal(rng: &mut Rng) -> Literal {
+            let u64 = |value| Value::U64(value);
+            let b = |rng: &mut Rng| match rng.below(3) {
+                0 => Value::str(&format!("s{}", rng.below(4))),
+                1 => Value::str(&format!("m{}", rng.below(40))),
+                _ => Value::str(&format!("x{}", rng.below(3_000))),
+            };
+            let term = match rng.below(13) {
+                0 | 1 => Term::eq(name("a"), u64(rng.below(3))),
+                2 | 3 => Term::eq(name("b"), b(rng)),
+                4 => Term::exists(name("c"), TypeTag::Bool),
+                5 => Term::eq(name("c"), Value::Bool(rng.below(2) == 0)),
+                6 => Term::not_eq(name("b"), b(rng)),
+                7 => Term::not_eq(name("a"), u64(rng.below(3))),
+                8 => Term::eq(name("rare"), u64(rng.below(4))),
+                9 => Term::exists(name("rare"), TypeTag::U64),
+                10 => Term::eq(name("missing"), u64(1)),
+                // Left to row probes: the group stays on the stream.
+                11 => Term::range(
+                    name("r"),
+                    Bound::Included(u64(rng.below(500))),
+                    Bound::Excluded(u64(500 + rng.below(500))),
+                ),
+                _ => Term::starts_with(name("b"), "m1"),
+            };
+            if rng.below(3) == 0 {
+                Literal::not(term)
+            } else {
+                Literal::of(term)
+            }
+        }
+
+        fn queries(rng: &mut Rng, count: usize) -> Vec<Query> {
+            let mut queries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let groups = (0..1 + rng.below(3))
+                    .map(|_| (0..1 + rng.below(4)).map(|_| literal(rng)).collect())
+                    .collect();
+                queries.push(Query { groups });
+            }
+            // Fixed shapes: two and three large postings, large and small,
+            // a negation, a union of disjoint groups.
+            let lit = |field: &str, value: Value| Literal::of(Term::eq(name(field), value));
+            queries.extend([
+                Query::all(vec![lit("a", Value::U64(1)), lit("b", Value::str("s2"))]),
+                Query::all(vec![
+                    lit("a", Value::U64(1)),
+                    lit("b", Value::str("s2")),
+                    lit("c", Value::Bool(true)),
+                ]),
+                Query::all(vec![lit("a", Value::U64(2)), lit("b", Value::str("m7"))]),
+                Query::all(vec![
+                    lit("a", Value::U64(0)),
+                    Literal::not(Term::eq(name("b"), Value::str("s1"))),
+                ]),
+                Query::all(vec![lit("rare", Value::U64(1)), lit("a", Value::U64(0))]),
+                Query {
+                    groups: vec![
+                        vec![lit("a", Value::U64(0)), lit("b", Value::str("s0"))],
+                        vec![lit("a", Value::U64(1)), lit("b", Value::str("s0"))],
+                    ],
+                },
+            ]);
+            queries
+        }
+
+        fn count(
+            snapshot: &Snapshot,
+            query: &Query,
+            sets: bool,
+            budget: Budget,
+        ) -> (Result<u64, Rejection>, u64) {
+            SETS.set(sets);
+            let read = snapshot.try_count(ns(), query, budget).unwrap();
+            SETS.set(true);
+            match read {
+                Ok(read) => (Ok(read.value), read.receipt.spent.units()),
+                Err(rejected) => (Err(rejected.reason), rejected.receipt.spent.units()),
+            }
+        }
+
+        /// Sorted pages whose matches outside the index come from set
+        /// operations are the pages the stream gives, in both directions:
+        /// by an attribute some records hold as a field or of another type
+        /// or not at all (`f`), on a fifth of the records (`c`), on a few
+        /// (`rare`), and on every record (`a`, decided from sizes).
+        #[test]
+        fn sorted_pages_by_set_operations_equal_the_stream_pages() {
+            let snapshots = snapshots();
+            let mut rng = Rng(0x5e75_5047);
+            let planned = Budget::unlimited().planned();
+            let sorts = [
+                ("f", TypeTag::U64),
+                ("c", TypeTag::Bool),
+                ("rare", TypeTag::U64),
+                ("a", TypeTag::U64),
+            ];
+            let (mut cheaper, mut dearer) = (0, 0);
+            for query in queries(&mut rng, 12) {
+                for snapshot in snapshots {
+                    for (sort, tag) in sorts {
+                        for descending in [false, true] {
+                            let sort = SortKey {
+                                name: name(sort),
+                                tag,
+                                descending,
+                            };
+                            for (offset, limit) in [(0, 10), (37, 5)] {
+                                let page = |sets: bool| {
+                                    SETS.set(sets);
+                                    let read = snapshot.sorted(
+                                        ns(),
+                                        &query,
+                                        &sort,
+                                        &Projection::ALL,
+                                        offset,
+                                        limit,
+                                        planned,
+                                    );
+                                    SETS.set(true);
+                                    let read = read.unwrap();
+                                    (read.value, read.receipt.spent.units())
+                                };
+                                let (stream, stream_spent) = page(false);
+                                let (sets, spent) = page(true);
+                                assert_eq!(sets, stream, "{query:?} {sort:?} {offset}");
+                                cheaper += u64::from(spent < stream_spent);
+                                dearer += u64::from(spent > stream_spent);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                cheaper > 25 && dearer == 0,
+                "{cheaper} cheaper, {dearer} dearer"
+            );
+        }
+
+        #[test]
+        fn set_counts_equal_stream_counts_and_written_counts() {
+            let snapshots = snapshots();
+            let mut rng = Rng(0x5e75_c0de);
+            let planned = Budget::unlimited().planned();
+            let (mut cheaper, mut dearer) = (0, 0);
+            for query in queries(&mut rng, 80) {
+                for snapshot in snapshots {
+                    let written = snapshot
+                        .count(ns(), &query, Budget::unlimited())
+                        .unwrap()
+                        .value;
+                    let (stream, stream_spent) = count(snapshot, &query, false, planned);
+                    let (sets, spent) = count(snapshot, &query, true, planned);
+                    assert_eq!(stream, Ok(written), "{query:?}");
+                    assert_eq!(sets, Ok(written), "{query:?}");
+                    cheaper += u64::from(spent < stream_spent);
+                    dearer += u64::from(spent > stream_spent);
+                    // A smaller budget answers exactly or refuses.
+                    for limit in [spent / 9, spent / 2, spent.saturating_sub(1)] {
+                        let (answer, used) =
+                            count(snapshot, &query, true, Budget::limit(limit).planned());
+                        assert!(used <= limit, "{query:?}");
+                        match answer {
+                            Ok(value) => {
+                                assert_eq!(value, written, "{query:?}");
+                                assert_eq!(used, spent);
+                            }
+                            Err(reason) => {
+                                assert_eq!(reason, Rejection::OutOfBudget);
+                                assert!(limit < spent);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                cheaper > 25 && dearer == 0,
+                "{cheaper} cheaper, {dearer} dearer"
+            );
+        }
     }
 
     mod long_runs {

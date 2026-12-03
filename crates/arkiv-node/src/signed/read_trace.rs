@@ -117,6 +117,8 @@ struct Notes {
     /// The code and message of a refusal answered inside a JSON-RPC
     /// response.
     refusal: Option<(String, Option<String>)>,
+    /// How an `ORDER BY` page was read: the last walk it started.
+    sort: Option<&'static str>,
 }
 
 thread_local! {
@@ -146,6 +148,13 @@ pub(crate) fn note_height(height: u64) {
 /// Metered read units a traced read was charged by one receipt.
 pub(crate) fn note_units(units: u64) {
     note(|notes| *notes.units.get_or_insert(0) += units);
+}
+
+/// The walk a traced `ORDER BY` page starts: `fetch` (fetch-and-sort),
+/// `index` (the sort attribute's index) or `fallback` (fetch-and-sort after
+/// an index walk spent its allowance). The last one noted is written.
+pub(crate) fn note_sort(path: &'static str) {
+    note(|notes| notes.sort = Some(path));
 }
 
 /// The node lock wait of a traced read, measured from `started` (which the
@@ -399,6 +408,7 @@ impl Running {
             height: notes.height,
             result: &result,
             units: notes.units,
+            sort: notes.sort,
             trace: &trace,
         });
         self.recording.trace.append(&line);
@@ -424,6 +434,7 @@ struct Line<'a> {
     height: Option<u64>,
     result: &'a Json,
     units: Option<u64>,
+    sort: Option<&'a str>,
     trace: &'a Trace,
 }
 
@@ -446,7 +457,8 @@ fn render(line: &Line<'_>) -> String {
     let _ = write!(
         out,
         "{{\"t\":{t},\"label\":{},\"request\":{},\"ok\":{},\"error\":{},\"ms\":{},\
-         \"queueMs\":{},\"lockMs\":{},\"cpuMs\":{},\"height\":{},\"result\":{},\"units\":{},",
+         \"queueMs\":{},\"lockMs\":{},\"cpuMs\":{},\"height\":{},\"result\":{},\"units\":{},\
+         \"sort\":{},",
         text(line.label),
         line.request,
         line.ok.map_or_else(|| "true".to_owned(), text),
@@ -458,6 +470,7 @@ fn render(line: &Line<'_>) -> String {
         or_null(line.height),
         line.result,
         or_null(line.units),
+        line.sort.map_or_else(|| "null".to_owned(), text),
     );
     trace.write_json(&mut out);
     out.push_str("}\n");

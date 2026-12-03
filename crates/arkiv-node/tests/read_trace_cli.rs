@@ -151,6 +151,7 @@ fn check_shape(line: &Json, cap: u64) {
         "height",
         "result",
         "units",
+        "sort",
         "maps",
         "store",
         "backend",
@@ -251,6 +252,12 @@ fn detached_reads_write_one_line_each_with_what_they_read() {
     assert_eq!(count["result"], ENTITIES);
     let refused = rpc(port, "arkiv_query", json!(["n = = 3"]));
     assert_eq!(refused["error"]["code"], -32001);
+    let sorted = rpc(
+        port,
+        "arkiv_query",
+        json!(["n >= u64(0) ORDER BY n:u64 DESC", {"limit": 2}]),
+    );
+    assert_eq!(sorted["result"]["data"].as_array().unwrap().len(), 2);
     // Not a detached read: no line.
     assert!(rpc(port, "eth_blockNumber", json!([]))["result"].is_string());
     drop(node);
@@ -263,13 +270,14 @@ fn detached_reads_write_one_line_each_with_what_they_read() {
             "arkiv_query",
             "arkiv_getEntity",
             "arkiv_getEntityCount",
+            "arkiv_query",
             "arkiv_query"
         ]
     );
     for line in &lines {
         check_shape(line, CAP);
     }
-    let [query, get, counted, parse] = &lines[..] else {
+    let [query, get, counted, parse, sorted] = &lines[..] else {
         unreachable!()
     };
 
@@ -343,6 +351,14 @@ fn detached_reads_write_one_line_each_with_what_they_read() {
     assert_eq!(parse["height"], Json::Null);
     assert_eq!(parse["maps"], json!({}));
     assert_eq!(parse["store"]["objectReads"], 0);
+
+    // Only an `ORDER BY` page says how it was sorted: this one from the
+    // index of `n`, which every entity holds.
+    for line in [query, get, counted, parse] {
+        assert_eq!(line["sort"], Json::Null, "{line}");
+    }
+    assert_eq!(sorted["ok"], true);
+    assert_eq!(sorted["sort"], "index", "{sorted}");
 }
 
 #[test]

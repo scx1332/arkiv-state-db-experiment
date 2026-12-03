@@ -2651,6 +2651,76 @@ fn the_index_walk_takes_sorts_fetch_and_sort_is_refused() {
     assert_eq!(kind(refused), QueryErrorKind::Limits);
 }
 
+/// A schema that holds the sort attribute on every one of its records and
+/// is 55% of all records, as `arkiv.schema = str('sourcify.v4.contract')
+/// ORDER BY verifiedat:u64 DESC` on the 16.8-million-entity follower:
+/// fetch-and-sort is refused up front, and the index walk is tried because
+/// postings decide the query, so its matches outside the index (none) are
+/// found by a chunk-wise difference with the existence posting instead of
+/// a lookup per match.
+#[test]
+fn a_schema_wide_sort_walks_the_index_where_fetch_and_sort_is_refused() {
+    use arkiv_db::Cell;
+    let pricing = crate::gas::schedule();
+    let most = READ_BUDGET / least_per_match(&pricing, KEY_BYTES);
+    // The live shape: 16.83 million entities, 9.27 million of the schema,
+    // each holding `verifiedat`.
+    let (live, matches) = (16_830_000, 9_270_000);
+    assert!(matches > most);
+    let estimate = |source: &str| {
+        let Statement { query, order } = parse_query(source).unwrap();
+        walk_estimate(&query, &order.unwrap(), matches, matches, live, 20)
+    };
+    let walk = estimate("schema = str('contract') ORDER BY verifiedat:u64 DESC");
+    assert!(walk.units <= READ_BUDGET * WALK_SLACK, "{walk:?}");
+    // A literal postings do not decide keeps the lookup per match: out of
+    // reach, refused as before.
+    let probed = estimate("schema = str('contract') AND v >= u64(1) ORDER BY verifiedat:u64 DESC");
+    assert!(probed.units > READ_BUDGET * WALK_SLACK, "{probed:?}");
+
+    // The same shape on 1,200 entities, a few of the schema's without the
+    // attribute, under a budget that refuses fetch-and-sort.
+    let mut host = fixture();
+    let mut nonce = 0;
+    for batch in (0..1_200u64).collect::<Vec<_>>().chunks(16) {
+        let ops = batch
+            .iter()
+            .map(|&i| {
+                let contract = i % 20 < 11;
+                let schema = Value::str(if contract { "contract" } else { "other" });
+                let mut attributes = vec![("schema", Cell::attribute(schema))];
+                if contract && i % 97 != 0 {
+                    let at = 1_700_000_000 + (i * 7_919) % 5_000;
+                    attributes.push(("verifiedat", Cell::attribute(Value::U64(at))));
+                }
+                create(5_000 + u128::from(i), attributes)
+            })
+            .collect();
+        submit(&mut host, &mut nonce, ops);
+    }
+    host.produce().unwrap();
+    let sort = least_per_match(&host.genesis.genesis.pricing, KEY_BYTES);
+    let run = |params: &Json, budget: u64, path: Option<paths::Path>| {
+        paths::force(path);
+        paths::take();
+        let answer =
+            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        paths::force(None);
+        (answer, paths::take())
+    };
+    let budget = 400 * sort;
+    for direction in ["DESC", "ASC"] {
+        let source = format!("schema = str('contract') ORDER BY verifiedat:u64 {direction}");
+        let params = json!([source, {"limit": 10}]);
+        let (refused, _) = run(&params, budget, Some(paths::Path::Fetch));
+        assert_eq!(kind(refused), QueryErrorKind::Limits);
+        let (full, _) = run(&params, READ_BUDGET, Some(paths::Path::Fetch));
+        let (answer, taken) = run(&params, budget, None);
+        assert_eq!(taken, [1, 0, 0], "{direction}");
+        assert_eq!(answer.unwrap(), full.unwrap(), "{direction}");
+    }
+}
+
 /// Measures sorted pages on a synthetic state shaped like the Sourcify
 /// data (`SORT_MEASURE_ENTITIES` entities, 100,000 by default, in a durable
 /// engine on the memory store with an 8 MiB decoded-node cache): for each
@@ -2864,5 +2934,189 @@ fn measure_sorted_pages() {
                 "{source}"
             );
         }
+    }
+}
+
+/// Measures counts and sorted pages whose groups postings decide, on a
+/// synthetic state shaped like the Sourcify data (`SETS_MEASURE_ENTITIES`
+/// entities, 100,000 by default, 55% of them of a `contract` schema that
+/// alone holds `verifiedat`; a durable engine on the memory store with an
+/// 8 MiB decoded-node cache): per request, the units charged to the read
+/// budget and the node loads through the cache. Run with `cargo test -p
+/// arkiv-node --lib measure_set_operations -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement: prints the cost of counts and sorted pages on a synthetic state"]
+fn measure_set_operations() {
+    use arkiv_db::{
+        Budget, NamespaceName, OwnerId, WriteOp,
+        durable::{DurableEngine, EngineGenesis, Initialization, Options},
+    };
+    use arkiv_db_storage::trace;
+    let entities: u64 = std::env::var("SETS_MEASURE_ENTITIES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000);
+    let genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
+    let limits = genesis.limits;
+    let options = Options {
+        cache_bytes: 8 * 1024 * 1024,
+        ..Options::default()
+    };
+    let Initialization::Committed(mut engine) =
+        DurableEngine::initialize(Arc::new(MemoryVersionedStore::new()), genesis, options).unwrap()
+    else {
+        panic!("initialization did not commit")
+    };
+    let owner = OwnerId::new([1; 20]);
+    let name = |text: &str| CellName::new(text).unwrap();
+    for chunk in (0..entities).step_by(10_000) {
+        let mut branch = engine.begin(engine.head(), None).unwrap();
+        if chunk == 0 {
+            let op = WriteOp::CreateNamespace {
+                name: NamespaceName::new("entities").unwrap(),
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        for i in chunk..(chunk + 10_000).min(entities) {
+            let hash = keccak256(i.to_be_bytes()).0;
+            let h = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            let attribute = |value| arkiv_db::Cell::attribute(value);
+            let mut attributes = if h % 100 < 55 {
+                let version = match (h >> 8) % 100 {
+                    0..20 => "large".to_owned(),
+                    20..22 => "mid".to_owned(),
+                    n => format!("v{n}"),
+                };
+                let title = match (h >> 16) % 10 {
+                    0 => "Token".to_owned(),
+                    _ => format!("N{}", (h >> 20) % 5_000),
+                };
+                vec![
+                    (name("schema"), attribute(Value::str("contract"))),
+                    (name("chainid"), attribute(Value::U64((h >> 24) % 8))),
+                    (name("compilerversion"), attribute(Value::str(&version))),
+                    (
+                        name("match"),
+                        attribute(Value::str(if (h >> 28) % 3 == 0 {
+                            "partial"
+                        } else {
+                            "perfect"
+                        })),
+                    ),
+                    (name("name"), attribute(Value::str(&title))),
+                    (
+                        name("optimizer"),
+                        attribute(Value::Bool((h >> 32) % 2 == 0)),
+                    ),
+                    (
+                        name("verifiedat"),
+                        attribute(Value::U64(1_700_000_000 + i * 3 + h % 3)),
+                    ),
+                ]
+            } else {
+                vec![
+                    (name("schema"), attribute(Value::str("other"))),
+                    (name("kind"), attribute(Value::str(&format!("k{}", h % 5)))),
+                ]
+            };
+            attributes.sort_by(|a, b| a.0.cmp(&b.0));
+            let cells = arkiv::create_cells(hash, [2; 20], 0, 1_000_000, 0, &attributes);
+            let op = WriteOp::CreateRecord {
+                namespace: arkiv::entity_namespace(),
+                key: RecordKey::new(&hash).unwrap(),
+                cells,
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        engine.prepare(branch.try_seal().unwrap()).unwrap();
+        engine.commit().unwrap();
+    }
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let loads = |trace: &trace::Trace| {
+        trace
+            .maps()
+            .map(|(_, c)| c.node_hits + c.node_misses + c.value_hits + c.value_misses)
+            .sum::<u64>()
+    };
+    eprintln!("| request ({entities} entities) | answer | units | node loads |");
+    eprintln!("|---|---:|---:|---:|");
+    for (label, source) in [
+        (
+            "count: two large postings",
+            "compilerversion = str('large') AND match = str('perfect')",
+        ),
+        (
+            "count: large and small",
+            "compilerversion = str('large') AND name = str('N42')",
+        ),
+        (
+            "count: three literals",
+            "compilerversion = str('large') AND match = str('perfect') AND optimizer = true",
+        ),
+        (
+            "count: with a negation",
+            "compilerversion = str('large') AND NOT match = str('partial')",
+        ),
+        (
+            "count: name and version",
+            "name = str('Token') AND compilerversion = str('large')",
+        ),
+    ] {
+        let Statement { query, .. } = parse_query(source).unwrap();
+        let mut row = (0, 0, 0);
+        for _ in 0..2 {
+            let armed = trace::arm(0);
+            let mut budget = READ_BUDGET;
+            let count = count_matches(&snapshot, &query, bounds, &mut budget).unwrap();
+            let traced = armed.finish();
+            row = (count, READ_BUDGET - budget, loads(&traced));
+        }
+        eprintln!("| {label} | {} | {} | {} |", row.0, row.1, row.2);
+    }
+    for direction in ["DESC", "ASC"] {
+        let source = format!("schema = str('contract') ORDER BY verifiedat:u64 {direction}");
+        let Statement { query, order } = parse_query(&source).unwrap();
+        let order = order.unwrap();
+        let window = Window {
+            snapshot: &snapshot,
+            query: &query,
+            limits: &limits,
+            bounds,
+            limit: 20,
+            offset: 0,
+        };
+        let mut row = (String::new(), 0, 0);
+        for _ in 0..2 {
+            let armed = trace::arm(0);
+            let mut budget = READ_BUDGET;
+            paths::take();
+            let answer =
+                plan_sort(&snapshot, &query, &order, 0, 20, bounds, budget).and_then(|path| {
+                    sort(&window, &order, path, &mut budget).map_err(|_| sort_refusal(0, 0))
+                });
+            let traced = armed.finish();
+            let taken = paths::take();
+            row = (
+                match answer {
+                    Ok(_) => ["index", "fetch", "fallback"]
+                        [taken.iter().position(|n| *n == 1).unwrap()]
+                    .to_owned(),
+                    Err(_) => "refused".to_owned(),
+                },
+                READ_BUDGET - budget,
+                loads(&traced),
+            );
+        }
+        eprintln!(
+            "| sorted: schema-wide, 45% lack it, {direction} | {} | {} | {} |",
+            row.0, row.1, row.2
+        );
     }
 }

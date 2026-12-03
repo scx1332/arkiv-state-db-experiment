@@ -988,15 +988,49 @@ struct WalkEstimate {
     units: u64,
 }
 
+/// The postings the engine combines chunk by chunk to find a query's
+/// matches outside the sort's index: per group, one per `Eq`/`Exists`
+/// literal of either polarity and two per positive `NotEq` (its existence
+/// and value terms), plus the sort's existence posting. `None` when some
+/// group has another literal (a range, a prefix, a negated `NotEq`) or no
+/// positive literal: those groups are enumerated id by id.
+fn set_postings(query: &Query) -> Option<u64> {
+    let mut postings = 0u64;
+    for group in &query.groups {
+        let mut positive = false;
+        for literal in group {
+            postings += match (&literal.term, literal.negated) {
+                (Term::Eq { .. } | Term::Exists { .. }, negated) => {
+                    positive |= !negated;
+                    1
+                }
+                (Term::NotEq { .. }, false) => {
+                    positive = true;
+                    2
+                }
+                _ => return None,
+            };
+        }
+        if !positive {
+            return None;
+        }
+        postings += 1;
+    }
+    Some(postings)
+}
+
 /// The estimated cost of an index walk for `want` ordered matches of a
 /// query with `matches` matches, of which `held` records (the sort's
 /// existence posting) of `live` hold the sort attribute, assuming the
 /// matches are spread over the attribute's values like any other record.
 /// The records outside the index are enumerated first: from sizes when
-/// `held` is every live record, else by checking every match against the
-/// existence posting (reading every row when a group has no positive
-/// literal, which the row map drives) and reading the row of each one
-/// outside it. The walk
+/// `held` is every live record; by chunk-wise set operations with the
+/// existence posting when postings decide every group ([`set_postings`]):
+/// per posting and chunk of ids (`live / 16,384`, or per match when fewer)
+/// a directory lookup, and at most a bitmap's 256 words examined; otherwise
+/// by checking every match against the existence posting (reading every
+/// row when a group has no positive literal, which the row map drives).
+/// Each match outside the index then has its row read. The walk
 /// then passes about `want · held / min(matches, held)` records of the
 /// index, each a posting entry and a share of a term, checked against the
 /// query's postings (read once when smaller than the walk) and, when a
@@ -1016,20 +1050,40 @@ fn walk_estimate(
     } else {
         // Matches outside the index, were they spread evenly.
         let outside = narrow(wide(matches) * wide(live - held) / wide(live.max(1)));
-        // A group without a positive literal is driven by the row map,
-        // whose walk reads every row.
-        let by_rows = query
-            .groups
-            .iter()
-            .any(|group| group.iter().all(|literal| literal.negated));
-        let per_match = if by_rows { 1 + ROW_LOAD } else { 2 };
+        // Finding them: by set operations, or a check per match.
+        let (find_work, find_units) = match set_postings(query) {
+            Some(postings) => {
+                let chunks = live.div_ceil(arkiv_db::CHUNK_IDS as u64).min(matches);
+                let words = (arkiv_db::BITMAP_BYTES / 8) as u64;
+                // Per posting, a chunk examines at most a bitmap's words,
+                // and the driver's lists at most its ids.
+                let examined = chunks
+                    .saturating_mul(words)
+                    .min(matches.saturating_add(chunks));
+                (
+                    postings.saturating_mul(chunks),
+                    postings
+                        .saturating_mul(examined.saturating_add(chunks))
+                        .saturating_mul(10),
+                )
+            }
+            None => {
+                // A group without a positive literal is driven by the row
+                // map, whose walk reads every row.
+                let by_rows = query
+                    .groups
+                    .iter()
+                    .any(|group| group.iter().all(|literal| literal.negated));
+                let per_match = if by_rows { 1 + ROW_LOAD } else { 2 };
+                (
+                    matches.saturating_mul(per_match),
+                    matches.saturating_mul(20),
+                )
+            }
+        };
         (
-            matches
-                .saturating_mul(per_match)
-                .saturating_add(outside.saturating_mul(ROW_LOAD)),
-            matches
-                .saturating_mul(20)
-                .saturating_add(outside.saturating_mul(10)),
+            find_work.saturating_add(outside.saturating_mul(ROW_LOAD)),
+            find_units.saturating_add(outside.saturating_mul(10)),
         )
     };
     let present = matches.min(held);
@@ -1151,11 +1205,13 @@ fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) ->
         refusal,
     } = path
     else {
+        super::read_trace::note_sort("fetch");
         #[cfg(test)]
         paths::taken(paths::Path::Fetch);
         return sorted_page(window, order, budget);
     };
     let cap = cap.min(*budget);
+    super::read_trace::note_sort("index");
     if let Some(rows) = indexed_page(window, order, cap, budget)? {
         #[cfg(test)]
         paths::taken(paths::Path::Index);
@@ -1169,6 +1225,7 @@ fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) ->
     if *budget == 0 {
         return Err(exhausted());
     }
+    super::read_trace::note_sort("fallback");
     #[cfg(test)]
     paths::taken(paths::Path::Fallback);
     let most = *budget / least_per_match(window.snapshot.pricing(), KEY_BYTES);

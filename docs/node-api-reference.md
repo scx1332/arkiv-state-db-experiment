@@ -105,10 +105,15 @@ recently used heights (until a restart or a storage recovery). At most
 `{"error":"ServerBusy"}` (JSON-RPC: HTTP 429 for a single request, code
 `-32010`, message `ServerBusy`), as does one that finds the node lock held for
 about a second while pinning its snapshot (JSON-RPC detached reads used to
-wait for the lock up to their deadline). One running past `--read-deadline-secs` answers
-`503` with `{"error":"ReadDeadlineExceeded"}` (JSON-RPC: code `-32000`, message
-`ReadDeadlineExceeded`). Both are safe to retry; a deadline usually means the
-read itself is too large for the node's limit. A node started with
+wait for the lock up to their deadline). One running past `--read-deadline-secs`
+(default 15 s) answers `503` with `{"error":"ReadDeadlineExceeded"}` (JSON-RPC:
+code `-32000`, message `ReadDeadlineExceeded`). Both are safe to retry; a deadline usually means the
+read itself is too large for the node's limit. The deadline is the one bound
+of an entity read, query or count's work unless the node runs with
+`--read-budget-units N`: their read units are metered and traced either way,
+but only that flag refuses one for them (`-32004`), once it is charged more
+than `N` units or, for an offset or sort walk, before it starts when posting
+sizes show it would be. A node started with
 `--read-trace FILE` writes one line per detached read to that file
 ([read trace](read-trace.md)); responses do not change.
 
@@ -123,7 +128,8 @@ that it is tested on each candidate's row. When 2,048 candidates of a page
 have failed that way (a `matchid >= u64(A) AND matchid < u64(B)` window far
 from the cursor in creation order, say), the group is planned again from
 there, walking the range up to 1,048,576 values as far as the request's
-budget allows beside a full page, so that the range's postings can drive
+budget (without one, 25 million units) allows beside a full page, so that
+the range's postings can drive
 the rest of the page (see
 [re-planning](metering.md#planned-evaluation)). Counts, offset walks and
 sort walks are not re-planned. Queries are admitted
@@ -140,20 +146,24 @@ transaction and operation), and takes the SDK 1.0 paging options: `offset`
 adds `count`, the hex size of the whole match set at the block, independent
 of `limit`, `offset` and the cursor and repeated on every page; selected
 alone, it is the whole answer (`data: []`, no cursor). An offset walks the
-skipped matches by id and is charged to the request's 25-million-unit read
-budget with its count and rows, so a deep offset is refused as `limits` when
-the walk does not fit; an offset at or past the end is an empty page without a
+skipped matches by id and is charged to the request's units with its count
+and rows; it runs until the page is answered or the deadline stops it, and
+when the node runs with `--read-budget-units` a deep offset is refused as
+`limits` when the walk does not fit that budget. An offset at or past the
+end is an empty page without a
 cursor. An `offset` above the node's `--read-max-offset` (default 100,000; `0`
 turns the limit off) is refused at once with `-32004`, before anything is
 read, with the limit in the message and a pointer to the cursor (sent with
 its page's `blockNumber` as `atBlock`); an `offset` beside a `cursor` is
-ignored as before. With the limit raised or off, the read budget is the
-backstop: a walk is refused before it starts when stored posting sizes show
-it cannot fit (a 20,000-unit count probe sizes the match set): every skipped
+ignored as before. With the limit raised or off, the deadline is the
+backstop, and a read budget when the node runs with `--read-budget-units`:
+then a walk is refused before it starts when stored posting sizes show it
+cannot fit (a 20,000-unit count probe sizes the match set): every skipped
 match costs at least 20 units on the GLM schedule (its result row, and the
-posting entry or row visit that found it), so an offset that passes more than
-1,250,000 matches answers `-32004` at once, with the offset, the matches it
-passes and the most the budget walks in the message. Offset and sort walks
+posting entry or row visit that found it), so under a budget of 25 million
+units an offset that passes more than 1,250,000 matches answers `-32004` at
+once, with the offset, the matches it passes and the most the budget walks
+in the message. Offset and sort walks
 read engine pages of 16,384 rows rather than the genesis 64, so a group (a
 range's run of terms in particular) is planned once per such page. `offset`
 and `select.count` compose with `atBlock`: pinning page
@@ -185,11 +195,15 @@ starts and ends the walk at its bounds, so the walk passes only entities
 within it. The node estimates both from posting sizes and takes the
 cheaper (when the matches are too many to count quickly, the smallest
 posting of each OR branch bounds them); an index walk that passes far more
-entities than estimated stops and fetch-and-sort answers instead. Every walk is charged to the read budget, so
-a sort neither can finish within it answers `-32004`. Fetch-and-sort reads
+entities than estimated stops and fetch-and-sort answers instead. By default
+no sort is refused for its size: it runs until it answers or the deadline
+stops it. When the node runs with `--read-budget-units`, every walk is
+charged to that budget, so a sort neither can finish within it answers
+`-32004`. Fetch-and-sort reads
 at least 52 units per match (its result row, 32-byte key and source step),
-so when posting sizes show more than 480,769 matches and the index walk is
-not estimated to fit either, the sort is refused before any walk: narrow the
+so under a budget of 25 million units, when posting sizes show more than
+480,769 matches and the index walk is not estimated to fit either, the sort
+is refused before any walk: narrow the
 query, or drop `ORDER BY` and page by cursor. Sorted pages carry no cursor and
 page by `offset` (pin `atBlock` for a stable order); a `cursor` beside
 `ORDER BY` is `-32005`, and a sorted window past the 8 MiB response cap is
@@ -323,7 +337,7 @@ table (`src/query/errors.ts`), with a message naming the kind:
 | `-32001` | `parse` | The query does not parse. `data` is `{position, expected, got}`: the UTF-8 byte offset, what the parser expected, and the source text there (`end of query` at the end). |
 | `-32002` | `type` | A predicate or sort is ill-typed: `STARTSWITH` on a type other than `str`, `BETWEEN` bounds of two types, an `ORDER BY` on a user attribute without its type, on `bytes` or on an unsortable system attribute, an unknown or unindexable type tag (`TYPEOF(x) = bytes`), a system attribute compared against the wrong type, `EXISTS($owner)`, or an unknown system attribute such as `$payload` or `$contentType`. `data` is `{position, got}`. |
 | `-32003` | `literal` | A literal fails validation: an `i32` out of range, a bad checksum, more than 18 decimal places. `data` is `{position, got}`. |
-| `-32004` | `limits` | A node budget is exceeded: more than 8192 bytes, 64 predicates or 32 levels of nesting, a Boolean expansion beyond 64 groups or 256 literals, an `arkiv_getEntityCount` beyond the read's group/literal bounds, an exhausted read budget (an `offset` walk and `select.count` included), an `offset` above the node's `--read-max-offset` (default 100,000), an `offset` or `ORDER BY` walk longer than the read budget pays for (refused before it starts when posting sizes show it; for `ORDER BY`, when neither fetch-and-sort nor the index walk is estimated to fit), a scan fallback past 4,096 rows, or a single entity whose JSON alone exceeds the 8 MiB response cap. |
+| `-32004` | `limits` | A node budget is exceeded: more than 8192 bytes, 64 predicates or 32 levels of nesting, a Boolean expansion beyond 64 groups or 256 literals, an `arkiv_getEntityCount` beyond the read's group/literal bounds, an `offset` above the node's `--read-max-offset` (default 100,000), on a node run with `--read-budget-units` an exhausted read budget (an `offset` walk and `select.count` included) or an `offset` or `ORDER BY` walk longer than that budget pays for (refused before it starts when posting sizes show it; for `ORDER BY`, when neither fetch-and-sort nor the index walk is estimated to fit), a scan fallback past 4,096 rows, or a single entity whose JSON alone exceeds the 8 MiB response cap. |
 | `-32005` | `cursor` | The cursor expired, is malformed, or belongs to another query, block or selection (cursors also need an explicit `atBlock`), or it was sent with `ORDER BY`, whose pages have none. |
 | `-32006` | `block` | The requested height is above the head or below the state floor (`HistoryPruned`, with `data.requested`/`data.floor`). |
 

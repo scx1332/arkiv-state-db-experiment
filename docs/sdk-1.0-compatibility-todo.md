@@ -20,9 +20,10 @@ costs, and follow-ups. Nothing here blocks the SDK smoke.
   cursors are wanted.
 - **Fetch-and-sort cost.** Every sorted page reads the key and sort cell of
   every match (a named projection) and keeps the first `offset + limit` in a
-  heap, so its cost grows with the match set, not the page; it is bounded only
+  heap, so its cost grows with the match set, not the page; it was bounded only
   by the 25-million-unit read budget (`-32004` past it, at once when posting
-  sizes show more than 480,769 matches). For an indexed sort
+  sizes show more than 480,769 matches), and since the budget became optional
+  (`--read-budget-units`, off by default) by the read deadline. For an indexed sort
   attribute held by every match (system attributes always are), an index walk
   over the term map in value order would read only the terms up to the window;
   golemdb's `docs/sort-implementation-plan.md` (phase 2, `IndexWalk`) has the
@@ -44,8 +45,11 @@ costs, and follow-ups. Nothing here blocks the SDK smoke.
   budget; one the budget cannot pay for is refused before the walk when
   posting sizes show it. Skipping by posting sizes or an order-statistics trie
   would make deep offsets cheap; nothing does that yet.
-- **The read budget and the deadline measure different things.** The budget
-  counts logical units; the 30-second deadline is wall time. On the
+- **The read budget and the deadline measure different things.** (Decided
+  for the deadline: the node now has no unit budget unless
+  `--read-budget-units` sets one, and the deadline defaults to 15 s; what
+  follows describes the fixed budget and the 30-second deadline before
+  that.) The budget counts logical units; the deadline is wall time. On the
   16.8-million-entity Sourcify store a walk of the row map (a match-all or a
   negated query) costs about 67 µs a row, so the budget allows about 80 s of
   such a walk and the deadline ends it first (`ReadDeadlineExceeded`, the

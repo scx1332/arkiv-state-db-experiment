@@ -11,7 +11,7 @@ fn bounds(host: &Host) -> QueryLimits {
 }
 
 fn entity_count(host: &Host, params: &Json) -> Read<Json> {
-    plan_count(host, params, bounds(host)).and_then(Planned::run)
+    plan_count(host, params, bounds(host), None).and_then(Planned::run)
 }
 
 fn query(host: &Host, params: &Json) -> Read<Json> {
@@ -269,7 +269,7 @@ fn str_values_with_control_characters_are_stored_and_queryable() {
 }
 
 fn get_entity(host: &Host, params: &Json) -> Read<Json> {
-    plan_entity(host, params, bounds(host)).and_then(|entity| Planned::Entity(entity).run())
+    plan_entity(host, params, bounds(host), None).and_then(|entity| Planned::Entity(entity).run())
 }
 
 /// `arkiv_getEntity` as it was served before it read by key: the one-row
@@ -632,6 +632,22 @@ fn a_page_walks_long_runs_with_what_its_rows_leave_of_the_budget() {
     assert_eq!(long_run_terms(&pricing, page + 99), 9);
     assert_eq!(long_run_terms(&pricing, page), 0);
     assert_eq!(long_run_terms(&pricing, 0), 0);
+}
+
+#[test]
+fn without_a_budget_a_page_keeps_the_whole_long_run_allowance() {
+    // Under a budget the allowance is what the request has left.
+    let mut limited = Units::new(Some(READ_BUDGET));
+    assert!(limited.spend(READ_BUDGET - 1).is_ok());
+    assert_eq!(limited.plan(), 1);
+    assert!(limited.spend(2).is_err());
+    // Without one nothing is refused and the plan is a fresh read's, even
+    // past the former budget.
+    let mut unlimited = Units::new(None);
+    assert_eq!(unlimited.plan(), READ_BUDGET);
+    assert!(unlimited.spend(READ_BUDGET + 1).is_ok());
+    assert_eq!(unlimited.plan(), READ_BUDGET);
+    assert_eq!(unlimited.budget(), None);
 }
 
 #[test]
@@ -1674,7 +1690,7 @@ fn offset_sort_and_count_walks_are_charged_to_the_read_budget() {
     host.produce().unwrap();
     let run = |source: &str, options: Json, budget: u64| {
         plan_query(&host, &json!([source, options]), bounds(&host), None)
-            .and_then(|page| page.run_within(budget))
+            .and_then(|page| page.run_within(Some(budget)))
     };
     // The least budget each read is served under: a walk past 39
     // matches, or through all 40 to sort them, costs more than a page of
@@ -1783,8 +1799,9 @@ fn least_budget(host: &Host, params: &Json, max_page: usize) -> u64 {
         max_page,
         ..bounds(host)
     };
-    let run =
-        |budget| plan_query(host, params, bounds, None).and_then(|page| page.run_within(budget));
+    let run = |budget| {
+        plan_query(host, params, bounds, None).and_then(|page| page.run_within(Some(budget)))
+    };
     let (mut low, mut high) = (1, READ_BUDGET);
     assert!(run(high).is_ok());
     while low < high {
@@ -1859,7 +1876,7 @@ fn walk_alone(host: &Host, params: &Json, budget: u64) -> Read<()> {
         limit: page.limit,
         offset: page.offset,
     };
-    let mut budget = budget;
+    let mut budget = Units::limit(budget);
     match &page.order {
         None => read_page(&window, None, &mut budget).map(|_| ()),
         Some(order) => sorted_page(&window, order, &mut budget).map(|_| ()),
@@ -1891,7 +1908,8 @@ fn walks_the_budget_cannot_finish_are_refused_before_they_start() {
     // The GLM schedule: ResultRow 10, a posting entry 10, ReadByte 1.
     assert_eq!((skip, sort), (20, 52));
     let run = |params: &Json, budget: u64| {
-        plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget))
+        plan_query(&host, params, bounds(&host), None)
+            .and_then(|page| page.run_within(Some(budget)))
     };
     let message = |result: Read<Json>| match result {
         Err(ReadError::Query(q)) => {
@@ -2534,11 +2552,11 @@ fn an_index_walk_past_its_allowance_falls_back_to_fetch_and_sort() {
     let order = page.order.clone().unwrap();
     let rows = |path: SortPath, budget: u64| {
         paths::take();
-        let mut left = budget;
+        let mut left = Units::limit(budget);
         let rows = sort(&window, &order, path, &mut left);
         (
             rows.map(|rows| rows.iter().map(|row| row.id).collect::<Vec<_>>()),
-            left,
+            left.left,
             paths::take(),
         )
     };
@@ -2589,8 +2607,8 @@ fn small_budgets_answer_the_page_or_refuse_it_on_either_path() {
     let (host, _) = sort_fixture();
     let run = |params: &Json, budget: u64, path: Option<paths::Path>| {
         paths::force(path);
-        let answer =
-            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        let answer = plan_query(&host, params, bounds(&host), None)
+            .and_then(|page| page.run_within(Some(budget)));
         paths::force(None);
         answer
     };
@@ -2635,8 +2653,8 @@ fn the_index_walk_takes_sorts_fetch_and_sort_is_refused() {
     let sort = least_per_match(&host.genesis.genesis.pricing, KEY_BYTES);
     let run = |params: &Json, budget: u64| {
         paths::take();
-        let answer =
-            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        let answer = plan_query(&host, params, bounds(&host), None)
+            .and_then(|page| page.run_within(Some(budget)));
         (answer, paths::take())
     };
     // Fetch-and-sort of all 40 matches is refused under this budget (see
@@ -2703,8 +2721,8 @@ fn a_schema_wide_sort_walks_the_index_where_fetch_and_sort_is_refused() {
     let run = |params: &Json, budget: u64, path: Option<paths::Path>| {
         paths::force(path);
         paths::take();
-        let answer =
-            plan_query(&host, params, bounds(&host), None).and_then(|page| page.run_within(budget));
+        let answer = plan_query(&host, params, bounds(&host), None)
+            .and_then(|page| page.run_within(Some(budget)));
         paths::force(None);
         (answer, paths::take())
     };
@@ -2727,12 +2745,20 @@ fn a_schema_wide_sort_walks_the_index_where_fetch_and_sort_is_refused() {
 fn entity_engine(
     entities: impl IntoIterator<Item = Vec<(CellName, arkiv_db::Cell)>>,
 ) -> (arkiv_db::durable::DurableEngine, Limits) {
+    entity_engine_with(Limits::DEFAULT, entities)
+}
+
+/// [`entity_engine`] with the engine `limits` in its genesis.
+fn entity_engine_with(
+    limits: Limits,
+    entities: impl IntoIterator<Item = Vec<(CellName, arkiv_db::Cell)>>,
+) -> (arkiv_db::durable::DurableEngine, Limits) {
     use arkiv_db::{
         Budget, NamespaceName, OwnerId, WriteOp,
         durable::{DurableEngine, EngineGenesis, Initialization, Options},
     };
-    let genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
-    let limits = genesis.limits;
+    let mut genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
+    genesis.limits = limits;
     let Initialization::Committed(mut engine) = DurableEngine::initialize(
         Arc::new(MemoryVersionedStore::new()),
         genesis,
@@ -2767,6 +2793,109 @@ fn entity_engine(
     engine.prepare(branch.try_seal().unwrap()).unwrap();
     engine.commit().unwrap();
     (engine, limits)
+}
+
+/// Two hundred entities of 128 KiB (an entity's most) beside `big = true`:
+/// a page of all of them reads 25.6 MiB of rows, charged more than
+/// [`READ_BUDGET`] units (`ReadByte` 1 per byte). Without a budget, the
+/// node's default, it is answered; under that budget, as every read was
+/// before, it is refused midway, and under one that covers it it is
+/// answered alike.
+#[test]
+fn a_read_past_the_former_budget_is_answered_unless_a_budget_is_set() {
+    use arkiv_db::Cell;
+    let name = |text: &str| CellName::new(text).unwrap();
+    let (engine, limits) = entity_engine_with(
+        Limits::DEFAULT.with_value_len(arkiv::MAX_ENTITY_BYTES),
+        (0..200u64).map(|i| {
+            let blob = Value::bytes(&vec![i as u8; arkiv::MAX_ENTITY_BYTES]);
+            vec![
+                (name("big"), Cell::attribute(Value::Bool(true))),
+                (name("blob"), Cell::field(blob)),
+            ]
+        }),
+    );
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let Statement { query, .. } = parse_query("big = true").unwrap();
+    // What the page is charged: every row in full.
+    let window = Window {
+        snapshot: &snapshot,
+        query: &query,
+        limits: &limits,
+        bounds,
+        limit: 200,
+        offset: 0,
+    };
+    let mut units = Units::limit(u64::MAX);
+    assert_eq!(
+        read_page(&window, None, &mut units).unwrap().rows.len(),
+        200
+    );
+    let spent = u64::MAX - units.left;
+    assert!(spent > READ_BUDGET, "{spent}");
+    let run = |budget: Option<u64>| {
+        PageRead {
+            snapshot: snapshot.clone(),
+            query: query.clone(),
+            order: None,
+            limits,
+            bounds,
+            limit: 200,
+            offset: 0,
+            cursor: None,
+            selection: selection(Some(&json!({"key": true}))).unwrap(),
+            binding: [0; 32],
+            height: 0,
+            budget: None,
+        }
+        .run_within(budget)
+    };
+    let answered = run(None).unwrap();
+    assert_eq!(answered["data"].as_array().unwrap().len(), 200);
+    assert!(answered.get("cursor").is_none());
+    match run(Some(READ_BUDGET)) {
+        Err(ReadError::Query(q)) => {
+            assert_eq!(q.kind, QueryErrorKind::Limits);
+            assert_eq!(q.message, "the read budget is exhausted");
+        }
+        other => panic!("expected the budget's refusal, got {other:?}"),
+    }
+    assert_eq!(run(Some(spent)).unwrap(), answered);
+    assert_eq!(kind(run(Some(spent - 1))), QueryErrorKind::Limits);
+}
+
+/// The node's budget reaches each SDK read through [`plan`]: one unit
+/// refuses a count, an entity and a page, which the default (no budget)
+/// answers as the reads under the lock do.
+#[test]
+fn the_node_budget_reaches_every_sdk_read() {
+    let host = fixture();
+    let key = keys_at_head(&host)[0].clone();
+    let one = ReadLimits {
+        budget: Some(1),
+        ..ReadLimits::default()
+    };
+    for (method, params) in [
+        ("arkiv_getEntityCount", json!([{"query": "n = u64(7)"}])),
+        ("arkiv_getEntity", json!([key])),
+        ("arkiv_query", json!(["n = u64(7)"])),
+    ] {
+        let run = |reads| {
+            plan(&host, method, &params, reads)
+                .unwrap()
+                .and_then(Planned::run)
+        };
+        let answered = run(ReadLimits::default()).unwrap();
+        assert_eq!(answered, dispatch(&host, method, &params).unwrap().unwrap());
+        assert_ne!(answered, Json::Null, "{method}");
+        match run(one) {
+            Err(ReadError::Query(q)) => {
+                assert_eq!(q.message, "the read budget is exhausted", "{method}")
+            }
+            other => panic!("{method}: expected the budget's refusal, got {other:?}"),
+        }
+    }
 }
 
 /// 6,000 entities, each holding `v` (`3i`) and `w` (a permutation of
@@ -2817,12 +2946,12 @@ fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
     let bounds = ReadLimits::default().query_limits(&limits);
     let ids = |rows: &[Row]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let size = |term: &Term| {
-        let mut units = COUNT_PROBE;
+        let mut units = Units::limit(COUNT_PROBE);
         count_matches(&snapshot, &Query::term(term.clone()), bounds, &mut units).ok()
     };
     let run = |statement: &Statement, limit: usize, path: SortPath| {
         let window = window_of(&snapshot, statement, &limits, bounds, limit);
-        let mut budget = READ_BUDGET;
+        let mut budget = Units::limit(READ_BUDGET);
         paths::take();
         let rows = sort(
             &window,
@@ -2843,20 +2972,20 @@ fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
     let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
     // The count runs out of its probe: each of the 600 candidates of `c`
     // is probed on its row for two ranges.
-    let mut probe = COUNT_PROBE;
+    let mut probe = Units::limit(COUNT_PROBE);
     assert!(count_matches(&snapshot, query, bounds, &mut probe).is_err());
     // One single-term count sizes `c`, from its posting: a term lookup.
-    let mut units = READ_BUDGET;
+    let mut units = Units::limit(READ_BUDGET);
     let term = Term::eq(CellName::new("c").unwrap(), Value::str("x"));
     assert_eq!(
         count_matches(&snapshot, &Query::term(term), bounds, &mut units).unwrap(),
         600
     );
-    assert_eq!(READ_BUDGET - units, 300);
+    assert_eq!(READ_BUDGET - units.left, 300);
     assert_eq!(match_bound(query, size), Some(600));
     // A hundred rows: the walk, even were there 600 matches, passes about
     // 1,000 records and reads each row for `w`; fetch-and-sort reads 600.
-    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, READ_BUDGET).unwrap();
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, Some(READ_BUDGET)).unwrap();
     assert_eq!(path, SortPath::Fetch);
     let (fetched, taken) = run(&statement, 100, path);
     assert_eq!(taken, [0, 1, 0], "fetch-and-sort, without a walk first");
@@ -2865,7 +2994,7 @@ fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
     assert_eq!(walked, fetched);
     assert_eq!(fetched.len(), 100);
     // Twenty rows: the walk, with an allowance from its estimate.
-    let path = plan_sort(&snapshot, query, order, 0, 20, bounds, READ_BUDGET).unwrap();
+    let path = plan_sort(&snapshot, query, order, 0, 20, bounds, Some(READ_BUDGET)).unwrap();
     let SortPath::Index {
         cap,
         matches: None,
@@ -2885,10 +3014,10 @@ fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
                   (w >= u64(5990) AND v >= u64(1)) ORDER BY v:u64 DESC";
     let statement = parse_query(source).unwrap();
     let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
-    let mut probe = COUNT_PROBE;
+    let mut probe = Units::limit(COUNT_PROBE);
     assert!(count_matches(&snapshot, query, bounds, &mut probe).is_err());
     assert_eq!(match_bound(query, size), None);
-    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, READ_BUDGET).unwrap();
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, Some(READ_BUDGET)).unwrap();
     let quarter = SortPath::Index {
         cap: READ_BUDGET / 4,
         matches: None,
@@ -2905,7 +3034,7 @@ fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
         parse_query("c = str('y') AND v >= u64(1) AND w >= u64(1) ORDER BY v:u64").unwrap();
     let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
     assert_eq!(match_bound(query, size), Some(5_400));
-    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, most).unwrap();
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, Some(most)).unwrap();
     let quarter = SortPath::Index {
         cap: most / 4,
         matches: None,
@@ -3002,7 +3131,7 @@ fn a_walk_ended_by_a_range_on_the_sort_attribute_answers_the_page() {
     let run = |source: &str, limit: usize, path: SortPath| {
         let statement = parse_query(source).unwrap();
         let window = window_of(&snapshot, &statement, &limits, bounds, limit);
-        let mut budget = READ_BUDGET;
+        let mut budget = Units::limit(READ_BUDGET);
         paths::take();
         let rows = sort(
             &window,
@@ -3012,7 +3141,7 @@ fn a_walk_ended_by_a_range_on_the_sort_attribute_answers_the_page() {
         )
         .unwrap();
         let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
-        (ids, paths::take(), READ_BUDGET - budget)
+        (ids, paths::take(), READ_BUDGET - budget.left)
     };
     let cap = SortPath::Index {
         cap: 20_000,
@@ -3295,9 +3424,10 @@ fn measure_sorted_pages() {
                 for run in 0..2 {
                     let armed = trace::arm(0);
                     let started = std::time::Instant::now();
-                    let mut budget = READ_BUDGET;
+                    let mut budget = Units::limit(READ_BUDGET);
                     let path = if choose {
-                        plan_sort(&snapshot, &query, &order, 0, 20, bounds, budget).unwrap()
+                        plan_sort(&snapshot, &query, &order, 0, 20, bounds, Some(READ_BUDGET))
+                            .unwrap()
                     } else {
                         SortPath::Fetch
                     };
@@ -3309,7 +3439,7 @@ fn measure_sorted_pages() {
                     let path =
                         ["index", "fetch", "fallback"][taken.iter().position(|n| *n == 1).unwrap()];
                     row.0 = path.to_owned();
-                    row.1 = READ_BUDGET - budget;
+                    row.1 = READ_BUDGET - budget.left;
                     row.2 = loads(&traced);
                     row.3[run] = misses(&traced);
                     row.4 = elapsed.as_millis();
@@ -3497,8 +3627,17 @@ fn measure_bounded_sorts() {
         for run in 0..2 {
             let armed = trace::arm(0);
             let started = std::time::Instant::now();
-            let mut budget = READ_BUDGET;
-            let path = plan_sort(&snapshot, &query, &order, 0, limit, bounds, budget).unwrap();
+            let mut budget = Units::limit(READ_BUDGET);
+            let path = plan_sort(
+                &snapshot,
+                &query,
+                &order,
+                0,
+                limit,
+                bounds,
+                Some(READ_BUDGET),
+            )
+            .unwrap();
             paths::take();
             let rows = sort(&window, &order, path, &mut budget).unwrap();
             let elapsed = started.elapsed();
@@ -3506,13 +3645,13 @@ fn measure_bounded_sorts() {
             let taken = paths::take();
             row.0 =
                 ["index", "fetch", "fallback"][taken.iter().position(|n| *n == 1).unwrap()].into();
-            row.1 = READ_BUDGET - budget;
+            row.1 = READ_BUDGET - budget.left;
             row.2 = loads(&traced);
             row.3[run] = misses(&traced);
             row.4 = elapsed.as_millis();
             row.5 = rows.iter().map(|r| r.id.ordinal()).collect();
         }
-        let mut full = READ_BUDGET;
+        let mut full = Units::limit(READ_BUDGET);
         let expected = sort(&window, &order, SortPath::Fetch, &mut full).unwrap();
         assert_eq!(
             row.5,
@@ -3668,10 +3807,10 @@ fn measure_set_operations() {
         let mut row = (0, 0, 0);
         for _ in 0..2 {
             let armed = trace::arm(0);
-            let mut budget = READ_BUDGET;
+            let mut budget = Units::limit(READ_BUDGET);
             let count = count_matches(&snapshot, &query, bounds, &mut budget).unwrap();
             let traced = armed.finish();
-            row = (count, READ_BUDGET - budget, loads(&traced));
+            row = (count, READ_BUDGET - budget.left, loads(&traced));
         }
         eprintln!("| {label} | {} | {} | {} |", row.0, row.1, row.2);
     }
@@ -3690,10 +3829,10 @@ fn measure_set_operations() {
         let mut row = (String::new(), 0, 0);
         for _ in 0..2 {
             let armed = trace::arm(0);
-            let mut budget = READ_BUDGET;
+            let mut budget = Units::limit(READ_BUDGET);
             paths::take();
-            let answer =
-                plan_sort(&snapshot, &query, &order, 0, 20, bounds, budget).and_then(|path| {
+            let answer = plan_sort(&snapshot, &query, &order, 0, 20, bounds, Some(READ_BUDGET))
+                .and_then(|path| {
                     sort(&window, &order, path, &mut budget).map_err(|_| sort_refusal(0, 0))
                 });
             let traced = armed.finish();
@@ -3705,7 +3844,7 @@ fn measure_set_operations() {
                     .to_owned(),
                     Err(_) => "refused".to_owned(),
                 },
-                READ_BUDGET - budget,
+                READ_BUDGET - budget.left,
                 loads(&traced),
             );
         }

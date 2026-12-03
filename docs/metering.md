@@ -312,20 +312,21 @@ becomes one examined entry), and any chunk at most 1 for the driver plus
 1,023 per other posting (a list holds at most 1,023 ids), or 1 + 256 per
 other posting when all are bitmaps: two postings of full bitmaps over the
 1,027 chunks of 16.8 million ids charge 264,000 entries and lookups (2.64
-million units on the GLM schedule, about a tenth of the node's read
-budget), three about 5.3 million, and two postings of any shape at most
-about 10.5 million. A count emits no id; the matches outside a sorted
-read's index (below) are yielded from each chunk's result in id order, and
-each is then charged as that read charges it.
+million units on the GLM schedule, about a tenth of the 25-million-unit
+read budget nodes used to refuse reads at), three about 5.3 million, and
+two postings of any shape at most about 10.5 million. A count emits no id;
+the matches outside a sorted read's index (below) are yielded from each
+chunk's result in id order, and each is then charged as that read charges
+it.
 
 **Re-planning a page group.** A run stopped at 65,536 terms becomes row
 probes: the group's other source drives it, or the row map, and every
 candidate's row is loaded to test the run's literals. When the run's
 matches lie far from the cursor in id order nearly every candidate fails:
 a page over a `matchid` range of about 500,000 distinct values read 181,000
-rows that way on the 16.8-million-entity store and reached the 30 s read
-deadline without answering. A planned page read may therefore allow its
-groups one re-plan with `Budget::walk_long_runs(terms)`:
+rows that way on the 16.8-million-entity store and reached the read
+deadline (then 30 s) without answering. A planned page read may therefore
+allow its groups one re-plan with `Budget::walk_long_runs(terms)`:
 
 - The first plan of every page group is the one above. A group whose plan
   stopped a run at its cap counts its *probe misses*: candidates whose
@@ -345,8 +346,8 @@ groups one re-plan with `Budget::walk_long_runs(terms)`:
   group never re-plans again, whatever the outcome.
 - The allowance is per read, shared by its groups in the order they
   re-plan, and at most `LONG_RUN_TERMS` = 2^20 (1,048,576) terms: 10.5
-  million units of `TermVisit` on the GLM schedule, under half the node's
-  25-million-unit read budget.
+  million units of `TermVisit` on the GLM schedule, under half of the 25
+  million units a node's read is planned with when it sets no budget.
 - A completed walk keeps the ids of its direct postings from the cursor on
   and merges them as one sorted list beside its chunked postings: at most
   seven ids per term, 8 bytes each, typically one, so about 8 MiB for an
@@ -367,7 +368,10 @@ one request (an offset or sort walk) should not allow it. The node allows
 it for the page an `arkiv_query` returns only, up to what its read budget
 has left beyond a full 8 MiB page's `ReadByte`s, divided by the price of
 `TermVisit` (all of `LONG_RUN_TERMS` for a fresh request); counts never
-re-plan, and offset and sort walks are given no allowance.
+re-plan, and offset and sort walks are given no allowance. A node without a
+budget (the default; `--read-budget-units` sets one) has nothing to leave
+for the page's rows: it gives every page the allowance of a fresh request,
+whatever the request has spent, and never refuses the read for its units.
 
 Under the vectors below, a planned count of match-all is 1 + 5 = 6, of
 `Exists(price, I64)` 1 + 5 + 4 = 10, and of `NotEq(kind, "pen")` 1 + 5 + 4 + 4
@@ -434,8 +438,13 @@ and before it is used, so an `OutOfBudget` ends the read with no partial
 window, and an `Interrupt` stops it at its next charge.
 
 **A node's sorted page.** `arkiv_query` with `ORDER BY` is charged one of
-two walks to its 25-million-unit read budget, plus the planned count when
-`select.count` asks for it:
+two walks, plus the planned count when `select.count` asks for it. Below,
+"the budget" is the node's read budget (`--read-budget-units`), or 25
+million units when it sets none, the default: such a node plans every sort
+as a node with that budget does, but refuses none, neither up front nor
+when the units run out. A sort the budget would refuse up front is planned
+as one it sorts, and a fetch-and-sort after a walk that gave up runs until
+it answers or the read's deadline.
 
 - *Fetch-and-sort*: engine pages of up to 16,384 matches projecting the key
   and the sort cell (`ResultRow` 1 and `ReadByte` for the 32-byte key and
@@ -464,12 +473,13 @@ of the words or entries a chunk examines (at most 256, in all at most the
 matches); otherwise two steps per match, or 17 when a group has no positive
 literal (the row map drives it and every row is read). The walk is taken
 when it is the cheaper, with an allowance of four times its estimated units
-plus 20,000; a walk that spends it is charged what it spent and
-fetch-and-sort answers with what is left (refused up front, as below, when
-the rest cannot sort the matches). When fetch-and-sort would be refused up
-front (more matches than the budget sorts at 52 units each), the walk gets
-the whole budget if its estimate is within four budgets, and the sort is
-refused with fetch-and-sort's message otherwise or when the walk runs out.
+plus 20,000 (at most the budget); a walk that spends it is charged what it
+spent and fetch-and-sort answers with what is left (with a budget set,
+refused up front, as below, when the rest cannot sort the matches). With a
+budget set, when fetch-and-sort would be refused up front (more matches than
+the budget sorts at 52 units each), the walk gets the whole budget if its
+estimate is within four budgets, and the sort is refused with
+fetch-and-sort's message otherwise or when the walk runs out.
 
 When the matches cannot be counted within the probe, they are bounded from
 above: per group the smallest posting among its positive `Eq` and `Exists`

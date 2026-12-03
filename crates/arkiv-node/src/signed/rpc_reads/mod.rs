@@ -25,6 +25,22 @@
 //! reads the record by its key (the key map, then the row) and answers what
 //! the one-row `$key` query answered.
 //!
+//! # Units and the read budget
+//!
+//! Every read of a request is metered and its units traced. Only a node
+//! that sets a read budget ([`ReadLimits::budget`],
+//! `--read-budget-units`) refuses a read for its units: one charged more
+//! than the budget, or one whose walk an estimate shows the budget cannot
+//! finish, before it starts. By default there is none, and the read's
+//! deadline ([`super::reads`]) is the one bound of its work. Its plans are
+//! then sized as under a budget of [`READ_BUDGET`] units, the "budget" of
+//! the rest of these notes, so a read that budget would serve gets the
+//! same answer by the same sort path, and a read it would refuse runs on
+//! with the same plan less the refusal ([`Units`]). One plan differs: a
+//! page after a count or an offset walk keeps the whole long-run allowance
+//! instead of what the walk left of the budget ([`Units::plan`]), since
+//! nothing has to be left for its rows.
+//!
 //! Entities follow the user-defined-columns model: every user attribute is
 //! returned, indexed or not, but a predicate on a user name only ever
 //! matches an indexed one ([`arkiv_db::CellKind::Attribute`]). Refused
@@ -36,19 +52,19 @@
 //! creation order: by block, then transaction, then operation. An `offset`
 //! first walks past that many matches reading ids only, then reads on from
 //! the last of them ([`Snapshot::cursor_after`]); it costs the walk, metered
-//! against the read budget like any other read. An offset above the node's
+//! like any other read. An offset above the node's
 //! [`ReadLimits::max_offset`] (`--read-max-offset`) is refused when the read
 //! is planned, before any snapshot is pinned; one beside a cursor is ignored.
 //!
 //! Offset and sort walks read engine pages of up to
 //! [`ReadLimits::WALK_PAGE`] rows, so a group is planned once per such page
-//! rather than once per genesis page. A walk the read budget cannot finish is
-//! refused up front, before any of it runs (`unaffordable`): an offset past
-//! more matches, or a sort of more matches, than the budget pays for at the
-//! least a match can be charged. The match count comes from a small probe
-//! (posting sizes usually decide it); when the probe cannot, the walk runs
-//! under the budget as before. Only reads that the budget would have ended
-//! anyway are refused, and sooner.
+//! rather than once per genesis page. With a budget set, a walk it cannot
+//! finish is refused up front, before any of it runs (`unaffordable`): an
+//! offset past more matches, or a sort of more matches, than the budget
+//! pays for at the least a match can be charged. The match count comes from
+//! a small probe (posting sizes usually decide it); when the probe cannot,
+//! the walk runs under the budget as before. Only reads that the budget
+//! would have ended anyway are refused, and sooner.
 //!
 //! `ORDER BY name:type [ASC|DESC]` sorts by one attribute, read as one type
 //! whether or not it is indexed; an entity without it, or holding another
@@ -80,12 +96,15 @@
 //! `unaffordable`, or the bound of the smallest posting of each group when
 //! that count runs out of its probe, the attribute's existence posting size
 //! and the live count) is lower than fetch-and-sort's, and is allowed a few
-//! times its estimated units before it gives up and fetch-and-sort answers
-//! with the rest of the budget. A query beyond the read bounds keeps the scan
-//! fallback's fetch-and-sort. Every walk is charged to the read budget, so
-//! a sort neither path can finish within it is refused as `limits`; when
-//! fetch-and-sort would be refused up front, the index walk is tried first
-//! if its estimate is within reach. Sorted pages have no cursor: they page
+//! times its estimated units (at most the budget) before it gives up and
+//! fetch-and-sort answers with the rest. A query beyond the read bounds
+//! keeps the scan fallback's fetch-and-sort. With a budget set every walk
+//! is charged to it, so a sort neither path can finish within it is refused
+//! as `limits`; when fetch-and-sort would be refused up front, the index
+//! walk is tried first, with the whole budget, if its estimate is within
+//! reach. Without one no sort is refused for its size: it is planned as one
+//! the budget sorts, and fetch-and-sort, after a walk that gave up, runs to
+//! its end or the read's deadline. Sorted pages have no cursor: they page
 //! by `offset`, pinned with `atBlock` for a consistent order, and a
 //! `cursor` beside `ORDER BY` is refused. `select.count` adds the match
 //! set's size from the planned count path.
@@ -114,6 +133,15 @@ use std::{
 };
 use syntax::parse_query;
 
+/// The units a read is planned with when the node sets no budget
+/// ([`ReadLimits::budget`]), and the budget it refused reads at before
+/// (`--read-budget-units 25000000`). Unlimited reads size their plans from
+/// it as a read with this budget does: the allowance of an index walk
+/// before fetch-and-sort, the matches a sort takes as counted, the long
+/// runs a page may walk (a fresh read's, whatever the request has spent:
+/// [`Units::plan`]). A read such a budget would serve therefore gets the
+/// same answer by the same sort path; a read it would have refused runs
+/// on, until it answers or its deadline stops it.
 pub(super) const READ_BUDGET: u64 = 25_000_000;
 const RESPONSE_CAP: usize = 8 * 1024 * 1024;
 /// The bytes a page's entities may take: the response cap less room for the
@@ -204,10 +232,17 @@ struct Cursors {
 
 static CURSORS: OnceLock<Mutex<Cursors>> = OnceLock::new();
 
-/// Plans and runs an SDK read under the default read limits, or `None` for
-/// another method.
+/// Plans and runs an SDK read under the default read limits and a budget of
+/// [`READ_BUDGET`] units, or `None` for another method. It runs where it is
+/// called (under the node lock, in the JSON-RPC dispatch), with no deadline
+/// to stop it, so it keeps that budget; the node serves the reads that can
+/// run long detached instead ([`detached`]).
 pub fn dispatch(host: &Host, method: &str, params: &Json) -> Option<Read<Json>> {
-    plan(host, method, params, ReadLimits::default()).map(|planned| planned.and_then(Planned::run))
+    let limits = ReadLimits {
+        budget: Some(READ_BUDGET),
+        ..ReadLimits::default()
+    };
+    plan(host, method, params, limits).map(|planned| planned.and_then(Planned::run))
 }
 
 /// The methods whose evaluation runs after the node lock is released.
@@ -226,6 +261,8 @@ pub enum Planned {
         snapshot: Snapshot,
         query: Query,
         bounds: QueryLimits,
+        /// The node's read budget ([`ReadLimits::budget`]).
+        budget: Option<u64>,
     },
     Page(Box<PageRead>),
     /// `arkiv_getEntity`: the entity bound to a key, or `null`.
@@ -238,6 +275,8 @@ pub struct EntityRead {
     snapshot: Snapshot,
     key: RecordKey,
     bounds: QueryLimits,
+    /// The node's read budget ([`ReadLimits::budget`]).
+    budget: Option<u64>,
 }
 
 pub struct PageRead {
@@ -253,17 +292,24 @@ pub struct PageRead {
     selection: Selection,
     binding: [u8; 32],
     height: u64,
+    /// The node's read budget ([`ReadLimits::budget`]); `None` as planned
+    /// by [`plan_query`].
+    budget: Option<u64>,
 }
 
 /// Validates an SDK read and pins its snapshot, or `None` for another method.
-/// `reads` supplies the node's query bounds.
+/// `reads` supplies the node's query bounds and read budget.
 pub fn plan(host: &Host, method: &str, params: &Json, reads: ReadLimits) -> Option<Read<Planned>> {
     let bounds = reads.query_limits(&host.genesis.genesis.limits);
     Some(match method {
-        "arkiv_query" => plan_query(host, params, bounds, reads.max_offset)
-            .map(|page| Planned::Page(Box::new(page))),
-        "arkiv_getEntity" => plan_entity(host, params, bounds).map(Planned::Entity),
-        "arkiv_getEntityCount" => plan_count(host, params, bounds),
+        "arkiv_query" => plan_query(host, params, bounds, reads.max_offset).map(|page| {
+            Planned::Page(Box::new(PageRead {
+                budget: reads.budget,
+                ..page
+            }))
+        }),
+        "arkiv_getEntity" => plan_entity(host, params, bounds, reads.budget).map(Planned::Entity),
+        "arkiv_getEntityCount" => plan_count(host, params, bounds, reads.budget),
         "arkiv_getBlockTiming" => empty_params(params)
             .and_then(|()| {
                 let current_block_time = host.head.timestamp_ms / 1000;
@@ -294,9 +340,9 @@ impl Planned {
                 snapshot,
                 query,
                 bounds,
+                budget,
             } => {
-                let mut budget = READ_BUDGET;
-                let n = count_matches(&snapshot, &query, bounds, &mut budget)?;
+                let n = count_matches(&snapshot, &query, bounds, &mut Units::new(budget))?;
                 if n > 9_007_199_254_740_991 {
                     return Err(limits("the count exceeds the JSON safe-integer range").into());
                 }
@@ -321,33 +367,94 @@ fn exhausted() -> ReadError {
     limits("the read budget is exhausted").into()
 }
 
-/// Charges a read's spent units to the request's `budget`.
-fn charge(budget: &mut u64, receipt: &arkiv_db::Receipt) -> Read<()> {
-    super::read_trace::note_units(receipt.spent.units());
-    *budget = budget
-        .checked_sub(receipt.spent.units())
-        .ok_or_else(exhausted)?;
-    Ok(())
+/// What a request may still spend, its every read charged here. With a
+/// budget (`limited`) `left` is what remains of it, and a read that would
+/// spend more is refused. Without one `left` counts down from
+/// [`READ_BUDGET`] (never below zero) and refuses nothing: the reads run
+/// unlimited and are stopped by the read's interrupt alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Units {
+    left: u64,
+    limited: bool,
+}
+
+impl Units {
+    /// A request under the node's `budget`, or unlimited with `None`.
+    fn new(budget: Option<u64>) -> Self {
+        Self {
+            left: budget.unwrap_or(READ_BUDGET),
+            limited: budget.is_some(),
+        }
+    }
+
+    /// A budget of exactly `units`, as of a probe.
+    const fn limit(units: u64) -> Self {
+        Self {
+            left: units,
+            limited: true,
+        }
+    }
+
+    /// The budget, `None` when there is none.
+    fn budget(self) -> Option<u64> {
+        self.limited.then_some(self.left)
+    }
+
+    /// The units the next page's plan is sized with ([`long_run_terms`]):
+    /// what is left of a budget, so that a walk leaves room for the page's
+    /// rows; all of [`READ_BUDGET`] without one, where nothing has to be
+    /// left. A read that has spent more than [`READ_BUDGET`] on its count
+    /// or offset walk therefore still plans its page by the range's
+    /// postings instead of testing the range row by row.
+    fn plan(self) -> u64 {
+        if self.limited { self.left } else { READ_BUDGET }
+    }
+
+    /// The engine budget of the next native read: what is left, or no
+    /// limit; interruptible, planned, admitted against `bounds`.
+    fn read(self, bounds: QueryLimits) -> Budget {
+        if self.limited {
+            read_budget(self.left, bounds)
+        } else {
+            Budget::unlimited()
+                .interruptible()
+                .planned()
+                .with_query_limits(bounds)
+        }
+    }
+
+    /// Charges a read's spent units.
+    fn charge(&mut self, receipt: &arkiv_db::Receipt) -> Read<()> {
+        super::read_trace::note_units(receipt.spent.units());
+        self.spend(receipt.spent.units())
+    }
+
+    /// Takes `units` from what is left: refused past a budget, and down to
+    /// zero at most without one.
+    fn spend(&mut self, units: u64) -> Read<()> {
+        self.left = if self.limited {
+            self.left.checked_sub(units).ok_or_else(exhausted)?
+        } else {
+            self.left.saturating_sub(units)
+        };
+        Ok(())
+    }
 }
 
 /// How many live entities match `query`, by the planned count (posting
-/// sizes where they decide it), charged to `budget`.
+/// sizes where they decide it), charged to `units`.
 fn count_matches(
     snapshot: &Snapshot,
     query: &Query,
     bounds: QueryLimits,
-    budget: &mut u64,
+    units: &mut Units,
 ) -> Read<u64> {
     match snapshot
-        .try_count(
-            arkiv::entity_namespace(),
-            query,
-            read_budget(*budget, bounds),
-        )
+        .try_count(arkiv::entity_namespace(), query, units.read(bounds))
         .map_err(Error::from)?
     {
         Ok(count) => {
-            charge(budget, &count.receipt)?;
+            units.charge(&count.receipt)?;
             Ok(count.value)
         }
         // Before the entity namespace exists there are no entities.
@@ -356,7 +463,7 @@ fn count_matches(
     }
 }
 
-/// One native page of entities, charged to `budget`, or `None` before the
+/// One native page of entities, charged to `units`, or `None` before the
 /// entity namespace exists. `long_runs`: the value terms its re-planned
 /// groups may walk ([`long_run_terms`]).
 #[allow(clippy::too_many_arguments)]
@@ -368,7 +475,7 @@ fn native_page(
     cursor: Option<&Cursor>,
     bounds: QueryLimits,
     long_runs: u64,
-    budget: &mut u64,
+    units: &mut Units,
 ) -> Read<Option<QueryPage>> {
     match snapshot
         .try_query(
@@ -377,12 +484,12 @@ fn native_page(
             projection,
             limit,
             cursor,
-            read_budget(*budget, bounds).walk_long_runs(long_runs),
+            units.read(bounds).walk_long_runs(long_runs),
         )
         .map_err(Error::from)?
     {
         Ok(metered) => {
-            charge(budget, &metered.receipt)?;
+            units.charge(&metered.receipt)?;
             Ok(Some(metered.value))
         }
         Err(r) if r.reason == arkiv_db::Rejection::UnknownNamespace => Ok(None),
@@ -390,7 +497,12 @@ fn native_page(
     }
 }
 
-fn plan_count(host: &Host, params: &Json, bounds: QueryLimits) -> Read<Planned> {
+fn plan_count(
+    host: &Host,
+    params: &Json,
+    bounds: QueryLimits,
+    budget: Option<u64>,
+) -> Read<Planned> {
     let empty = json!({});
     let options = if params.is_null() {
         &empty
@@ -419,6 +531,7 @@ fn plan_count(host: &Host, params: &Json, bounds: QueryLimits) -> Read<Planned> 
         snapshot: host.state(height)?,
         query,
         bounds,
+        budget,
     })
 }
 
@@ -561,7 +674,12 @@ fn entity_key(arg: &Json) -> Result<&str> {
 /// only live ones. Read by the key (the key map, then the row), with the
 /// checks, the answer and the errors of the one-row `$key` query it is
 /// equivalent to ([`plan_entity_query`]).
-fn plan_entity(host: &Host, params: &Json, bounds: QueryLimits) -> Read<EntityRead> {
+fn plan_entity(
+    host: &Host,
+    params: &Json,
+    bounds: QueryLimits,
+    budget: Option<u64>,
+) -> Read<EntityRead> {
     let args = params
         .as_array()
         .filter(|p| !p.is_empty() && p.len() <= 2)
@@ -581,6 +699,7 @@ fn plan_entity(host: &Host, params: &Json, bounds: QueryLimits) -> Read<EntityRe
         snapshot: host.state(height)?,
         key,
         bounds,
+        budget,
     })
 }
 
@@ -610,25 +729,25 @@ fn plan_entity_query(host: &Host, params: &Json, bounds: QueryLimits) -> Read<Pa
 
 impl EntityRead {
     /// The entity, or `null`: a record read by key, charged to the read
-    /// budget. Its row is projected and size-checked as the one-row page of
-    /// the `$key` query was: an entity alone above the page's share of the
-    /// 8 MiB response cap is refused with the same message. (The page
-    /// around it added under 4 KiB, so the cap of the whole response never
-    /// decided.)
+    /// budget, if any. Its row is projected and size-checked as the one-row
+    /// page of the `$key` query was: an entity alone above the page's share
+    /// of the 8 MiB response cap is refused with the same message. (The
+    /// page around it added under 4 KiB, so the cap of the whole response
+    /// never decided.)
     fn run(self) -> Read<Json> {
-        let mut budget = READ_BUDGET;
+        let mut units = Units::new(self.budget);
         let read = self
             .snapshot
             .try_get_record(
                 arkiv::entity_namespace(),
                 &self.key,
                 &Projection::ALL,
-                read_budget(budget, self.bounds),
+                units.read(self.bounds),
             )
             .map_err(Error::from)?;
         let row = match read {
             Ok(read) => {
-                charge(&mut budget, &read.receipt)?;
+                units.charge(&read.receipt)?;
                 read.value
             }
             // Before the entity namespace exists there are no entities.
@@ -762,17 +881,19 @@ fn plan_query(
         selection,
         binding,
         height,
+        budget: None,
     })
 }
 
 impl PageRead {
     fn run(self) -> Read<Json> {
-        self.run_within(READ_BUDGET)
+        let budget = self.budget;
+        self.run_within(budget)
     }
 
     /// The page, every read of the request (count, offset or sort walk,
-    /// rows) charged to one `budget`.
-    fn run_within(self, mut budget: u64) -> Read<Json> {
+    /// rows) charged to one `budget`, or to none.
+    fn run_within(self, budget: Option<u64>) -> Read<Json> {
         let Self {
             snapshot,
             query,
@@ -785,7 +906,9 @@ impl PageRead {
             selection,
             binding,
             height,
+            budget: _,
         } = self;
+        let mut units = Units::new(budget);
         // A sorted page chooses its path first: the up-front refusal of a
         // sort applies to fetch-and-sort, and only when the index walk
         // cannot take the sort instead.
@@ -795,7 +918,9 @@ impl PageRead {
             )?),
             _ => None,
         };
-        if selection.rows
+        // Only a budget refuses a walk up front.
+        if let Some(budget) = budget
+            && selection.rows
             && sort_path.is_none()
             && let Some(refusal) =
                 unaffordable(&snapshot, &query, order.as_ref(), offset, bounds, budget)
@@ -806,9 +931,9 @@ impl PageRead {
             None
         } else if scans(&query, bounds) {
             // Beyond the bounds the count scans, as its page does.
-            Some(scan_count(&snapshot, &query, &limits, bounds, &mut budget)?)
+            Some(scan_count(&snapshot, &query, &limits, bounds, &mut units)?)
         } else {
-            Some(count_matches(&snapshot, &query, bounds, &mut budget)?)
+            Some(count_matches(&snapshot, &query, bounds, &mut units)?)
         };
         if !selection.rows {
             return page_result(Vec::new(), None, binding, height, count);
@@ -825,7 +950,7 @@ impl PageRead {
         // a further match exists. A sorted page has none.
         let (rows, mut next) = match &order {
             None => {
-                let page = read_page(&window, cursor, &mut budget)?;
+                let page = read_page(&window, cursor, &mut units)?;
                 (page.rows, page.next)
             }
             Some(order) => (
@@ -833,7 +958,7 @@ impl PageRead {
                     &window,
                     order,
                     sort_path.unwrap_or(SortPath::Fetch),
-                    &mut budget,
+                    &mut units,
                 )?,
                 None,
             ),
@@ -909,7 +1034,8 @@ fn least_per_match(pricing: &PriceSchedule, bytes: u64) -> u64 {
 /// least [`least_per_match`]. `None` when the walk may fit, when there is no
 /// walk, or when a [`COUNT_PROBE`] count cannot size the match set (the
 /// walk then runs under the budget as before). The scan fallback has its own
-/// row bound and is never refused here.
+/// row bound and is never refused here. Only a node's budget refuses a walk
+/// up front: without one this is not asked.
 fn unaffordable(
     snapshot: &Snapshot,
     query: &Query,
@@ -929,8 +1055,7 @@ fn unaffordable(
     if order.is_none() && offset <= most {
         return None;
     }
-    let mut probe = COUNT_PROBE;
-    let matches = count_matches(snapshot, query, bounds, &mut probe).ok()?;
+    let matches = count_matches(snapshot, query, bounds, &mut Units::limit(COUNT_PROBE)).ok()?;
     match order {
         None => {
             let skipped = offset.min(matches);
@@ -975,7 +1100,8 @@ enum SortPath {
     /// From the sort attribute's index ([`indexed_page`]), allowed `cap`
     /// units. When `refusal` is set fetch-and-sort was refused up front and
     /// an exhausted walk is refused with it; otherwise a walk that spends
-    /// its cap below the read budget gives up for fetch-and-sort.
+    /// its cap below the read budget, or with none, gives up for
+    /// fetch-and-sort.
     Index {
         cap: u64,
         matches: Option<u64>,
@@ -1126,15 +1252,19 @@ fn walk_estimate(
 /// walk, from three [`COUNT_PROBE`] counts that are not charged to the
 /// read (as [`unaffordable`]'s is not): the matches, the records holding
 /// the sort attribute (its existence posting's size) and the live records.
+/// Without a `budget` the plan is sized by [`READ_BUDGET`] and nothing is
+/// refused: the plan is the one that budget gives, and a sort it would
+/// refuse is planned as one it sorts.
 ///
 /// Fetch-and-sort reads every match's row: about `matches · (1 +
 /// ROW_LOAD)` steps. The index walk is taken when its [`walk_estimate`] is
 /// lower, allowed [`WALK_SLACK`] times its estimated units (plus
-/// [`COUNT_PROBE`]) before it gives up for fetch-and-sort. When
-/// fetch-and-sort would be refused up front (more matches than the budget
-/// sorts at [`least_per_match`]) the walk takes the whole budget if its
-/// estimate is within [`WALK_SLACK`] times it, and the sort is refused only
-/// otherwise, or when the walk runs out.
+/// [`COUNT_PROBE`]), at most the budget, before it gives up for
+/// fetch-and-sort. When fetch-and-sort would be refused up front (a budget
+/// is set, and the matches are more than it sorts at [`least_per_match`])
+/// the walk takes the whole budget if its estimate is within
+/// [`WALK_SLACK`] times it, and the sort is refused only otherwise, or when
+/// the walk runs out.
 ///
 /// When the matches cannot be counted within the probe, they are bounded
 /// from above by the sizes of the query's positive `Eq` and `Exists`
@@ -1154,16 +1284,16 @@ fn plan_sort(
     offset: u64,
     limit: usize,
     bounds: QueryLimits,
-    budget: u64,
+    budget: Option<u64>,
 ) -> std::result::Result<SortPath, QueryError> {
+    let limited = budget.is_some();
+    let budget = budget.unwrap_or(READ_BUDGET);
     let most = budget / least_per_match(snapshot.pricing(), KEY_BYTES);
-    let probe = |query: &Query| {
-        let mut units = COUNT_PROBE;
-        count_matches(snapshot, query, bounds, &mut units).ok()
-    };
+    let probe =
+        |query: &Query| count_matches(snapshot, query, bounds, &mut Units::limit(COUNT_PROBE)).ok();
     let matches = probe(query);
     let refusal = matches
-        .filter(|&matches| matches > most)
+        .filter(|&matches| limited && matches > most)
         .map(|matches| sort_refusal(matches, most));
     #[cfg(test)]
     if let Some(forced) = paths::forced() {
@@ -1292,8 +1422,8 @@ fn bounded_path(
     }
 }
 
-/// A sorted page by `path` (see [`plan_sort`]), charged to `budget`.
-fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) -> Read<Vec<Row>> {
+/// A sorted page by `path` (see [`plan_sort`]), charged to `units`.
+fn sort(window: &Window<'_>, order: &Order, path: SortPath, units: &mut Units) -> Read<Vec<Row>> {
     let SortPath::Index {
         cap,
         matches,
@@ -1303,11 +1433,15 @@ fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) ->
         super::read_trace::note_sort("fetch");
         #[cfg(test)]
         paths::taken(paths::Path::Fetch);
-        return sorted_page(window, order, budget);
+        return sorted_page(window, order, units);
     };
-    let cap = cap.min(*budget);
+    // A budget's remainder bounds the walk; without one its allowance does.
+    let cap = match units.budget() {
+        Some(left) => cap.min(left),
+        None => cap,
+    };
     super::read_trace::note_sort("index");
-    if let Some(rows) = indexed_page(window, order, cap, budget)? {
+    if let Some(rows) = indexed_page(window, order, cap, units)? {
         #[cfg(test)]
         paths::taken(paths::Path::Index);
         return Ok(rows);
@@ -1317,21 +1451,23 @@ fn sort(window: &Window<'_>, order: &Order, path: SortPath, budget: &mut u64) ->
         return Err(refusal.into());
     }
     // A walk that had the whole budget leaves none.
-    if *budget == 0 {
+    if units.budget() == Some(0) {
         return Err(exhausted());
     }
     super::read_trace::note_sort("fallback");
     #[cfg(test)]
     paths::taken(paths::Path::Fallback);
-    let most = *budget / least_per_match(window.snapshot.pricing(), KEY_BYTES);
-    if let Some(matches) = matches.filter(|&matches| matches > most) {
-        return Err(sort_refusal(matches, most).into());
+    if let Some(left) = units.budget() {
+        let most = left / least_per_match(window.snapshot.pricing(), KEY_BYTES);
+        if let Some(matches) = matches.filter(|&matches| matches > most) {
+            return Err(sort_refusal(matches, most).into());
+        }
     }
-    sorted_page(window, order, budget)
+    sorted_page(window, order, units)
 }
 
 /// An `ORDER BY` page read from the sort attribute's index, charged to
-/// `budget`: the keys of the `[offset, offset + limit)` window from
+/// `units`: the keys of the `[offset, offset + limit)` window from
 /// [`Snapshot::try_sorted`] with at most `cap` units, then their rows, read
 /// in full by key as [`sorted_page`] reads its window's. The rows are
 /// exactly those [`sorted_page`] reads. `None` when the walk ran out of
@@ -1340,7 +1476,7 @@ fn indexed_page(
     window: &Window<'_>,
     order: &Order,
     cap: u64,
-    budget: &mut u64,
+    units: &mut Units,
 ) -> Read<Option<Vec<Row>>> {
     let &Window {
         snapshot,
@@ -1368,24 +1504,30 @@ fn indexed_page(
         .map_err(Error::from)?
     {
         Ok(read) => {
-            charge(budget, &read.receipt)?;
+            units.charge(&read.receipt)?;
             let keys = read
                 .value
                 .into_iter()
                 .map(|row| row.key.ok_or(ErrorCode::StorageCorrupt))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            read_rows(snapshot, &keys, bounds, budget).map(Some)
+            read_rows(snapshot, &keys, bounds, units).map(Some)
         }
         // Before the entity namespace exists there are no entities.
         Err(r) if r.reason == arkiv_db::Rejection::UnknownNamespace => Ok(Some(Vec::new())),
-        Err(r) if r.reason == arkiv_db::Rejection::OutOfBudget && cap < *budget => {
+        // A walk with its own allowance leaves the rest for fetch-and-sort;
+        // one that had all of a budget leaves none.
+        Err(r)
+            if r.reason == arkiv_db::Rejection::OutOfBudget
+                && units.budget().is_none_or(|left| cap < left) =>
+        {
             super::read_trace::note_units(r.receipt.spent.units());
-            *budget -= r.receipt.spent.units().min(*budget);
+            let spent = r.receipt.spent.units().min(units.left);
+            units.spend(spent)?;
             Ok(None)
         }
         Err(r) if r.reason == arkiv_db::Rejection::OutOfBudget => {
             super::read_trace::note_units(r.receipt.spent.units());
-            *budget = 0;
+            units.left = 0;
             Ok(None)
         }
         Err(r) => Err(read_error(r)),
@@ -1483,7 +1625,11 @@ fn native_query(query: &Query, bounds: QueryLimits) -> Query {
 /// Without a cursor, the first `offset` matches are skipped: by id alone on
 /// the indexed path, then the page reads on after the last of them. An
 /// offset at or past the end gives an empty page without a continuation.
-fn read_page(window: &Window<'_>, mut cursor: Option<Cursor>, budget: &mut u64) -> Read<QueryPage> {
+fn read_page(
+    window: &Window<'_>,
+    mut cursor: Option<Cursor>,
+    units: &mut Units,
+) -> Read<QueryPage> {
     let &Window {
         snapshot,
         query,
@@ -1509,7 +1655,7 @@ fn read_page(window: &Window<'_>, mut cursor: Option<Cursor>, budget: &mut u64) 
                 cursor.as_ref(),
                 bounds,
                 0,
-                budget,
+                units,
             )?
             else {
                 return end(Vec::new());
@@ -1547,8 +1693,8 @@ fn read_page(window: &Window<'_>, mut cursor: Option<Cursor>, budget: &mut u64) 
             page_size,
             cursor.as_ref(),
             bounds,
-            long_run_terms(snapshot.pricing(), *budget),
-            budget,
+            long_run_terms(snapshot.pricing(), units.plan()),
+            units,
         )?
         else {
             // Before the entity namespace exists there are no entities.
@@ -1605,7 +1751,7 @@ fn scan_count(
     query: &Query,
     limits: &Limits,
     bounds: QueryLimits,
-    budget: &mut u64,
+    units: &mut Units,
 ) -> Read<u64> {
     let all = Query::match_all();
     let projection = scan_projection(query, limits, false, None);
@@ -1619,7 +1765,7 @@ fn scan_count(
             cursor.as_ref(),
             bounds,
             0,
-            budget,
+            units,
         )?
         else {
             return Ok(0);
@@ -1678,11 +1824,11 @@ impl Ord for Ranked<'_> {
 /// Every match is visited, reading only its key and sort cell (whatever its
 /// kind: the sort reads unindexed attributes too), and the first
 /// `offset + limit` in order are kept in a bounded heap; then the window's
-/// rows are read in full by key. The walk is charged to `budget`, so a match
-/// set too large to sort within the read budget is refused as `limits`. The
-/// scan fallback reads only the cells it needs and stops at [`SCAN_ROWS`]
-/// like a page.
-fn sorted_page(window: &Window<'_>, order: &Order, budget: &mut u64) -> Read<Vec<Row>> {
+/// rows are read in full by key. The walk is charged to `units`, so with a
+/// budget a match set too large to sort within it is refused as `limits`.
+/// The scan fallback reads only the cells it needs and stops at
+/// [`SCAN_ROWS`] like a page.
+fn sorted_page(window: &Window<'_>, order: &Order, units: &mut Units) -> Read<Vec<Row>> {
     let &Window {
         snapshot,
         query,
@@ -1718,7 +1864,7 @@ fn sorted_page(window: &Window<'_>, order: &Order, budget: &mut u64) -> Read<Vec
             cursor.as_ref(),
             bounds,
             0,
-            budget,
+            units,
         )?
         else {
             return Ok(Vec::new());
@@ -1755,16 +1901,16 @@ fn sorted_page(window: &Window<'_>, order: &Order, budget: &mut u64) -> Read<Vec
         .skip(start)
         .take(limit)
         .map(|ranked| &ranked.key);
-    read_rows(snapshot, window, bounds, budget)
+    read_rows(snapshot, window, bounds, units)
 }
 
 /// The rows of a sorted page's window, in full, read by key and charged to
-/// `budget`: the last step of either path.
+/// `units`: the last step of either path.
 fn read_rows<'k>(
     snapshot: &Snapshot,
     keys: impl IntoIterator<Item = &'k RecordKey>,
     bounds: QueryLimits,
-    budget: &mut u64,
+    units: &mut Units,
 ) -> Read<Vec<Row>> {
     let mut rows = Vec::new();
     for key in keys {
@@ -1773,11 +1919,11 @@ fn read_rows<'k>(
                 arkiv::entity_namespace(),
                 key,
                 &Projection::ALL,
-                read_budget(*budget, bounds),
+                units.read(bounds),
             )
             .map_err(Error::from)?
             .map_err(read_error)?;
-        charge(budget, &read.receipt)?;
+        units.charge(&read.receipt)?;
         rows.push(read.value.ok_or(ErrorCode::StorageCorrupt)?);
     }
     Ok(rows)

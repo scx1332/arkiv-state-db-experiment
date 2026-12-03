@@ -128,13 +128,15 @@ consistently.
 
 An offset is a walk: the node reads the skipped matches' ids (engine pages of
 16,384) and then reads on after the last of them, all charged to the
-request's read budget; `select.count` is the planned count (stored posting
-sizes where they decide it), charged to the same budget. A deep offset is
-refused as `-32004` (`limits`) rather than scanned for free: at once when it
-is above the node's `--read-max-offset` (default 100,000, about 7 s of walk
-on the Sourcify store; `0` turns it off), and otherwise before the walk when
-posting sizes show that it passes more matches than the budget pays for
-(1,250,000 at 20 units a match). Deeper pages follow the cursor. A query beyond
+request's read units; `select.count` is the planned count (stored posting
+sizes where they decide it), charged alike. A deep offset is refused as
+`-32004` (`limits`) rather than scanned for free when it is above the node's
+`--read-max-offset` (default 100,000, about 7 s of walk on the Sourcify
+store; `0` turns it off). Below that it runs until it answers or the read's
+deadline; a node run with `--read-budget-units` also refuses it before the
+walk when posting sizes show that it passes more matches than the budget
+pays for (1,250,000 at 20 units a match under 25 million units). Deeper
+pages follow the cursor. A query beyond
 the group and literal bounds (an untyped `EXISTS(x)` is nine groups) takes
 the scan fallback for its page, its offset and its `select.count` alike;
 `arkiv_getEntityCount` still refuses it. `ORDER BY` answers what
@@ -148,10 +150,12 @@ set ("the 20 newest"), large for a small one, which fetch-and-sort keeps. A
 range on the sort attribute in every OR branch (the page after a value
 already seen) starts and ends the walk at its bounds. The node estimates
 both from posting sizes and takes the cheaper; an index walk far past its
-estimate gives way to fetch-and-sort. A sort neither can
-finish within the budget is refused as `limits`, at once when posting sizes
-show more than 480,769 matches (52 units a match) and the index walk is not
-estimated to fit. A query beyond the group and literal bounds keeps
+estimate gives way to fetch-and-sort. No sort is refused for its size by
+default: it answers or ends at the read's deadline. On a node run with
+`--read-budget-units`, a sort neither can finish within the budget is
+refused as `limits`, at once when posting sizes show more matches than it
+sorts (480,769 at 52 units a match under 25 million units) and the index
+walk is not estimated to fit. A query beyond the group and literal bounds keeps
 fetch-and-sort over its scan fallback.
 
 Upstream orders matches, and `ORDER BY` ties, by creating transaction, then
@@ -207,10 +211,10 @@ also gets status 429 (a batch keeps per-entry errors). A detached read waits
 for the node mutex to pin its snapshot for about a second, like a native read,
 and then answers the same way; it used to wait up to `--read-deadline-secs`.
 A detached read running
-longer than `--read-deadline-secs` (default 30) answers code `-32000`, message
+longer than `--read-deadline-secs` (default 15) answers code `-32000`, message
 `ReadDeadlineExceeded`; one whose HTTP client disconnects is abandoned. Either
-way its walk stops at the next metering charge. Results, budgets and cursors
-are otherwise unchanged.
+way its walk stops at the next metering charge. Results and cursors are
+otherwise unchanged.
 
 Both are evaluated by a cost-based plan: each AND-group is driven by its
 smallest index posting whatever the clause order, other postings are checked
@@ -224,8 +228,12 @@ JSON responses are capped at 8 MiB. WebSocket sessions and subscriptions have
 additional bounded limits and disconnect rather than silently skip blocks if
 they fall too far behind.
 
-Queries have a shared 25-million-unit read budget: a request's count, offset
-walk and rows all draw on it. Larger Boolean expressions
+A request's count, offset walk and rows are metered in read units and
+traced, but by default no unit limit refuses them: the deadline is the bound.
+A node run with `--read-budget-units N` gives each query, count and entity
+read a budget of `N` units, which a query's count, offset walk and rows all
+draw on (25,000,000 was the fixed budget before); a request charged more is
+refused as `-32004`, message `the read budget is exhausted`. Larger Boolean expressions
 can use a bounded scan of at most 4,096 rows when the native index query limit
 cannot represent them. Pagination caches at most 1,024 native cursors; cursors
 expire after restart or eviction and bind to the chain, snapshot, query and

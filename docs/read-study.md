@@ -535,7 +535,11 @@ In the order of what the measurements say each costs on the new build.
    because postings are combined by chunk; that is in `docs/metering.md`.
    Steps of an index walk cost as much as row reads and take far less
    time. Whether units should follow the time more closely is a pricing
-   question.
+   question. Decided on 2026-12-03: no unit limit by default; units are
+   still charged and traced, and the read deadline, lowered to 15 s, is the
+   one bound of a read. `--read-budget-units N` sets a budget again
+   (`25000000` restores the former one); plans are sized by 25 million units
+   either way (`CHANGELOG.md`, Unreleased).
 4. **A release.** The read-path changes need no migration and no new state
    layout: `0.2.0-alpha.1` state is read as it is, and the answers are the
    same (the differential check). They are on `main`, not in a release.

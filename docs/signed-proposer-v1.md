@@ -258,7 +258,7 @@ blocking thread after releasing it. A REST read gives back its admission slot
 once admitted. At most `--read-concurrency` (1–64, default 4) detached reads
 run at once; another is refused at once with `ServerBusy` (HTTP 429, JSON-RPC
 code `-32010`). A detached read running past `--read-deadline-secs` (1–3600,
-default 30) answers `ReadDeadlineExceeded` (HTTP 503, JSON-RPC code `-32000`),
+default 15) answers `ReadDeadlineExceeded` (HTTP 503, JSON-RPC code `-32000`),
 and one whose client disconnects is abandoned; its metered walk stops at the
 next charge and releases its permit. Status, headers, accounts, `eth_*` reads,
 transaction admission and block production therefore do not wait for a
@@ -305,11 +305,27 @@ or `--read-max-literals` (1–256) raise them for these reads; consensus never
 sees either option, since block execution (the expiry sweep included) only
 runs unplanned single-literal reads under the genesis limits. Their offset
 and sort walks read engine pages of 16,384 rows (a local read's own page
-bound), so a group is planned once per such page, and a walk the read budget
-cannot finish is refused before it starts when stored posting sizes show it
-(see the [API reference](node-api-reference.md)). An `arkiv_query` `offset`
-above `--read-max-offset` (default 100,000; `0` for no limit) is refused
-before the read is planned.
+bound), so a group is planned once per such page. An `arkiv_query`
+`offset` above `--read-max-offset` (default 100,000; `0` for no limit) is
+refused before the read is planned.
+
+These three reads are metered in read units, which the read trace reports,
+but by default no unit limit refuses them: the deadline is the one bound of
+their work. `--read-budget-units N` (1,000,000 to 10^12) sets one: a read
+charged more than `N` units answers `-32004` ("the read budget is
+exhausted"), and an offset or sort walk that stored posting sizes show `N`
+cannot finish is refused before it starts (see the [API
+reference](node-api-reference.md)). `--read-budget-units 25000000` restores
+the fixed budget nodes used before. Without a budget, plans are still sized
+by those 25 million units, so a read that budget serves is answered as
+before. The trade is time and memory for answers: a read
+the budget refused within a few seconds (a sort of a million matches, a
+count over a large range, a deep offset with the limit raised) now works
+until it answers or its deadline, holding one of the `--read-concurrency`
+slots, a blocking thread and what it reads into memory for that long. A
+node under such reads answers more of them, later, and refuses others with
+`ServerBusy` while its slots are taken; a lower `--read-deadline-secs` or a
+budget bounds that again.
 
 A pinned snapshot is consistent while blocks are produced: it fixes one
 published state header, every trie node below it is a committed,

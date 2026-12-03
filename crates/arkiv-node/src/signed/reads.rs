@@ -50,6 +50,13 @@
 //!   interruptible budget) stops at the next charge and releases its
 //!   permit.
 //!
+//! Their units are metered and traced either way, but by default they
+//! refuse nothing: the deadline is the one bound of an SDK read's work.
+//! With `--read-budget-units N` ([`ReadLimits::budget`]) an SDK read is
+//! also refused once it is charged more than `N` units, or before it
+//! starts when an estimate shows it would be (see [`super::rpc_reads`]).
+//! Proofs keep their own fixed unit bound.
+//!
 //! With `--read-trace FILE` every admitted detached read also writes one
 //! line to that file when its job ends ([`super::read_trace`]): what it
 //! asked, how it ended, and what it read. The collectors are armed on the
@@ -70,14 +77,22 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Bounds of detached reads, set by `--read-concurrency`,
-/// `--read-deadline-secs`, `--read-max-groups`, `--read-max-literals` and
-/// `--read-max-offset`.
+/// `--read-deadline-secs`, `--read-budget-units`, `--read-max-groups`,
+/// `--read-max-literals` and `--read-max-offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
     /// Detached reads evaluated at once (1 to [`Self::MAX_CONCURRENCY`]).
     pub concurrency: usize,
-    /// Wall-clock limit of one detached read (1 s to [`Self::MAX_DEADLINE`]).
+    /// Wall-clock limit of one detached read (1 s to [`Self::MAX_DEADLINE`],
+    /// [`Self::DEFAULT_DEADLINE`] unless set).
     pub deadline: Duration,
+    /// Most units one `arkiv_query`, `arkiv_getEntity` or
+    /// `arkiv_getEntityCount` may be charged ([`Self::MIN_BUDGET`] to
+    /// [`Self::MAX_BUDGET`]): a read that would be charged more is refused
+    /// as `limits`, midway or, from an estimate, before it starts. `None`,
+    /// the default, refuses no read for units: they are still charged and
+    /// traced, and the deadline alone stops a long read.
+    pub budget: Option<u64>,
     /// Most AND-groups `arkiv_query` and `arkiv_getEntityCount` evaluate on
     /// the index (1 to [`Self::MAX_GROUPS`]); `None` keeps the genesis
     /// `max_groups`. A node-local admission bound of reads only: block
@@ -89,7 +104,7 @@ pub struct ReadLimits {
     /// Most matches an `arkiv_query` `offset` may skip
     /// ([`Self::DEFAULT_MAX_OFFSET`] unless set); a larger one is refused
     /// before the read is planned. `None` (`--read-max-offset 0`) leaves
-    /// offsets to the read budget alone.
+    /// offsets to the deadline (and the budget, when one is set).
     pub max_offset: Option<u64>,
 }
 
@@ -97,7 +112,8 @@ impl Default for ReadLimits {
     fn default() -> Self {
         Self {
             concurrency: 4,
-            deadline: Duration::from_secs(30),
+            deadline: Self::DEFAULT_DEADLINE,
+            budget: None,
             max_groups: None,
             max_literals: None,
             max_offset: Some(Self::DEFAULT_MAX_OFFSET),
@@ -107,14 +123,20 @@ impl Default for ReadLimits {
 
 impl ReadLimits {
     pub const MAX_CONCURRENCY: usize = 64;
+    pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(15);
     pub const MAX_DEADLINE: Duration = Duration::from_secs(3600);
+    /// The bounds of a set `budget`. Below a million units ordinary pages
+    /// of large entities are refused; a trillion is more than any read
+    /// is charged within [`Self::MAX_DEADLINE`].
+    pub const MIN_BUDGET: u64 = 1_000_000;
+    pub const MAX_BUDGET: u64 = 1_000_000_000_000;
     /// The SDK query parser's own bounds: a query expands to at most 64
     /// groups and 256 literals in all.
     pub const MAX_GROUPS: usize = 64;
     pub const MAX_LITERALS: usize = 256;
     /// The default `max_offset`. An offset walk passes about 15,000 matches
     /// a second on the 16.8-million-entity Sourcify store, so this one
-    /// answers in about 7 s, well inside the 30-second deadline.
+    /// answers in about 7 s, inside the 15-second deadline.
     pub const DEFAULT_MAX_OFFSET: u64 = 100_000;
     /// Most rows of one engine page of an SDK read. An offset or `ORDER BY`
     /// walk reads its matches in pages this large instead of the genesis
@@ -126,6 +148,9 @@ impl ReadLimits {
     pub fn validate(&self) -> Result<()> {
         if !(1..=Self::MAX_CONCURRENCY).contains(&self.concurrency)
             || !(Duration::from_secs(1)..=Self::MAX_DEADLINE).contains(&self.deadline)
+            || self
+                .budget
+                .is_some_and(|units| !(Self::MIN_BUDGET..=Self::MAX_BUDGET).contains(&units))
             || self
                 .max_groups
                 .is_some_and(|groups| !(1..=Self::MAX_GROUPS).contains(&groups))
@@ -311,6 +336,28 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn reads_have_no_unit_budget_and_a_15_second_deadline_by_default() {
+        let limits = ReadLimits::default();
+        assert_eq!(limits.budget, None);
+        assert_eq!(limits.deadline, Duration::from_secs(15));
+        assert!(limits.validate().is_ok());
+        for (budget, valid) in [
+            (ReadLimits::MIN_BUDGET, true),
+            (25_000_000, true),
+            (ReadLimits::MAX_BUDGET, true),
+            (0, false),
+            (ReadLimits::MIN_BUDGET - 1, false),
+            (ReadLimits::MAX_BUDGET + 1, false),
+        ] {
+            let limits = ReadLimits {
+                budget: Some(budget),
+                ..limits
+            };
+            assert_eq!(limits.validate().is_ok(), valid, "{budget}");
+        }
     }
 
     #[test]

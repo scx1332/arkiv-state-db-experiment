@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **Reads have no unit limit by default; the deadline is 15 s.** A
+  behaviour change for operators and clients. `arkiv_query`,
+  `arkiv_getEntity` and `arkiv_getEntityCount` were refused once charged
+  25 million read units (`-32004`, `the read budget is exhausted`), and an
+  offset or `ORDER BY` walk posting sizes showed past that was refused
+  before it started (`offset N passes M matches; the read budget walks at
+  most ...`, `ORDER BY sorts all N matches; the read budget sorts at most
+  ...`). Units take 0.2 s for in-memory posting checks and 7 to 15 s for
+  term walks ([read study](docs/read-study.md), decision 3), so the budget
+  was a poor proxy for time. Now:
+  - Units are still charged as before and reported in the read trace, but
+    refuse nothing unless the node runs with the new
+    `--read-budget-units N` (1,000,000 to 10^12, beside the other read
+    flags; `ReadLimits::budget`). `--read-budget-units 25000000` is the
+    behaviour of earlier releases.
+  - `--read-deadline-secs` defaults to 15 (was 30) and is the one bound of
+    a read's work: a read the budget refused is now answered, or ends with
+    `ReadDeadlineExceeded` (`-32000`, HTTP 503) after 15 s.
+  - Plans are unchanged: without a budget the node sizes them as under
+    25 million units (an index walk's allowance before fetch-and-sort, the
+    quarter-budget walk of an uncounted sort, the matches a bound may stand
+    for), so a read that budget served is answered with the same rows,
+    order and cursors by the same path. A sort the budget refused up front
+    is planned as one it sorts: the index walk when its estimate is lower,
+    with its usual allowance, then fetch-and-sort. One plan differs: a page
+    after a count or an offset walk keeps a fresh request's long-run
+    allowance instead of what the walk left of the budget, so a wide range
+    page is not tested row by row because its count was expensive.
+  - The trade: such a read holds a `--read-concurrency` slot, a blocking
+    thread and what it reads for up to the deadline instead of being
+    refused within seconds; `--read-max-offset` (default 100,000) and the
+    scan fallback's 4,096 rows still refuse at once.
+  - Sorted reads from the index (`typed::sorted`, `arkiv-db`) keep at most
+    twice `offset + limit` of the matches that hold the sort attribute
+    unindexed, sorting and cutting them back as they come, instead of all
+    of them sorted at the end: the same window and charges, with memory
+    and the uncharged sort bounded by the window rather than by the
+    matches, which only the budget bounded before.
 - [Read study](docs/read-study.md): a night of read-only load on a
   16.8-million-entity follower with the read trace on, what the queries
   read from the state database, the effect of the read-path changes below

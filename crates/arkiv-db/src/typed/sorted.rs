@@ -21,7 +21,11 @@
 //!    is enumerated by planned evaluation, which checks each candidate
 //!    against the existence posting. Each match's row is read
 //!    (`RecordProbe` 1): one holding a *field* `name` of type `tag` sorts
-//!    by its value like any other; the rest have no value. When the
+//!    by its value like any other; the rest have no value. Only the first
+//!    `offset + limit` of either kind can reach the window, so no more are
+//!    kept: the valued ones are sorted and cut back to that many whenever
+//!    they reach twice as many, which bounds their memory and each
+//!    uncharged sort however many matches the read enumerates. When the
 //!    existence posting holds every live record the planner empties every
 //!    group from that size (its `QueryGroup` and term lookups only), so no
 //!    record is read.
@@ -481,6 +485,11 @@ pub(crate) fn sorted<'a>(
     };
     let mut missing: Vec<RecordId> = Vec::new();
     let mut valued: Vec<(Value, RecordId)> = Vec::new();
+    // The first `want` valued records in order, the rest dropped.
+    let keep = |valued: &mut Vec<(Value, RecordId)>| {
+        valued.sort_by(|a, b| order(sort, (&a.0, a.1), (&b.0, b.1)));
+        valued.truncate(want);
+    };
     evaluate(
         state,
         loaders,
@@ -500,6 +509,9 @@ pub(crate) fn sorted<'a>(
                     // the type.
                     Some(cell) if cell.value.tag() == sort.tag => {
                         valued.push((cell.value.clone(), id));
+                        if valued.len() >= want.saturating_mul(2) {
+                            keep(&mut valued);
+                        }
                     }
                     // Only the first `want` can reach the window.
                     _ if missing.len() < want => missing.push(id),
@@ -510,8 +522,7 @@ pub(crate) fn sorted<'a>(
             Ok(())
         },
     )?;
-    valued.sort_by(|a, b| order(sort, (&a.0, a.1), (&b.0, b.1)));
-    valued.truncate(want);
+    keep(&mut valued);
     let mut ordered: Vec<RecordId> = Vec::new();
     if !sort.descending {
         ordered.extend(missing.iter().take(want));

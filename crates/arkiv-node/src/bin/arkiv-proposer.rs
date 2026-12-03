@@ -192,6 +192,37 @@ fn state_durable_every(flag: Option<&str>, window: Option<u64>) -> Result<u32> {
     }
 }
 
+/// The bounds of detached reads: `--read-concurrency`,
+/// `--read-deadline-secs`, `--read-budget-units`, `--read-max-groups`,
+/// `--read-max-literals` and `--read-max-offset`, each defaulting to
+/// [`ReadLimits::default`]'s.
+fn read_limits(args: &Flags) -> Result<ReadLimits> {
+    let defaults = ReadLimits::default();
+    let limits = ReadLimits {
+        concurrency: args
+            .count("--read-concurrency")?
+            .unwrap_or(defaults.concurrency),
+        deadline: match args.get("--read-deadline-secs") {
+            Some(value) => Duration::from_secs(number(value)?),
+            None => defaults.deadline,
+        },
+        // No budget unless set: the deadline alone bounds a read.
+        budget: args
+            .get("--read-budget-units")
+            .map(|value| number(value))
+            .transpose()?,
+        max_groups: args.count("--read-max-groups")?,
+        max_literals: args.count("--read-max-literals")?,
+        // 0 leaves offsets to the deadline (and any budget).
+        max_offset: match args.get("--read-max-offset") {
+            Some(value) => Some(number(value)?).filter(|max| *max > 0),
+            None => defaults.max_offset,
+        },
+    };
+    limits.validate()?;
+    Ok(limits)
+}
+
 /// The store settings of `path`. Only the state database shares durable
 /// commits (`--state-durable-every`); every other database commits durably
 /// each time. The state database also takes two measurement switches from
@@ -1127,6 +1158,7 @@ const NODE_FLAGS: &[&str] = &[
     "--metrics-table-stats-secs",
     "--read-concurrency",
     "--read-deadline-secs",
+    "--read-budget-units",
     "--read-max-groups",
     "--read-max-literals",
     "--read-max-offset",
@@ -1170,8 +1202,9 @@ fn help() {
         "[--private-listen 127.0.0.1:9501] [--start paused|running] [--source-id UUID] ",
         "[--chain-id 9001] [--block-period-ms 1000] [--state-retention archive|N (256)] ",
         "[--body-retention archive|window (archive)] [--state-durable-every N (64)] ",
-        "[--read-concurrency 4] [--read-deadline-secs 30] [--read-max-groups N] ",
-        "[--read-max-literals N] [--read-max-offset 100000] [--read-trace FILE ",
+        "[--read-concurrency 4] [--read-deadline-secs 15] [--read-budget-units N] ",
+        "[--read-max-groups N] [--read-max-literals N] [--read-max-offset 100000] ",
+        "[--read-trace FILE ",
         "[--read-trace-events 4096]] (--allocations-file FILE | --bundle BUNDLE ",
         "[--prebuilt-state DIR])\n",
         "arkiv-proposer full|light --run-dir DIR --peer URL --genesis-hash 0xHEX ",
@@ -1180,8 +1213,9 @@ fn help() {
         "[--state-retention archive|N (full ",
         "only, 256)] [--body-retention archive|window (full only, archive)] ",
         "[--state-durable-every N (full only, 64)] ",
-        "[--read-concurrency 4] [--read-deadline-secs 30] [--read-max-groups N] ",
-        "[--read-max-literals N] [--read-max-offset 100000] [--read-trace FILE (full only)] ",
+        "[--read-concurrency 4] [--read-deadline-secs 15] [--read-budget-units N] ",
+        "[--read-max-groups N] [--read-max-literals N] [--read-max-offset 100000] ",
+        "[--read-trace FILE (full only)] ",
         "[--read-trace-events 4096 (full only)]\n",
         "arkiv-proposer sign --key-file FILE --genesis-file FILE --tx-file FILE --nonce N ",
         "--out FILE\n",
@@ -1253,14 +1287,19 @@ fn help() {
         "Entity queries and counts, proofs and the state tree explorer run outside the ",
         "node lock against a pinned snapshot: at most --read-concurrency (1-64) at once, ",
         "others refused with ServerBusy (HTTP 429), each stopped after ",
-        "--read-deadline-secs (1-3600) with ReadDeadlineExceeded (HTTP 503) or when its ",
-        "client disconnects. Entity queries and counts are planned: each AND-group is ",
-        "driven by its smallest index posting, so clause order does not change their ",
-        "cost, and counts use stored posting sizes. An offset or ORDER BY walk that ",
-        "stored posting sizes show the 25-million-unit read budget cannot finish is ",
-        "refused at once (-32004), and so is an arkiv_query offset above ",
-        "--read-max-offset (default 100000; 0 = no limit but the budget) unless the ",
-        "request carries a cursor. --read-max-groups (1-64) and ",
+        "--read-deadline-secs (1-3600, default 15) with ReadDeadlineExceeded (HTTP 503) or ",
+        "when its client disconnects. Entity queries and counts are planned: each AND-group ",
+        "is driven by its smallest index posting, so clause order does not change their ",
+        "cost, and counts use stored posting sizes. Their read units are metered and ",
+        "traced but refuse nothing unless --read-budget-units N (1000000-1000000000000; ",
+        "25000000 was the fixed budget before) is set: then a read charged more than N ",
+        "units is refused (-32004), and so is at once an offset or ORDER BY walk that ",
+        "stored posting sizes show N cannot finish. Without it a read works until it ",
+        "answers or its deadline, holding a read slot and its memory that long. An ",
+        "arkiv_query offset above --read-max-offset (default 100000; 0 = no limit but the ",
+        "deadline and any budget) is refused at once (-32004) unless the request carries a ",
+        "cursor. ",
+        "--read-max-groups (1-64) and ",
         "--read-max-literals (1-256) raise the genesis query bounds for these reads only ",
         "(default: the genesis values); larger queries still use the bounded scan ",
         "fallback (queries) or are refused (counts). ",
@@ -1518,24 +1557,7 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
     if table_stats.is_some() && !args.contains_key("--metrics-listen") {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    let defaults = ReadLimits::default();
-    let read_limits = ReadLimits {
-        concurrency: args
-            .count("--read-concurrency")?
-            .unwrap_or(defaults.concurrency),
-        deadline: match args.get("--read-deadline-secs") {
-            Some(value) => Duration::from_secs(number(value)?),
-            None => defaults.deadline,
-        },
-        max_groups: args.count("--read-max-groups")?,
-        max_literals: args.count("--read-max-literals")?,
-        // 0 leaves offsets to the read budget alone.
-        max_offset: match args.get("--read-max-offset") {
-            Some(value) => Some(number(value)?).filter(|max| *max > 0),
-            None => defaults.max_offset,
-        },
-    };
-    read_limits.validate()?;
+    let read_limits = read_limits(args)?;
     // Opened before the node, so a path that cannot be written stops the
     // start at once.
     let read_trace = match args.get("--read-trace") {
@@ -2311,6 +2333,65 @@ mod state_durable_every_tests {
             assert!(
                 state_durable_every(Some(flag), window).is_err(),
                 "{flag} {window:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_limits_tests {
+    use super::*;
+
+    fn flags(pairs: &[(&str, &str)]) -> Flags {
+        Flags(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn reads_have_no_unit_budget_and_a_15_second_deadline_by_default() {
+        let limits = read_limits(&flags(&[])).ok().unwrap();
+        assert_eq!(limits, ReadLimits::default());
+        assert_eq!(limits.budget, None);
+        assert_eq!(limits.deadline, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_budget_and_a_deadline_are_set_within_their_bounds() {
+        let limits = read_limits(&flags(&[
+            ("--read-budget-units", "25000000"),
+            ("--read-deadline-secs", "30"),
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(limits.budget, Some(25_000_000));
+        assert_eq!(limits.deadline, Duration::from_secs(30));
+        for (flag, value) in [
+            ("--read-budget-units", "1000000"),
+            ("--read-budget-units", "1000000000000"),
+            ("--read-deadline-secs", "1"),
+            ("--read-deadline-secs", "3600"),
+        ] {
+            assert!(
+                read_limits(&flags(&[(flag, value)])).is_ok(),
+                "{flag} {value}"
+            );
+        }
+        for (flag, value) in [
+            ("--read-budget-units", "0"),
+            ("--read-budget-units", "999999"),
+            ("--read-budget-units", "1000000000001"),
+            ("--read-budget-units", "x"),
+            ("--read-budget-units", "-1"),
+            ("--read-deadline-secs", "0"),
+            ("--read-deadline-secs", "3601"),
+        ] {
+            assert!(
+                read_limits(&flags(&[(flag, value)])).is_err(),
+                "{flag} {value}"
             );
         }
     }

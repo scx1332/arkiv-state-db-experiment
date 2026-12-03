@@ -525,7 +525,10 @@ In the order of what the measurements say each costs on the new build.
    it to redb and wait for a release, or both. Until then a larger page
    cache hides most of it. Nothing is in the repository or sent upstream.
 2. **Cache sizes.** Whether the two sizes become options of the node with
-   larger defaults, and which. The measurements suggest a decoded-node
+   larger defaults, and which. Decided on 2026-12-03 for the first: the
+   decoded-node cache defaults to 2 GiB (`Options::default`, about 6 GiB
+   resident when full); redb's page cache stays at 8 MiB; both are still
+   set by the environment switches. The measurements suggest a decoded-node
    cache of 256 MiB to 1 GiB (1.2 and 2.7 GiB resident for the node) and
    redb's page cache left at 8 MiB: it gave no latency for 2.5 times its
    size in memory, and with the guard of decision 1 its misses are cheap.

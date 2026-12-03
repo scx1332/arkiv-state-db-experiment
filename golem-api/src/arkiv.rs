@@ -196,8 +196,8 @@ impl Default for ArkivOptions {
             redb_quick_repair: true,
             redb_durable_every: 1,
             // The engine's own defaults (durable::Options::default()).
-            object_cache: 8 << 20,
-            object_cache_entries: 16_384,
+            object_cache: 2 << 30,
+            object_cache_entries: 4 << 20,
             retention: Retention::Archive,
             serve_history: false,
         }

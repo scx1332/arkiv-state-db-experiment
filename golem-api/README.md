@@ -69,9 +69,9 @@ Other environment variables, read when a `Database` is opened:
 - `ARKIV_SERVE_HISTORY=1`: serve `ReadTarget::Commit(n)` and
   `query(Some(n))` for retained commits other than the head. golem-db
   `main` serves the head only, which is the default here.
-- `ARKIV_REDB_CACHE_MIB` (default 256), `ARKIV_OBJECT_CACHE_MIB` (8) and
-  `ARKIV_OBJECT_CACHE_ENTRIES` (16,384): the store's page cache and the
-  engine's object cache.
+- `ARKIV_REDB_CACHE_MIB` (default 256), `ARKIV_OBJECT_CACHE_MIB` (2048)
+  and `ARKIV_OBJECT_CACHE_ENTRIES` (4,194,304): the store's page cache and
+  the engine's object cache.
 - `ARKIV_REDB_QUICK_REPAIR=0`: do not save redb's allocator state with
   every commit. For measurements only; the node's store keeps it on.
 - `ARKIV_REDB_DURABLE_EVERY=N`: only every N-th commit is durable (default

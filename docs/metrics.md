@@ -240,7 +240,7 @@ blocks have a large ratio.
 ### Engine node cache
 
 The state engine keeps decoded trie nodes in a bounded cache
-(`Options::cache_bytes` and `cache_entries`: 8 MiB and 16,384 nodes by
+(`Options::cache_bytes` and `cache_entries`: 2 GiB and 4,194,304 nodes by
 default). A full node exports, sampled each second with the node sample:
 
 - `state_cache_hits_total` and `state_cache_misses_total`, label `map`

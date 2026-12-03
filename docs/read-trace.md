@@ -240,9 +240,12 @@ What a trace shows depends on the two caches in front of the file. A node
 started from the command line runs with their defaults, and no option sets
 them:
 
-- the decoded-node cache: 8 MiB of decoded nodes and at most 16,384 entries
-  (`arkiv_db::durable::Options::default`, `cache_bytes` and
-  `cache_entries`), shared by all maps and all readers;
+- the decoded-node cache: 2 GiB of decoded nodes and at most 4,194,304
+  entries (`arkiv_db::durable::Options::default`, `cache_bytes` and
+  `cache_entries`), shared by all maps and all readers. It was 8 MiB and
+  16,384 entries until the [read study](read-study.md); it is a cap that
+  fills with use, and a full one takes two to three times its size in
+  resident memory;
 - redb's page cache: 8 MiB per database file
   (`arkiv_db_redb::DEFAULT_CACHE_SIZE`, `RedbConfig::cache_size`).
 

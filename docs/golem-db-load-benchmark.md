@@ -7,10 +7,13 @@ on, and queries run between blocks. This page records how it runs on our
 engine through [`golem-api`](../golem-api/README.md), what it measured, and
 what was decided from it.
 
-The latest numbers are under [State layout 3](#state-layout-3)
-(2026-11-30): blocks take about 40% less time than in the sections before
-it, and wide range queries went from 7 to 24 times golem-db's time to
-between 0.3 and 1.2 times.
+The latest numbers are under [Read-path changes and a 2 GiB object
+cache](#read-path-changes-and-a-2-gib-object-cache) (2026-12-03): the
+queries that combine two terms went from 6 to 11 times golem-db's time to
+between 0.5 and 2.7 times, and blocks are where they were. Before that,
+[State layout 3](#state-layout-3) (2026-11-30): blocks take about 40% less
+time than in the sections before it, and wide range queries went from 7 to
+24 times golem-db's time to between 0.3 and 1.2 times.
 
 ## Running it
 
@@ -501,6 +504,89 @@ it does not change. At 16.8 million records both layouts write about six
 tree objects per index entry, and the store spends five or six pages on
 each ([what a commit writes](#what-a-commit-writes)). The halved object
 count above belongs to this benchmark's size, where paths are short.
+
+## Read-path changes and a 2 GiB object cache
+
+Measured 2026-12-03 on main after `ed0efaf` with the decoded-node cache
+defaulting to 2 GiB (8 MiB before; the adapter's `ARKIV_OBJECT_CACHE_MIB`
+follows the engine's default), same machine, scenarios, seed and 8 GiB
+cgroup as above. No node ran meanwhile. The engine since 0.2.0-alpha.1
+differs in the read path only ([read study](read-study.md)): objects hashed
+once with the assembly keccak, one store transaction per read, posting set
+operations by chunk.
+
+Every query matched and returned the same number of records as golem-db in
+all of our runs.
+
+The 10,000-commit scenario, durable every 64. "8 MiB" is today's build with
+`ARKIV_OBJECT_CACHE_MIB=8` and `ARKIV_OBJECT_CACHE_ENTRIES=16384`:
+
+| | golem-db | 0.2.0-alpha.1 | Today, 8 MiB | Today, 2 GiB |
+| --- | ---: | ---: | ---: | ---: |
+| **Fill, 8,000 blocks** | | | | |
+| Time in blocks | 130 s | 188 s | 185 s | 178 s |
+| Operations per second | 1,047 | 724 | 737 | 764 |
+| Commit p50 | 8.2 ms | 14.6 ms | 14.7 ms | 14.4 ms |
+| Commit p99 | 84.6 ms | 262.6 ms | 263.9 ms | 262.7 ms |
+| **Mixed, 2,000 blocks** | | | | |
+| Time in blocks | 62 s | 108 s | 105 s | 116 s |
+| Operations per second | 844 | 481 | 494 | 450 |
+| Commit p50 | 14.9 ms | 33.1 ms | 32.8 ms | 36.4 ms |
+| Commit p99 | 106.8 ms | 446.2 ms | 442.0 ms | 469.5 ms |
+
+With every commit durable and the 2 GiB cache: fill 291 s (300 s on
+0.2.0-alpha.1), mixed 161 s (153 s). 10,000 fill blocks, durable every 64:
+235 s (247 s).
+
+Queries after commit 10,000 (p50; ours durable every 64):
+
+| | golem-db | 0.2.0-alpha.1 | Today, 8 MiB | Today, 2 GiB | 2 GiB / golem-db |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `status` (25%) | 0.90 ms | 0.42 ms | 0.43 ms | 0.58 ms | 0.65 |
+| `status`, limit 10 | 0.50 ms | 0.050 ms | 0.050 ms | 0.062 ms | 0.12 |
+| top `project` | 0.84 ms | 0.41 ms | 0.41 ms | 0.56 ms | 0.67 |
+| top `project` and `status` | 1.32 ms | 7.94 ms | 0.55 ms | 0.72 ms | 0.54 |
+| `project` 40 and `status` | 0.92 ms | 1.01 ms | 0.67 ms | 0.83 ms | 0.90 |
+| random `project` and random `status` | 1.11 ms | 8.97 ms | 4.10 ms | 2.29 ms | 2.1 |
+| random `project` and random `entityType` | 0.88 ms | 9.93 ms | 4.83 ms | 2.35 ms | 2.7 |
+| top `$owner` | 0.65 ms | 0.41 ms | 0.41 ms | 0.59 ms | 0.91 |
+| random `$owner` | 0.56 ms | 3.60 ms | 2.34 ms | 1.79 ms | 3.2 |
+| random `ref` | 0.56 ms | 2.28 ms | 1.46 ms | 1.03 ms | 1.8 |
+| random `id` (one record) | 0.009 ms | 0.094 ms | 0.082 ms | 0.095 ms | 11 |
+| `$expiresAt` > (1%) | 1.78 ms | 1.14 ms | 1.08 ms | 1.30 ms | 0.73 |
+| `$expiresAt` > (10%) | 27.8 ms | 7.32 ms | 6.71 ms | 6.97 ms | 0.25 |
+| `$expiresAt` > (50%) | 70.4 ms | 58.7 ms | 45.5 ms | 43.8 ms | 0.62 |
+| random `project` and `$expiresAt` > (10%) | 25.9 ms | 130 ms | 77.6 ms | 28.7 ms | 1.1 |
+
+- **The read-path changes** (the "8 MiB" column against 0.2.0-alpha.1)
+  made every query that combines postings faster, up to 14 times (top
+  `project` and `status`), and left blocks as they were.
+- **The 2 GiB cache is a trade at this size.** It helps the queries that
+  read many index nodes (random `project` and `$expiresAt`: 78 ms to
+  29 ms; the two random AND queries: 4 to 5 ms down to 2.3 ms). It costs
+  0.15 ms on a page of 100 from a large posting after the mixed phase
+  (0.43 to 0.58 ms) and about 10% of the mixed phase's block time (commit
+  p50 32.8 to 36.4 ms). A run in a 24 GiB cgroup gave the same times, so
+  it is not the memory cap. At the end of the fill the two random AND
+  queries were slower with it (3.9 to 5.8 ms) and faster after the mixed
+  phase; not explained.
+- **This state is small** (136,000 records, a 4 GiB file that the store's
+  256 MiB page cache and the kernel hold whole), so a cache hit saves
+  decoding, not a file read. On the 16.8-million-entity node, where a miss
+  is three file reads, the same cache cut the CPU per read to less than
+  half ([read study](read-study.md#sizes-on-the-new-build)).
+- **Against golem-db**: 9 of the 15 queries are faster on our engine;
+  reading one record by a unique value is 11 times slower (0.095 ms) and
+  the random two-term queries 2 to 3 times; blocks take 1.4 times as long
+  in the fill and 1.9 times in the mixed phase.
+
+golem-db ran four times that day. Its first run and its 10,000-fill run had
+blocks 16 to 21% slower than on 2026-11-30 (154 s for the fill instead of
+127 s; commit p50 10.7 ms instead of 8.0), with query times unchanged. Two
+later runs, one with the benchmark binary of 2026-11-30 and one with the
+day's, gave the earlier times (128 s and 130 s). The cause was not found;
+the table has the last run. Our runs between them show no such shift
+against 2026-11-30.
 
 ## The longer run, as far as it went
 

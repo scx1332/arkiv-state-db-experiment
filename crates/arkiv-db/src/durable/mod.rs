@@ -94,8 +94,12 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            cache_bytes: 8 * 1024 * 1024,
-            cache_entries: 16_384,
+            // 2 GiB of decoded nodes, 512 bytes an entry: a cap that fills
+            // with use. On a 16.8-million-entity state 8 MiB missed 95% of
+            // the term map's loads (docs/read-study.md); resident memory
+            // is two to three times the cap when it is full.
+            cache_bytes: 2 * 1024 * 1024 * 1024,
+            cache_entries: 4 * 1024 * 1024,
             prepare_bytes: 32 * 1024 * 1024,
             prepare_objects: 100_000,
             prepare_visits: PREPARE_VISITS_PER_OBJECT * 100_000,

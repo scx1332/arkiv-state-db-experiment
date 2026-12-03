@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **The decoded-node cache of the state defaults to 2 GiB** (was 8 MiB;
+  `durable::Options::default`: 2 GiB and 4,194,304 entries, and the same in
+  the `golem-api` adapter). On the 16.8-million-entity follower 8 MiB
+  missed 95% of the term map's loads; 2 GiB with a 2 GiB page cache cut the
+  CPU per read from 8.4 to 2.5 ms ([read study](docs/read-study.md)). It is
+  a cap that fills with use: a small state never reaches it, and a full one
+  takes two to three times its size in resident memory, so a node under
+  read load on a large state grows by about 5 to 6 GiB.
+  `ARKIV_STATE_NODE_CACHE_MIB` (node) and `ARKIV_OBJECT_CACHE_MIB` (adapter)
+  still set another size; redb's page cache is unchanged.
 - **Reads have no unit limit by default; the deadline is 15 s.** A
   behaviour change for operators and clients. `arkiv_query`,
   `arkiv_getEntity` and `arkiv_getEntityCount` were refused once charged

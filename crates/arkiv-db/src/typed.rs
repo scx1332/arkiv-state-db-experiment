@@ -953,13 +953,28 @@ impl<'a> ValueRun<'a> {
         upper: &Bound<Value>,
         meter: &mut Meter<'_>,
     ) -> Result<Self, Fault> {
-        let (bytes, skip_start) = match term_bound(lower) {
+        let (lower, upper) = (term_bound(lower), term_bound(upper));
+        Self::between(state, loaders, name, tag, lower, upper, meter)
+    }
+
+    /// The run of the values of `(name, tag)` whose term bytes are within
+    /// `lower` and `upper`.
+    fn between(
+        state: &TypedState,
+        loaders: &'a NamespaceLoaders<'a>,
+        name: &CellName,
+        tag: TypeTag,
+        lower: Bound<Vec<u8>>,
+        upper: Bound<Vec<u8>>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Self, Fault> {
+        let (bytes, skip_start) = match lower {
             Bound::Unbounded => (Vec::new(), false),
             Bound::Included(bytes) => (bytes, false),
             Bound::Excluded(bytes) => (bytes, true),
         };
         let start = TermKey::run_start(name, tag, &bytes);
-        let end = RunEnd::Upper(term_bound(upper));
+        let end = RunEnd::Upper(upper);
         Self::open(state, loaders, start, skip_start, end, meter)
     }
 

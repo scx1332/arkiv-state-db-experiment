@@ -295,22 +295,29 @@ where
 
 /// A lazy iterator over the entries of a [`MerkleMap`](crate::MerkleMap)
 /// whose encoded keys start with one byte string, in *descending* encoded
-/// key order, from [`prefix_rev`](crate::MerkleMap::prefix_rev).
+/// key order, from [`prefix_rev`](crate::MerkleMap::prefix_rev), or from
+/// an upper bound down with [`range_rev`](crate::MerkleMap::range_rev).
 ///
 /// Like [`Range`] it owns the nodes it walks, borrows only the loader,
 /// visits nodes (and loads stored ones and value objects) only as entries
 /// are requested, and ends after an error. The first step descends along
-/// the prefix to the subtree that holds it; every later step walks that
-/// subtree right to left: a branch's children from the last slot down, a
-/// bucket's entries from the last down. [`probe`](Self::probe) counts the
-/// visits as [`Range`] does: each node once as the walk reaches it, and
-/// each value held by hash that it yields.
+/// the prefix to the subtree that holds it, or along the upper bound,
+/// keeping the subtrees left of its path that are inside the prefix; every
+/// later step walks what it kept right to left: a branch's children from
+/// the last slot down, a bucket's entries from the last down.
+/// [`probe`](Self::probe) counts the visits as [`Range`] does: each node
+/// once as the walk reaches it, and each value held by hash that it
+/// yields.
 pub struct RevRange<'l, K, V, L: ?Sized> {
     loader: &'l L,
     /// The root, until the first step.
     start: Option<Link<V>>,
     /// The prefix, in nibbles.
     prefix: Vec<u8>,
+    /// The upper bound, in nibbles, until the first step: present when it
+    /// starts with the prefix (any other bound is above or below every key
+    /// that does, which [`range_rev`](crate::MerkleMap::range_rev) decides).
+    upper: Option<Vec<u8>>,
     /// What is left to walk, the next item on top.
     stack: Vec<Back<V>>,
     /// The key length bound in nibbles.
@@ -344,11 +351,17 @@ impl<K, V, L: ?Sized> fmt::Debug for RevRange<'_, K, V, L> {
 }
 
 impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> RevRange<'l, K, V, L> {
-    pub(crate) fn new(root: Link<V>, prefix: Vec<u8>, loader: &'l L) -> Self {
+    pub(crate) fn new(
+        root: Link<V>,
+        prefix: Vec<u8>,
+        upper: Option<Vec<u8>>,
+        loader: &'l L,
+    ) -> Self {
         Self {
             loader,
             start: Some(root),
             prefix,
+            upper,
             stack: Vec::new(),
             max_nibbles: max_nibbles::<K>(),
             probe: Probe::new(),
@@ -365,7 +378,12 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> RevRange<'l, K, V,
     /// Descends along the prefix to the highest node whose subtree holds
     /// every key that starts with it (a bucket may hold others too, which
     /// the walk skips), leaving it on the stack; nothing when no key can.
+    /// With an upper bound, descends along the bound instead
+    /// ([`Self::seek_upper`]).
     fn seek(&mut self, root: Link<V>) -> Result<(), L::Error> {
+        if let Some(upper) = self.upper.take() {
+            return self.seek_upper(root, &upper);
+        }
         let mut link = root;
         let mut role = Role::Root;
         let mut path = Vec::new();
@@ -404,6 +422,99 @@ impl<'l, K: TrieKey, V: TrieValue, L: NodeLoader<V> + ?Sized> RevRange<'l, K, V,
                     };
                     path.push(nibble);
                     link = children[usize::from(nibble)].clone();
+                    role = Role::Child;
+                }
+            }
+        }
+    }
+
+    /// Descends along `upper`, which starts with the prefix, to the node
+    /// where it leaves the trie, leaving on the stack every part of the
+    /// path's left side inside the prefix, the nearest on top: a branch's
+    /// slots below the bound's nibble, once the path is past the prefix; an
+    /// extension whose path is below the bound's, when it leaves the bound
+    /// past the prefix; the bucket the bound ends in, with its entries at
+    /// or below the bound (those beside the prefix are skipped as they are
+    /// reached). Nothing above the bound is visited beyond that path.
+    fn seek_upper(&mut self, root: Link<V>, upper: &[u8]) -> Result<(), L::Error> {
+        let floor = self.prefix.len();
+        let mut link = root;
+        let mut role = Role::Root;
+        // The bound's first nibbles, as deep as the descent.
+        let mut path = Vec::new();
+        loop {
+            let Some(node) = resolve(&link, role, self.loader, &mut self.probe)? else {
+                return Ok(());
+            };
+            let depth = path.len();
+            let rest = &upper[depth..];
+            match &node.node {
+                Node::Bucket { shared, entries } => {
+                    check_bucket(depth, self.max_nibbles, shared, entries)?;
+                    let common = shared.len().min(rest.len());
+                    let count = match shared[..common].cmp(&rest[..common]) {
+                        // Every key below is under the bound.
+                        Ordering::Less => entries.len(),
+                        // Every key below is above the bound.
+                        Ordering::Greater => 0,
+                        // The bound ends within the shared path: every key
+                        // below extends it.
+                        Ordering::Equal if rest.len() < shared.len() => 0,
+                        Ordering::Equal => {
+                            let tail = &rest[shared.len()..];
+                            entries.partition_point(|entry| *entry.rest <= *tail)
+                        }
+                    };
+                    path.extend_from_slice(shared);
+                    self.stack.push(Back::Bucket(node, path, count));
+                    return Ok(());
+                }
+                Node::Extension {
+                    path: segment,
+                    child,
+                } => {
+                    check_inner_end(depth + segment.len(), self.max_nibbles)?;
+                    let common = segment.len().min(rest.len());
+                    match segment[..common].cmp(&rest[..common]) {
+                        // Every key below is above the bound.
+                        Ordering::Greater => return Ok(()),
+                        // The bound ends within the path: every key below
+                        // extends it.
+                        Ordering::Equal if rest.len() <= segment.len() => return Ok(()),
+                        Ordering::Equal => {
+                            path.extend_from_slice(segment);
+                            link = child.clone();
+                            role = Role::ExtensionChild;
+                        }
+                        // Every key below is under the bound, and inside
+                        // the prefix when the path leaves the bound past it.
+                        Ordering::Less => {
+                            if depth + nibbles::common_prefix(segment, rest) >= floor {
+                                path.extend_from_slice(segment);
+                                let child = child.clone();
+                                self.stack
+                                    .push(Back::Link(child, Role::ExtensionChild, path));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Node::Branch { children, .. } => {
+                    check_inner_end(depth, self.max_nibbles)?;
+                    // The bound ends at the branch: every key below extends
+                    // it.
+                    let Some(&nibble) = rest.first() else {
+                        return Ok(());
+                    };
+                    let slot = usize::from(nibble);
+                    // The slots below the bound's hold keys under it, inside
+                    // the prefix once the path is past it.
+                    if depth >= floor {
+                        let below = Back::Branch(Arc::clone(&node), path.clone(), slot);
+                        self.stack.push(below);
+                    }
+                    path.push(nibble);
+                    link = children[slot].clone();
                     role = Role::Child;
                 }
             }

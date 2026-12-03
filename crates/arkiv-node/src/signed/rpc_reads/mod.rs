@@ -72,13 +72,16 @@
 //!   unindexed value is a field the index does not hold, so the walk reads
 //!   the row of every match outside the index and sorts those holding the
 //!   attribute as a field among the rest: the index walk is exact for any
-//!   attribute, and cheap when (nearly) every match holds it indexed.
+//!   attribute, and cheap when (nearly) every match holds it indexed. A
+//!   range on the sort attribute in every group (the page after a value
+//!   seen) starts and ends the walk at its bounds.
 //!
 //! The index walk is taken when its estimate (from the match count behind
-//! `unaffordable`, the attribute's existence posting size and the live
-//! count) is lower than fetch-and-sort's, and is allowed a few times its
-//! estimated units before it gives up and fetch-and-sort answers with the
-//! rest of the budget. A query beyond the read bounds keeps the scan
+//! `unaffordable`, or the bound of the smallest posting of each group when
+//! that count runs out of its probe, the attribute's existence posting size
+//! and the live count) is lower than fetch-and-sort's, and is allowed a few
+//! times its estimated units before it gives up and fetch-and-sort answers
+//! with the rest of the budget. A query beyond the read bounds keeps the scan
 //! fallback's fetch-and-sort. Every walk is charged to the read budget, so
 //! a sort neither path can finish within it is refused as `limits`; when
 //! fetch-and-sort would be refused up front, the index walk is tried first
@@ -1034,7 +1037,9 @@ fn set_postings(query: &Query) -> Option<u64> {
 /// then passes about `want · held / min(matches, held)` records of the
 /// index, each a posting entry and a share of a term, checked against the
 /// query's postings (read once when smaller than the walk) and, when a
-/// literal needs it, its row.
+/// literal needs it, its row. Range literals on the sort attribute, which
+/// start and end the engine's walk at their bounds when every group has
+/// one, are not reflected: the estimate is pessimistic for them.
 fn walk_estimate(
     query: &Query,
     order: &Order,
@@ -1129,8 +1134,19 @@ fn walk_estimate(
 /// fetch-and-sort would be refused up front (more matches than the budget
 /// sorts at [`least_per_match`]) the walk takes the whole budget if its
 /// estimate is within [`WALK_SLACK`] times it, and the sort is refused only
-/// otherwise, or when the walk runs out. When the matches cannot be counted
-/// within the probe, the walk is tried with a quarter of the budget first.
+/// otherwise, or when the walk runs out.
+///
+/// When the matches cannot be counted within the probe, they are bounded
+/// from above by the sizes of the query's positive `Eq` and `Exists`
+/// literals ([`match_bound`]): further uncharged [`COUNT_PROBE`] counts, one
+/// per distinct such term and at most [`SIZE_PROBES`], each answered from
+/// the term's posting size (a term lookup: 300 units on the GLM schedule,
+/// at most 19,200 for all of them). A bound the budget sorts is used as
+/// the count ([`bounded_path`]); an unknown size of the attribute or of
+/// the live set takes fetch-and-sort, which the budget pays for. Without a
+/// bound, or with one above what the budget sorts, the walk is tried with a
+/// quarter of the budget first. A bound never refuses a sort up front: the
+/// refusal states the count.
 fn plan_sort(
     snapshot: &Snapshot,
     query: &Query,
@@ -1161,19 +1177,26 @@ fn plan_sort(
             }),
         };
     }
+    let held = || probe(&Query::term(Term::exists(order.name.clone(), order.tag)));
+    let live = || probe(&Query::match_all());
+    let want = offset.saturating_add(limit as u64);
     let Some(matches) = matches else {
-        return Ok(SortPath::Index {
-            cap: budget / 4,
-            matches: None,
-            refusal: None,
-        });
+        let size = |term: &Term| probe(&Query::term(term.clone()));
+        let Some(bound) = match_bound(query, size).filter(|&bound| bound <= most) else {
+            return Ok(SortPath::Index {
+                cap: budget / 4,
+                matches: None,
+                refusal: None,
+            });
+        };
+        let (Some(held), Some(live)) = (held(), live()) else {
+            return Ok(SortPath::Fetch);
+        };
+        return Ok(bounded_path(query, order, bound, held, live, want, budget));
     };
-    let held = probe(&Query::term(Term::exists(order.name.clone(), order.tag)));
-    let live = probe(&Query::match_all());
-    let (Some(held), Some(live)) = (held, live) else {
+    let (Some(held), Some(live)) = (held(), live()) else {
         return refusal.map_or(Ok(SortPath::Fetch), Err);
     };
-    let want = offset.saturating_add(limit as u64);
     let estimate = walk_estimate(query, order, matches, held, live, want);
     match refusal {
         Some(refusal) if estimate.units <= budget.saturating_mul(WALK_SLACK) => {
@@ -1194,6 +1217,78 @@ fn plan_sort(
             refusal: None,
         }),
         None => Ok(SortPath::Fetch),
+    }
+}
+
+/// The most single-term counts [`match_bound`] makes for one sorted page:
+/// every positive literal of a query within the genesis bounds (8 groups of
+/// 8 literals).
+const SIZE_PROBES: usize = 64;
+
+/// An upper bound on the matches of `query`: per group the smallest size
+/// among its positive `Eq` and `Exists` literals (each match of the group
+/// is in each of their postings), summed over the groups. `size` sizes a
+/// term, once per distinct term and at most [`SIZE_PROBES`] terms in
+/// written order; a term it cannot size, or beyond that, is left out.
+/// `None` when some group has no positive `Eq` or `Exists` literal sized.
+fn match_bound(query: &Query, mut size: impl FnMut(&Term) -> Option<u64>) -> Option<u64> {
+    let mut sized: Vec<(&Term, Option<u64>)> = Vec::new();
+    let mut bound = 0u64;
+    for group in &query.groups {
+        let mut least: Option<u64> = None;
+        for literal in group {
+            if literal.negated || !matches!(literal.term, Term::Eq { .. } | Term::Exists { .. }) {
+                continue;
+            }
+            let known = match sized.iter().find(|(term, _)| **term == literal.term) {
+                Some(&(_, known)) => known,
+                None if sized.len() < SIZE_PROBES => {
+                    let known = size(&literal.term);
+                    sized.push((&literal.term, known));
+                    known
+                }
+                None => None,
+            };
+            least = match (least, known) {
+                (Some(least), Some(known)) => Some(least.min(known)),
+                (least, known) => least.or(known),
+            };
+        }
+        bound = bound.saturating_add(least?);
+    }
+    Some(bound)
+}
+
+/// The path of a sorted page whose matches are at most `bound`, a bound
+/// the budget sorts, when the count itself is unknown. The choice is
+/// [`plan_sort`]'s with the bound for the count, which puts fetch-and-sort
+/// at its most and the records the walk passes at their fewest (the more
+/// matches, the sooner the window fills), so fetch-and-sort is not taken
+/// for a walk that would pass few records. The walk is allowed
+/// [`WALK_SLACK`] times its estimated units (plus [`COUNT_PROBE`]), as with
+/// a count, and its fallback fetches at most `bound` matches. Without the
+/// count there is no `matches` for a refusal to state.
+fn bounded_path(
+    query: &Query,
+    order: &Order,
+    bound: u64,
+    held: u64,
+    live: u64,
+    want: u64,
+    budget: u64,
+) -> SortPath {
+    let estimate = walk_estimate(query, order, bound, held, live, want);
+    if estimate.work >= bound.saturating_mul(1 + ROW_LOAD) {
+        return SortPath::Fetch;
+    }
+    SortPath::Index {
+        cap: estimate
+            .units
+            .saturating_mul(WALK_SLACK)
+            .saturating_add(COUNT_PROBE)
+            .min(budget),
+        matches: None,
+        refusal: None,
     }
 }
 

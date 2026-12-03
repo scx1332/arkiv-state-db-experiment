@@ -144,9 +144,11 @@ in order and reads only that window's rows, so its cost grows with the match
 set. The index walk reads the sort attribute's index in order and tests each
 entity against the query until `offset + limit` matches are in order, so its
 cost grows with the entities it passes: small for a window of a large match
-set ("the 20 newest"), large for a small one, which fetch-and-sort keeps.
-The node estimates both from posting sizes and takes the cheaper; an index
-walk far past its estimate gives way to fetch-and-sort. A sort neither can
+set ("the 20 newest"), large for a small one, which fetch-and-sort keeps. A
+range on the sort attribute in every OR branch (the page after a value
+already seen) starts and ends the walk at its bounds. The node estimates
+both from posting sizes and takes the cheaper; an index walk far past its
+estimate gives way to fetch-and-sort. A sort neither can
 finish within the budget is refused as `limits`, at once when posting sizes
 show more than 480,769 matches (52 units a match) and the index walk is not
 estimated to fit. A query beyond the group and literal bounds keeps

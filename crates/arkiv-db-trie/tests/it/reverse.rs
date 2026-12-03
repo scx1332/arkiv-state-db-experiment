@@ -1,9 +1,12 @@
-//! Descending prefix iteration ([`MerkleMap::prefix_rev`]) against a
+//! Descending prefix iteration ([`MerkleMap::prefix_rev`]) and descending
+//! iteration from an upper bound ([`MerkleMap::range_rev`]) against a
 //! byte-ordered `BTreeMap`: in memory, reopened from a store, and through a
 //! caching loader that misses part of the nodes. Every prefix length is
 //! tried, from the empty one (the whole map) to whole keys and past them,
 //! with prefixes drawn from present keys (so the walk ends inside buckets,
-//! extensions and branches) and at random (mostly absent).
+//! extensions and branches) and at random (mostly absent); each prefix with
+//! upper bounds at present keys, beside them, cut short or extended, at
+//! the prefix itself, and above and below every key that starts with it.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,6 +31,23 @@ fn expected<K: Clone>(model: &BTreeMap<Vec<u8>, (K, Vec<u8>)>, prefix: &[u8]) ->
     entries
 }
 
+/// The model's entries whose (encoded) keys start with `prefix` and are at
+/// most `upper`, last first.
+fn expected_below<K: Clone>(
+    model: &BTreeMap<Vec<u8>, (K, Vec<u8>)>,
+    prefix: &[u8],
+    upper: &[u8],
+) -> Vec<(K, Vec<u8>)> {
+    let mut entries: Vec<(K, Vec<u8>)> = model
+        .range(prefix.to_vec()..)
+        .take_while(|(encoded, _)| encoded.starts_with(prefix))
+        .filter(|(encoded, _)| encoded.as_slice() <= upper)
+        .map(|(_, entry)| entry.clone())
+        .collect();
+    entries.reverse();
+    entries
+}
+
 fn descend<K, L>(
     map: &MerkleMap<K, Vec<u8>>,
     prefix: &[u8],
@@ -40,6 +60,57 @@ where
     let mut walk = map.prefix_rev(prefix, loader);
     let entries = walk.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
     (entries, walk.probe())
+}
+
+fn descend_from<K, L>(
+    map: &MerkleMap<K, Vec<u8>>,
+    prefix: &[u8],
+    upper: &[u8],
+    loader: &L,
+) -> (Vec<(K, Vec<u8>)>, Probe)
+where
+    K: arkiv_db_trie::TrieKey,
+    L: NodeLoader<Vec<u8>, Error = TrieError>,
+{
+    let mut walk = map.range_rev(prefix, upper, loader);
+    let entries = walk.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
+    (entries, walk.probe())
+}
+
+/// Upper bounds worth trying with `prefix` against `encoded` keys: present
+/// keys that start with it, each one byte lower and higher at its end, cut
+/// short and extended; the prefix itself and extended; and random bytes.
+fn uppers(rng: &mut Rng, encoded: &[Vec<u8>], prefix: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![Vec::new(), prefix.to_vec(), vec![0xff; 8]];
+    let mut past = prefix.to_vec();
+    past.push(rng.next() as u8);
+    out.push(past);
+    let inside: Vec<&Vec<u8>> = encoded
+        .iter()
+        .filter(|key| key.starts_with(prefix))
+        .collect();
+    for _ in 0..4 {
+        if inside.is_empty() {
+            break;
+        }
+        let key = inside[rng.below(inside.len())];
+        out.push(key.clone());
+        let last = key.len() - 1;
+        for step in [1u8, 0xff] {
+            let mut near = key.clone();
+            near[last] = near[last].wrapping_add(step);
+            out.push(near);
+        }
+        out.push(key[..rng.below(key.len() + 1)].to_vec());
+        let mut longer = key.clone();
+        longer.push(rng.next() as u8);
+        out.push(longer);
+    }
+    for _ in 0..3 {
+        let len = rng.below(6);
+        out.push(rng.bytes(len));
+    }
+    out
 }
 
 /// Prefixes worth trying against `encoded` keys: every length of some
@@ -99,9 +170,10 @@ impl NodeLoader<Vec<u8>> for ForgetfulCache<'_> {
 }
 
 /// Builds `model` into a map in memory, then commits it and reopens it
-/// from its root, and checks every prefix's descending walk in memory,
-/// through the store and through the forgetful cache: the entries, their
-/// order, and the same node visits on every path.
+/// from its root, and checks every prefix's descending walk, whole and
+/// from each upper bound, in memory, through the store and through the
+/// forgetful cache: the entries, their order, the same node visits on
+/// every path, and no more visits from a bound than for the whole prefix.
 fn check_everywhere<K>(model: &BTreeMap<Vec<u8>, (K, Vec<u8>)>, rng: &mut Rng)
 where
     K: arkiv_db_trie::TrieKey + Clone + PartialEq + std::fmt::Debug,
@@ -142,6 +214,28 @@ where
             let first: Vec<_> = walk.by_ref().take(take).map(Result::unwrap).collect();
             assert_eq!(first, want[..take]);
             assert!(walk.probe().nodes <= store_probe.nodes);
+        }
+        for upper in uppers(rng, &encoded, &prefix) {
+            let want = expected_below(model, &prefix, &upper);
+            let label = format!("prefix {prefix:02x?}, upper {upper:02x?}");
+            let (in_memory, bounded_memory) = descend_from(&memory, &prefix, &upper, &MemoryOnly);
+            assert_eq!(in_memory, want, "in memory, {label}");
+            let reads = store.reads();
+            let (from_store, bounded) = descend_from(&stored, &prefix, &upper, &store);
+            assert_eq!(from_store, want, "from the store, {label}");
+            assert_eq!(store.reads() - reads, bounded.loads, "every load reads");
+            assert_eq!(bounded.nodes, bounded_memory.nodes, "visits are content");
+            let (cached, cached_probe) = descend_from(&stored, &prefix, &upper, &cache);
+            assert_eq!(cached, want, "through the cache, {label}");
+            assert_eq!(cached_probe, bounded, "cache hits count like loads");
+            assert!(bounded.nodes <= store_probe.nodes, "{label}");
+            if !want.is_empty() {
+                let take = 1 + rng.below(want.len());
+                let mut walk = stored.range_rev(&prefix, &upper, &store);
+                let first: Vec<_> = walk.by_ref().take(take).map(Result::unwrap).collect();
+                assert_eq!(first, want[..take]);
+                assert!(walk.probe().nodes <= bounded.nodes);
+            }
         }
     }
 }
@@ -194,6 +288,65 @@ fn variable_keys_descend_every_prefix_as_the_model() {
 }
 
 #[test]
+fn a_bound_starts_the_walk_below_the_keys_above_it() {
+    let mut rng = Rng(37);
+    let mut memory = MerkleMap::<[u8; 6], Vec<u8>>::new();
+    let mut keys = Vec::new();
+    for _ in 0..4_000 {
+        let mut key = rng.key::<6>(255);
+        key[0] = 7;
+        keys.push(key);
+        memory = memory
+            .insert(&key, rng.value(20), &MemoryOnly, &mut Probe::new())
+            .unwrap()
+            .0;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut staged = Staged::new();
+    memory.stage(&mut staged);
+    let mut store = MemoryNodeStore::new();
+    store.commit(&staged);
+    let stored =
+        MerkleMap::<[u8; 6], Vec<u8>>::from_root(memory.root_hash(), memory.len()).unwrap();
+    // A key a tenth of the way up: the five entries at and below it.
+    let upper = keys[keys.len() / 10];
+    let want: Vec<[u8; 6]> = keys[..=keys.len() / 10]
+        .iter()
+        .rev()
+        .take(5)
+        .copied()
+        .collect();
+    let mut bounded = stored.range_rev(&[7], &upper, &store);
+    let first: Vec<[u8; 6]> = bounded
+        .by_ref()
+        .take(5)
+        .map(|entry| entry.unwrap().0)
+        .collect();
+    assert_eq!(first, want);
+    // The whole prefix walk reaches them after every key above.
+    let mut whole = stored.prefix_rev(&[7], &store);
+    let skipped = whole
+        .by_ref()
+        .map(|entry| entry.unwrap().0)
+        .take_while(|key| *key > upper)
+        .count();
+    assert_eq!(skipped, keys.len() - keys.len() / 10 - 1);
+    assert!(
+        bounded.probe().nodes * 20 < whole.probe().nodes,
+        "{:?} {:?}",
+        bounded.probe(),
+        whole.probe()
+    );
+    // A bound above or below every key with the prefix.
+    let all = stored.range_rev(&[7], &[8], &store).count();
+    assert_eq!(all, keys.len());
+    assert_eq!(stored.range_rev(&[7], &[6, 0xff], &store).count(), 0);
+    assert_eq!(stored.range_rev(&[7], &[], &store).count(), 0);
+    assert_eq!(stored.range_rev(&[7], &[6], &store).probe(), Probe::new());
+}
+
+#[test]
 fn a_failed_load_ends_the_walk_with_its_error() {
     let mut rng = Rng(31);
     let mut memory = MerkleMap::<[u8; 4], Vec<u8>>::new();
@@ -217,4 +370,13 @@ fn a_failed_load_ends_the_walk_with_its_error() {
     assert_eq!(walk.next(), None, "ends after the error");
     // Nothing is visited before the first step.
     assert_eq!(stored.prefix_rev(&[1], &empty).probe(), Probe::new());
+    let mut walk = stored.range_rev(&[], &[3, 3], &empty);
+    assert_eq!(walk.probe(), Probe::new());
+    assert_eq!(
+        walk.next(),
+        Some(Err(TrieError::Missing {
+            id: memory.root_hash()
+        }))
+    );
+    assert_eq!(walk.next(), None, "ends after the error");
 }

@@ -2,6 +2,98 @@
 
 ## Unreleased
 
+- `ORDER BY` pages from the sort attribute's index stop walking where a
+  range on that attribute ends, and a sort whose matches the node's count
+  probe cannot count is bounded by its postings. On the 16.8-million-entity
+  follower `compilerversion = str('0.4.9+commit.364da425') AND verifiedat
+  >= u64(1700000000) ORDER BY verifiedat:u64 ASC` (limit 20; the `Eq`
+  posting holds 1,076 records) was beyond the 20,000-unit count probe, so
+  the index walk was tried with a quarter of the read budget, spent about
+  6.25 million units and fell back to fetch-and-sort, which alone costs
+  about 100,000. A range on the sort attribute did not bound the walk:
+  `verifiedat < u64(X) ORDER BY verifiedat:u64 DESC` (the page after a
+  value seen) passed every record above `X`, and `verifiedat >= u64(X)`
+  with few matches walked on below `X` until its allowance ran out.
+  - `MerkleMap::range_rev` (`arkiv-db-trie`): lazy iteration in descending
+    key order over the keys that start with a prefix and are at most an
+    upper bound. The first step descends along the bound, keeping the
+    subtrees left of its path that are inside the prefix, so no key above
+    the bound is visited.
+  - Sorted reads (`typed::sorted`, `arkiv-db`): when every group of the
+    query has a positive `Range` literal on the sort attribute of the
+    sort's type, only the terms within the hull of those ranges are walked
+    (per group the intersection of its ranges; over the groups the
+    smallest interval holding each, a group whose intersection is empty
+    left out, the inclusive bound kept where two meet at one value).
+    Ascending, the walk is a run from the hull's lower bound; descending, a
+    `range_rev` from its upper bound; the first term past the far end
+    completes it, uncharged as the end of a run is. Every candidate is still
+    tested against every group. A positive range holds only for an indexed
+    attribute of its type, so a group with one has no match outside the
+    index (the planner empties it beside `NOT Exists`): records holding the
+    attribute unindexed or not at all are found and sorted as before, and
+    no such record matches these queries. A hull that holds no value skips
+    the walk. A negated range, a range of another type on the same name, or
+    a group without a range on the attribute leaves the walk unbounded.
+  - The node's sort choice (`plan_sort`): when the match count probe runs
+    out, the matches are bounded by the smallest posting among each group's
+    positive `Eq` and `Exists` literals, summed over the groups, each
+    distinct term sized by one more uncharged single-term count (its
+    posting size: a term lookup, 300 units; at most 64 terms). With a bound
+    the budget sorts, the choice is made with the bound for the count:
+    fetch-and-sort at once when the walk's estimate is not lower, otherwise
+    the walk with its usual allowance (four times its estimate plus 20,000)
+    instead of a quarter of the budget, then fetch-and-sort of at most the
+    bound's matches. A bound never refuses a sort up front. A group with no
+    positive `Eq` or `Exists`, or a bound above what the budget sorts,
+    keeps the quarter-budget walk. The walk's estimate does not reflect the
+    range bound (it is high for such walks). On the follower's numbers
+    (1,076 at most, 9.27 of 16.83 million entities holding `verifiedat`)
+    the bound takes fetch-and-sort.
+  - Charges: the existing classes (`docs/metering.md`, "Sorted reads"); a
+    bounded walk's seek is its `TermSeek` 1 as before.
+  - On a synthetic state of 100,000 entities (memory store, 8 MiB node
+    cache; `measure_bounded_sorts`, an ignored test, run on the previous
+    commit and on this change; limit 20 unless noted; units charged to the
+    read budget, node loads through the cache, debug-build milliseconds):
+
+    | request | path before | path after | units before | units after | node loads before | node loads after | ms before | ms after |
+    |---|---|---|---:|---:|---:|---:|---:|---:|
+    | uncounted: `old` version (about 1,050), from a late time, ASC, limit 100 | index | fetch | 2,046,382 | 61,876 | 7,556 | 13,168 | 612 | 24 |
+    | the same, limit 20 | index | fallback | 975,310 | 263,640 | 6,311 | 13,186 | 239 | 68 |
+    | keyset, no filter, DESC | index | index | 1,014,889 | 14,889 | 1,090 | 465 | 247 | 7 |
+    | keyset, no filter, ASC | index | index | 1,014,885 | 14,885 | 1,091 | 467 | 198 | 7 |
+    | keyset, 20% filter, DESC | index | index | 1,018,010 | 18,010 | 1,320 | 707 | 250 | 8 |
+    | 5 matches among the newest 5,000, DESC | index | index | 2,015,895 | 115,895 | 6,520 | 5,345 | 705 | 36 |
+
+    Fetch-and-sort of the uncounted sort reads each of its 1,050 rows
+    (about twelve node loads each against a hot, dense term map), so it
+    loads more nodes than the walk it replaces while charging a thirtieth
+    of the units. At limit 20 the bound's estimate (the matches spread
+    evenly) keeps the walk, which passes far more records here (the `old`
+    records lie low) and falls back after its allowance instead of a
+    quarter of the budget.
+  - Tests: `range_rev` against a byte-ordered model (every prefix with
+    bounds at, beside, below and above present keys, in memory, from a
+    store and through a cache that misses, early stops, a failed load) and
+    a bound that skips the keys above it; sorted reads against the model
+    with ranges on the sort attribute (lower, upper, both, inclusive and
+    exclusive edges on held values, intersections, several groups, groups
+    meeting at one value, a group without one, negated ranges, another
+    type on the same name, empty hulls, values beyond every term, `str`,
+    `bool` and mixed-type attributes held as fields), and the random
+    sorted-read property test with ranges on the sort attribute added; a
+    keyset page and few matches charge and load a tenth or less of the
+    unbounded walk. Node tests: an uncounted sort bounded by an `Eq`
+    posting takes fetch-and-sort directly with the forced walk's rows, a
+    smaller window keeps the walk with its estimated allowance, and a group
+    without a positive `Eq`/`Exists` or a bound beyond the budget keeps the
+    quarter-budget walk; the bound's arithmetic; the follower's numbers;
+    a walk ended by a range answers within an allowance the unbounded walk
+    spends before falling back; range filters on the sort attribute from
+    the index, forced and chosen, against fetch-and-sort. The test model
+    evaluates `bool` and `str` ranges (it read only `i64` and `u64`).
+
 - Counts of conjunctions and the matches outside a sorted read's index are
   computed by set operations on postings, container by container, instead
   of id by id, with the same answers. A planned count of two large

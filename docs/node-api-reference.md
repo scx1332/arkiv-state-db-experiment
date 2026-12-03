@@ -179,9 +179,13 @@ that window's rows; it costs about `offset + limit` times the entities
 holding the attribute over the matches holding it, plus a row read for each
 match that does not hold it indexed (an unindexed value is sorted among the
 rest), so "the 20 newest" of a large match set, or of every entity, is
-cheap. The node estimates both from posting sizes and takes the cheaper;
-an index walk that passes far more entities than estimated stops and
-fetch-and-sort answers instead. Every walk is charged to the read budget, so
+cheap. A range on the sort attribute in every OR branch (`verifiedat <
+u64(X) ORDER BY verifiedat:u64 DESC`, the page after a value already seen)
+starts and ends the walk at its bounds, so the walk passes only entities
+within it. The node estimates both from posting sizes and takes the
+cheaper (when the matches are too many to count quickly, the smallest
+posting of each OR branch bounds them); an index walk that passes far more
+entities than estimated stops and fetch-and-sort answers instead. Every walk is charged to the read budget, so
 a sort neither can finish within it answers `-32004`. Fetch-and-sort reads
 at least 52 units per match (its result row, 32-byte key and source step),
 so when posting sizes show more than 480,769 matches and the index walk is

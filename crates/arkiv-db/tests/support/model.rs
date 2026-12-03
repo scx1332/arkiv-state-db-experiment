@@ -179,25 +179,38 @@ pub fn term_holds(term: &Term, cells: &BTreeMap<CellName, Cell>) -> bool {
     }
 }
 
-/// The type and the widened magnitude of an `I64` or `U64`.
-fn ordered(value: &Value) -> Option<(TypeTag, i128)> {
+/// Where a value lies in the order of its type: a number widened, or the
+/// UTF-8 bytes of a string (code point order).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Magnitude<'v> {
+    Number(i128),
+    Text(&'v [u8]),
+}
+
+/// The type and the magnitude of an `I64`, `U64`, `Bool` (false below true)
+/// or `Str`.
+fn ordered(value: &Value) -> Option<(TypeTag, Magnitude<'_>)> {
     match value {
-        Value::I64(number) => Some((TypeTag::I64, i128::from(*number))),
-        Value::U64(number) => Some((TypeTag::U64, i128::from(*number))),
+        Value::I64(number) => Some((TypeTag::I64, Magnitude::Number(i128::from(*number)))),
+        Value::U64(number) => Some((TypeTag::U64, Magnitude::Number(i128::from(*number)))),
+        Value::Bool(flag) => Some((TypeTag::Bool, Magnitude::Number(i128::from(*flag)))),
+        Value::Str(text) => Some((TypeTag::Str, Magnitude::Text(text.as_bytes()))),
         _ => None,
     }
 }
 
-/// Whether an `I64` or `U64` lies within bounds of its own type.
+/// Whether an `I64`, `U64`, `Bool` or `Str` lies within bounds of its own
+/// type.
 pub fn within(held: &Value, lower: &Bound<Value>, upper: &Bound<Value>) -> bool {
     let Some((tag, held)) = ordered(held) else {
         return false;
     };
-    let same_type = |bound: &Value| {
+    fn same_type(bound: &Value, tag: TypeTag) -> Option<Magnitude<'_>> {
         ordered(bound)
             .filter(|(bound_tag, _)| *bound_tag == tag)
             .map(|(_, magnitude)| magnitude)
-    };
+    }
+    let same_type = |bound| same_type(bound, tag);
     let above = match lower {
         Bound::Unbounded => true,
         Bound::Included(bound) => same_type(bound).is_some_and(|bound| held >= bound),

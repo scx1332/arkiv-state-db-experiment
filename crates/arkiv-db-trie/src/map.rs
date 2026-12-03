@@ -194,7 +194,7 @@ pub(crate) fn key_nibbles<K: TrieKey>(key: &K) -> Vec<u8> {
 /// with the old one, which stays valid. Operations that may follow a stored
 /// link take a [`NodeLoader`] by reference and return its error type.
 /// Iteration is in encoded key order, or descending within one prefix
-/// ([`MerkleMap::prefix_rev`]).
+/// ([`MerkleMap::prefix_rev`], [`MerkleMap::range_rev`]).
 pub struct MerkleMap<K, V> {
     pub(crate) root: Link<V>,
     len: u64,
@@ -565,7 +565,38 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     where
         L: NodeLoader<V> + ?Sized,
     {
-        RevRange::new(self.root.clone(), nibbles::unpack(prefix), loader)
+        RevRange::new(self.root.clone(), nibbles::unpack(prefix), None, loader)
+    }
+
+    /// Iterates lazily, in descending encoded key order, over the entries
+    /// whose encoded keys start with the raw byte string `prefix` and are
+    /// at most the raw byte string `upper`; neither need be the encoding of
+    /// a key. The walk starts at the last such key, so the entries above
+    /// `upper` are never visited.
+    ///
+    /// Nothing is visited until the first call to `next`, which descends
+    /// along `upper` when it starts with `prefix`, along `prefix` (as
+    /// [`prefix_rev`](Self::prefix_rev)) when `upper` is above every key
+    /// that starts with it, and not at all when it is below them. Each item
+    /// is a `Result`; after an error the iterator ends.
+    pub fn range_rev<'l, L>(
+        &self,
+        prefix: &[u8],
+        upper: &[u8],
+        loader: &'l L,
+    ) -> RevRange<'l, K, V, L>
+    where
+        L: NodeLoader<V> + ?Sized,
+    {
+        let prefix_nibbles = nibbles::unpack(prefix);
+        if upper.starts_with(prefix) {
+            let upper = Some(nibbles::unpack(upper));
+            RevRange::new(self.root.clone(), prefix_nibbles, upper, loader)
+        } else if upper > prefix {
+            RevRange::new(self.root.clone(), prefix_nibbles, None, loader)
+        } else {
+            RevRange::new(Link::Empty, prefix_nibbles, None, loader)
+        }
     }
 
     /// Iterates lazily over all entries in encoded key order.

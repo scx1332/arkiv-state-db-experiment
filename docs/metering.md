@@ -411,6 +411,21 @@ documentation):
    per candidate. The walk stops when `offset + limit` matches are ordered;
    records outside the index with a value are merged in by value and id,
    those without one come first ascending and last descending.
+   When every group has a positive `Range` literal on `(name, tag)`, the
+   walk covers only the hull of those ranges: per group the intersection
+   of its ranges, over the groups the smallest interval holding each
+   group's (a group whose intersection holds no value left out; of two
+   bounds at one value, the inclusive one for the hull). The seek starts at
+   the hull's near end (its lower bound ascending, its upper bound
+   descending: `MerkleMap::range_rev`), still `TermSeek` 1, and the first
+   term past its far end completes the walk uncharged, as the key that
+   ends a run is; a term equal to an excluded near end is stepped over
+   uncharged. Each candidate is still tested against every group. Such a
+   group matches only records whose attribute is within its ranges, so none
+   of its matches lies outside the hull or outside the index (step 1 finds
+   none: the planner empties a group with a positive literal and `NOT
+   Exists` of its name and type). A hull that holds no value skips steps 2
+   and 3.
 4. *The window*: per row, `ResultRow` 1 and `ReadByte` p for the
    projection, as a page emits.
 
@@ -455,9 +470,25 @@ the rest cannot sort the matches). When fetch-and-sort would be refused up
 front (more matches than the budget sorts at 52 units each), the walk gets
 the whole budget if its estimate is within four budgets, and the sort is
 refused with fetch-and-sort's message otherwise or when the walk runs out.
-When the matches cannot be counted within the probe, the walk is tried with
-a quarter of the budget first. A query beyond the read bounds sorts its scan
-fallback by fetch-and-sort.
+
+When the matches cannot be counted within the probe, they are bounded from
+above: per group the smallest posting among its positive `Eq` and `Exists`
+literals, summed over the groups. Each distinct term is sized by one more
+uncharged count of that term alone, answered from its posting size (a term
+lookup: `DirectoryLookup`, `QueryGroup` and `TermSeek`, 300 units), at most
+64 terms in written order. With a bound the budget sorts, the choice above
+is made with the bound for the count: fetch-and-sort at once when the
+walk's estimate is not lower (the bound puts fetch-and-sort at its most and
+the records the walk passes at their fewest, since the more matches there
+are, the sooner the window fills), otherwise the walk with four times its
+estimated units plus 20,000, then fetch-and-sort of at most the bound's
+matches; fetch-and-sort, too, when the attribute's or the live count cannot
+be read. Nothing is refused up front from a bound. Without a bound (a group
+with no positive `Eq` or `Exists`), or with one above what the budget
+sorts, the walk is tried with a quarter of the budget first. The walk's
+estimate does not reflect ranges on the sort attribute (step 3 above): for
+those it is high. A query beyond the read bounds sorts its scan fallback by
+fetch-and-sort.
 
 ## Covered work
 

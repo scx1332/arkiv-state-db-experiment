@@ -876,6 +876,157 @@ fn sort_keys() -> Vec<SortKey> {
     keys
 }
 
+/// Checks the windows of `query` sorted by `sort` (the first, small ones,
+/// around the end of the matches holding the sort cell and around the end
+/// of all matches) against the model's order, and each row against the
+/// model's. Returns the number of windows.
+fn check_sorted_windows(
+    snapshot: &Snapshot,
+    ns: NamespaceId,
+    model: &Model,
+    query: &Query,
+    sort: &SortKey,
+) -> usize {
+    let order = model_sorted(model, query, sort);
+    let total = order.len();
+    let held = model
+        .records()
+        .filter(|(_, record)| query_holds(query, &record.cells))
+        .filter(|(_, record)| {
+            record
+                .cells
+                .get(&sort.name)
+                .is_some_and(|cell| cell.value.tag() == sort.tag)
+        })
+        .count();
+    let mut windows = 0;
+    for (offset, limit) in [
+        (0, 1),
+        (0, 7),
+        (3, 5),
+        (0, 200),
+        (held.saturating_sub(1), 3),
+        (held, 2),
+        (total.saturating_sub(1), 4),
+        (total, 1),
+        (total + 5, 3),
+    ] {
+        let rows = snapshot
+            .sorted(ns, query, sort, &Projection::ALL, offset, limit, PLANNED)
+            .unwrap_or_else(|rejected| panic!("{query:?} {sort:?}: {rejected}"))
+            .value;
+        let ids: Vec<u64> = rows.iter().map(|row| row.id.ordinal()).collect();
+        let from = offset.min(total);
+        let to = (offset + limit).min(total);
+        assert_eq!(ids, order[from..to], "{query:?} {sort:?} {offset} {limit}");
+        for row in &rows {
+            let record = model.record(row.id).unwrap();
+            assert_eq!(
+                *row,
+                model.row(record.key.as_bytes(), &Projection::ALL).unwrap()
+            );
+        }
+        windows += 1;
+    }
+    windows
+}
+
+/// A value of `tag` near `values` (the sorted values of the sort cell the
+/// model holds): one of them, one just beside a number, or a fixed one
+/// when there are none.
+fn near_value(generator: &mut Generator64, tag: TypeTag, values: &[Value]) -> Value {
+    if !values.is_empty() && generator.below(4) != 0 {
+        let value = values[generator.below(values.len())].clone();
+        return match (value, generator.below(3)) {
+            (Value::U64(n), 0) => Value::U64(n.saturating_add(1)),
+            (Value::U64(n), 1) => Value::U64(n.saturating_sub(1)),
+            (Value::I64(n), 0) => Value::I64(n.saturating_add(1)),
+            (value, _) => value,
+        };
+    }
+    match tag {
+        TypeTag::U64 => Value::U64(generator.next() % 40_000),
+        TypeTag::I64 => Value::I64(i64::try_from(generator.below(13)).unwrap() - 6),
+        TypeTag::Bool => Value::Bool(generator.below(2) == 0),
+        _ => s(generator.pick(&["", "m", "m2", "code", "S", "Safe", "Tok", "zz"])),
+    }
+}
+
+/// A positive range on the sort cell of the sort's type, with values near
+/// those the model holds; at least one bound.
+fn sort_range(generator: &mut Generator64, sort: &SortKey, values: &[Value]) -> Term {
+    let bound = |generator: &mut Generator64| match generator.below(3) {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(near_value(generator, sort.tag, values)),
+        _ => Bound::Excluded(near_value(generator, sort.tag, values)),
+    };
+    let lower = bound(generator);
+    let upper = match (&lower, bound(generator)) {
+        (Bound::Unbounded, Bound::Unbounded) => {
+            Bound::Included(near_value(generator, sort.tag, values))
+        }
+        (_, upper) => upper,
+    };
+    Term::range(sort.name.clone(), lower, upper)
+}
+
+/// `query` with ranges on the sort cell added: to each group (its first
+/// six literals, within the literal limit) one or two positive ranges of
+/// the sort's type, mostly, and sometimes nothing (no bound then holds), a
+/// negated range, or a range of another type on the same name.
+fn with_sort_ranges(
+    generator: &mut Generator64,
+    query: &Query,
+    sort: &SortKey,
+    values: &[Value],
+) -> Query {
+    let other = if sort.tag == TypeTag::U64 {
+        TypeTag::I64
+    } else {
+        TypeTag::U64
+    };
+    let other_sort = SortKey {
+        name: sort.name.clone(),
+        tag: other,
+        descending: false,
+    };
+    Query {
+        groups: query
+            .groups
+            .iter()
+            .map(|group| {
+                let mut group = group.clone();
+                group.truncate(6);
+                match generator.below(10) {
+                    0 => {}
+                    1 => group.push(Literal::not(sort_range(generator, sort, values))),
+                    2 => group.push(Literal::of(sort_range(generator, &other_sort, &[]))),
+                    3 | 4 => {
+                        group.push(Literal::of(sort_range(generator, sort, values)));
+                        group.push(Literal::of(sort_range(generator, sort, values)));
+                    }
+                    _ => group.push(Literal::of(sort_range(generator, sort, values))),
+                }
+                group
+            })
+            .collect(),
+    }
+}
+
+/// The values of `sort`'s cell of its type the model's records hold,
+/// attribute or field, sorted.
+fn sort_values(model: &Model, sort: &SortKey) -> Vec<Value> {
+    let mut values: Vec<Value> = model
+        .records()
+        .filter_map(|(_, record)| record.cells.get(&sort.name))
+        .filter(|cell| cell.value.tag() == sort.tag)
+        .map(|cell| cell.value.clone())
+        .collect();
+    values.sort_by(|a, b| a.cmp_ordered(b).unwrap());
+    values.dedup();
+    values
+}
+
 #[test]
 fn sorted_reads_are_the_model_sort_of_every_window() {
     let Fixture { engine, ns, model } = fixture();
@@ -900,55 +1051,235 @@ fn sorted_reads_are_the_model_sort_of_every_window() {
         ]),
     ];
     queries.extend(random_queries(120));
+    let mut generator = Generator64(0x5851_f42d_4c95_7f2d);
     let mut windows = 0;
     for (index, query) in queries.iter().enumerate() {
         for sort in [
             &keys[index % keys.len()],
             &keys[(index * 7 + 3) % keys.len()],
         ] {
-            let order = model_sorted(&model, query, sort);
-            let total = order.len();
-            let held = model
-                .records()
-                .filter(|(_, record)| query_holds(query, &record.cells))
-                .filter(|(_, record)| {
-                    record
-                        .cells
-                        .get(&sort.name)
-                        .is_some_and(|cell| cell.value.tag() == sort.tag)
-                })
-                .count();
-            for (offset, limit) in [
-                (0, 1),
-                (0, 7),
-                (3, 5),
-                (0, 200),
-                (held.saturating_sub(1), 3),
-                (held, 2),
-                (total.saturating_sub(1), 4),
-                (total, 1),
-                (total + 5, 3),
-            ] {
-                let rows = snapshot
-                    .sorted(ns, query, sort, &Projection::ALL, offset, limit, PLANNED)
-                    .unwrap_or_else(|rejected| panic!("{query:?} {sort:?}: {rejected}"))
-                    .value;
-                let ids: Vec<u64> = rows.iter().map(|row| row.id.ordinal()).collect();
-                let from = offset.min(total);
-                let to = (offset + limit).min(total);
-                assert_eq!(ids, order[from..to], "{query:?} {sort:?} {offset} {limit}");
-                for row in &rows {
-                    let record = model.record(row.id).unwrap();
-                    assert_eq!(
-                        *row,
-                        model.row(record.key.as_bytes(), &Projection::ALL).unwrap()
-                    );
-                }
-                windows += 1;
-            }
+            windows += check_sorted_windows(&snapshot, ns, &model, query, sort);
+            // The same query with ranges on the sort cell, which bound the
+            // walk when every group has a positive one of its type.
+            let values = sort_values(&model, sort);
+            let ranged = with_sort_ranges(&mut generator, query, sort, &values);
+            windows += check_sorted_windows(&snapshot, ns, &model, &ranged, sort);
         }
     }
-    assert!(windows > 2_000, "{windows}");
+    assert!(windows > 4_000, "{windows}");
+}
+
+/// A range on `text` as `U64`.
+fn at_range(text: &str, lower: Bound<u64>, upper: Bound<u64>) -> Term {
+    Term::range(name(text), lower.map(Value::U64), upper.map(Value::U64))
+}
+
+#[test]
+fn sorted_reads_within_ranges_on_the_sort_attribute_are_the_model_sort() {
+    use Bound::{Excluded, Included, Unbounded};
+    let Fixture { engine, ns, model } = fixture();
+    let snapshot = engine.head_snapshot();
+    let at = |lower, upper| Literal::of(at_range("at", lower, upper));
+    let not_at = |lower, upper| Literal::not(at_range("at", lower, upper));
+    let group = |literals: Vec<Literal>| literals;
+    let any = |groups: Vec<Vec<Literal>>| Query { groups };
+    let by = |text: &str, tag| SortKey {
+        name: name(text),
+        tag,
+        descending: false,
+    };
+    // `at` is `ordinal * 10 + 3`: 5,003 and 9,003 are held (unless deleted).
+    let on_at = [
+        // A lower bound, an upper bound, both; edges on held values.
+        Query::all(vec![at(Included(5_003), Unbounded)]),
+        Query::all(vec![at(Excluded(5_003), Unbounded)]),
+        Query::all(vec![at(Unbounded, Excluded(9_003))]),
+        Query::all(vec![at(Unbounded, Included(9_003))]),
+        Query::all(vec![at(Included(5_003), Excluded(9_003))]),
+        Query::all(vec![at(Excluded(5_003), Included(9_003))]),
+        // Several ranges in one group: their intersection.
+        Query::all(vec![
+            at(Excluded(5_003), Unbounded),
+            at(Unbounded, Included(7_003)),
+            at(Included(6_000), Excluded(20_000)),
+        ]),
+        // Several groups, with different ranges and other literals.
+        any(vec![
+            group(vec![at(Unbounded, Excluded(3_000))]),
+            group(vec![at(Excluded(25_000), Unbounded), eq("kind", s("blob"))]),
+            group(vec![at(Included(12_003), Included(12_003))]),
+        ]),
+        any(vec![
+            group(vec![eq("kind", s("blob")), at(Included(20_000), Unbounded)]),
+            group(vec![eq("lang", s("vy")), at(Unbounded, Excluded(2_000))]),
+        ]),
+        Query::all(vec![eq("kind", s("code")), at(Unbounded, Excluded(15_003))]),
+        // Groups whose bounds meet at one held value, one including it:
+        // the hull includes it.
+        any(vec![
+            group(vec![at(Excluded(5_003), Unbounded), eq("kind", s("blob"))]),
+            group(vec![at(Included(5_003), Excluded(5_500))]),
+        ]),
+        any(vec![
+            group(vec![at(Included(8_000), Excluded(9_003))]),
+            group(vec![at(Excluded(8_500), Included(9_003))]),
+        ]),
+        // A group without a range on `at`: no bound.
+        any(vec![
+            group(vec![at(Unbounded, Excluded(3_000))]),
+            group(vec![eq("kind", s("blob"))]),
+        ]),
+        // Negated ranges bound nothing.
+        Query::all(vec![not_at(Included(5_000), Unbounded)]),
+        Query::all(vec![
+            at(Included(5_000), Unbounded),
+            not_at(Included(9_000), Unbounded),
+        ]),
+        // A range of another type on the same name bounds nothing (and
+        // holds for no record here).
+        any(vec![
+            group(vec![at(Included(5_000), Unbounded)]),
+            group(vec![Literal::of(Term::range(
+                name("at"),
+                Included(Value::I64(0)),
+                Unbounded,
+            ))]),
+        ]),
+        Query::all(vec![
+            at(Included(5_000), Unbounded),
+            Literal::of(Term::range(name("at"), Included(Value::I64(0)), Unbounded)),
+        ]),
+        // Empty hulls: crossed bounds, an excluded edge on both sides.
+        Query::all(vec![at(Excluded(9_000), Excluded(5_000))]),
+        Query::all(vec![at(Excluded(5_003), Included(5_003))]),
+        Query::all(vec![
+            at(Included(100), Unbounded),
+            at(Unbounded, Excluded(100)),
+        ]),
+        // An empty group beside a bounded one.
+        any(vec![
+            group(vec![at(Excluded(9_000), Excluded(5_000))]),
+            group(vec![at(Included(20_000), Included(20_100))]),
+        ]),
+        // Beyond every value.
+        Query::all(vec![at(Excluded(1_000_000), Unbounded)]),
+        Query::all(vec![at(Unbounded, Excluded(3))]),
+    ];
+    let mut cases: Vec<(Query, SortKey)> = Vec::new();
+    for query in on_at {
+        cases.push((query.clone(), by("at", TypeTag::U64)));
+        // Sorted by another attribute the ranges on `at` bound nothing.
+        cases.push((query, by("addr", TypeTag::U64)));
+    }
+    // A cell of several types, held by some records as a `str` field
+    // (which no range matches), and `str` and `bool` orders.
+    let mixed = |lower: Bound<Value>, upper: Bound<Value>| {
+        Query::term(Term::range(name("mixed"), lower, upper))
+    };
+    cases.extend([
+        (
+            mixed(Unbounded, Included(Value::U64(3))),
+            by("mixed", TypeTag::U64),
+        ),
+        (
+            mixed(Excluded(Value::I64(-2)), Excluded(Value::I64(2))),
+            by("mixed", TypeTag::I64),
+        ),
+        (
+            mixed(Included(s("m1")), Unbounded),
+            by("mixed", TypeTag::Str),
+        ),
+        (
+            mixed(Excluded(s("m1")), Unbounded),
+            by("mixed", TypeTag::Str),
+        ),
+        (
+            Query::term(Term::range(
+                name("name"),
+                Included(s("Safe")),
+                Excluded(s("Tok")),
+            )),
+            by("name", TypeTag::Str),
+        ),
+        (
+            Query::term(Term::range(name("name"), Excluded(s("S")), Unbounded)),
+            by("name", TypeTag::Str),
+        ),
+        (
+            Query::term(Term::range(name("at"), Included(s("a")), Unbounded)),
+            by("at", TypeTag::Str),
+        ),
+        (
+            Query::term(Term::range(
+                name("opt"),
+                Included(Value::Bool(true)),
+                Unbounded,
+            )),
+            by("opt", TypeTag::Bool),
+        ),
+    ]);
+    let mut windows = 0;
+    for (query, sort) in &cases {
+        for descending in [false, true] {
+            let sort = SortKey {
+                descending,
+                ..sort.clone()
+            };
+            windows += check_sorted_windows(&snapshot, ns, &model, query, &sort);
+        }
+    }
+    assert!(windows > 400, "{windows}");
+}
+
+/// The keyset page of a sorted read (the next matches after the last one
+/// seen, by a range on the sort attribute) and a range with few matches
+/// read from a walk that starts at the range's near end and ends at its
+/// far end, against the same query with a group that holds no record and
+/// has no range, whose walk covers the whole attribute.
+#[test]
+fn ranges_on_the_sort_attribute_bound_the_walk() {
+    use Bound::{Excluded, Included, Unbounded};
+    let Fixture { engine, ns, model } = fixture();
+    let snapshot = engine.head_snapshot();
+    let sort = |descending| SortKey {
+        name: name("at"),
+        tag: TypeTag::U64,
+        descending,
+    };
+    for (range, descending, limit) in [
+        // The page after `at = 6003`, downwards and upwards.
+        (at_range("at", Unbounded, Excluded(6_003)), true, 10),
+        (at_range("at", Excluded(25_003), Unbounded), false, 10),
+        // Fewer matches than the window: the walk ends at the far end.
+        (at_range("at", Included(29_503), Unbounded), true, 100),
+        (at_range("at", Unbounded, Excluded(1_003)), false, 200),
+        (
+            at_range("at", Included(12_000), Included(12_500)),
+            true,
+            100,
+        ),
+    ] {
+        let bounded = Query::term(range.clone());
+        let unbounded = Query {
+            groups: vec![vec![Literal::of(range)], vec![eq("kind", s("none"))]],
+        };
+        let sort = sort(descending);
+        let order = model_sorted(&model, &bounded, &sort);
+        let read = |query: &Query| {
+            snapshot
+                .sorted(ns, query, &sort, &Projection::KEY_ONLY, 0, limit, PLANNED)
+                .unwrap()
+        };
+        let (fast, slow) = (read(&bounded), read(&unbounded));
+        let ids =
+            |rows: &[arkiv_db::Row]| rows.iter().map(|row| row.id.ordinal()).collect::<Vec<_>>();
+        assert_eq!(ids(&fast.value), order[..limit.min(order.len())]);
+        assert_eq!(ids(&slow.value), ids(&fast.value));
+        let (units, slow_units) = (fast.receipt.spent.units(), slow.receipt.spent.units());
+        let (nodes, slow_nodes) = (fast.physical.index_nodes, slow.physical.index_nodes);
+        assert!(units * 10 < slow_units, "{sort:?} {units} {slow_units}");
+        assert!(nodes * 10 < slow_nodes, "{sort:?} {nodes} {slow_nodes}");
+    }
 }
 
 #[test]

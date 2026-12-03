@@ -2721,6 +2721,397 @@ fn a_schema_wide_sort_walks_the_index_where_fetch_and_sort_is_refused() {
     }
 }
 
+/// A durable engine on the memory store (the GLM schedule) holding one
+/// entity in the entity namespace per element of `entities`, with those
+/// attributes (sorted here), and its genesis limits.
+fn entity_engine(
+    entities: impl IntoIterator<Item = Vec<(CellName, arkiv_db::Cell)>>,
+) -> (arkiv_db::durable::DurableEngine, Limits) {
+    use arkiv_db::{
+        Budget, NamespaceName, OwnerId, WriteOp,
+        durable::{DurableEngine, EngineGenesis, Initialization, Options},
+    };
+    let genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
+    let limits = genesis.limits;
+    let Initialization::Committed(mut engine) = DurableEngine::initialize(
+        Arc::new(MemoryVersionedStore::new()),
+        genesis,
+        Options::default(),
+    )
+    .unwrap() else {
+        panic!("initialization did not commit")
+    };
+    let owner = OwnerId::new([1; 20]);
+    let mut branch = engine.begin(engine.head(), None).unwrap();
+    let op = WriteOp::CreateNamespace {
+        name: NamespaceName::new("entities").unwrap(),
+    };
+    branch
+        .try_execute(owner, op, Budget::unlimited())
+        .unwrap()
+        .unwrap();
+    for (i, mut attributes) in entities.into_iter().enumerate() {
+        let hash = keccak256((i as u64).to_be_bytes()).0;
+        attributes.sort_by(|a, b| a.0.cmp(&b.0));
+        let cells = arkiv::create_cells(hash, [2; 20], 0, 1_000_000, 0, &attributes);
+        let op = WriteOp::CreateRecord {
+            namespace: arkiv::entity_namespace(),
+            key: RecordKey::new(&hash).unwrap(),
+            cells,
+        };
+        branch
+            .try_execute(owner, op, Budget::unlimited())
+            .unwrap()
+            .unwrap();
+    }
+    engine.prepare(branch.try_seal().unwrap()).unwrap();
+    engine.commit().unwrap();
+    (engine, limits)
+}
+
+/// 6,000 entities, each holding `v` (`3i`) and `w` (a permutation of
+/// `0..6000`), every tenth of category `c = 'x'` and the rest `'y'`.
+fn bounded_fixture() -> (arkiv_db::durable::DurableEngine, Limits) {
+    let name = |text: &str| CellName::new(text).unwrap();
+    entity_engine((0..6_000u64).map(|i| {
+        let category = if i % 10 == 0 { "x" } else { "y" };
+        vec![
+            (name("c"), arkiv_db::Cell::attribute(Value::str(category))),
+            (name("v"), arkiv_db::Cell::attribute(Value::U64(i * 3))),
+            (
+                name("w"),
+                arkiv_db::Cell::attribute(Value::U64(i * 7 % 6_000)),
+            ),
+        ]
+    }))
+}
+
+/// The window of a sorted page of `source` on `snapshot`.
+fn window_of<'a>(
+    snapshot: &'a Snapshot,
+    statement: &'a Statement,
+    limits: &'a Limits,
+    bounds: QueryLimits,
+    limit: usize,
+) -> Window<'a> {
+    Window {
+        snapshot,
+        query: &statement.query,
+        limits,
+        bounds,
+        limit,
+        offset: 0,
+    }
+}
+
+/// A sort the count probe cannot count is bounded by the posting of an
+/// `Eq` literal: fetch-and-sort is taken when it is cheaper than the walk
+/// for any count up to the bound, directly, without a walk first, and the
+/// index walk keeps an allowance from its estimate otherwise. A group
+/// without a positive `Eq` or `Exists` leaves no bound and the walk takes
+/// a quarter of the budget first, as before.
+#[test]
+fn an_uncounted_sort_bounded_by_its_postings_chooses_from_the_bound() {
+    let (engine, limits) = bounded_fixture();
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let ids = |rows: &[Row]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let size = |term: &Term| {
+        let mut units = COUNT_PROBE;
+        count_matches(&snapshot, &Query::term(term.clone()), bounds, &mut units).ok()
+    };
+    let run = |statement: &Statement, limit: usize, path: SortPath| {
+        let window = window_of(&snapshot, statement, &limits, bounds, limit);
+        let mut budget = READ_BUDGET;
+        paths::take();
+        let rows = sort(
+            &window,
+            statement.order.as_ref().unwrap(),
+            path,
+            &mut budget,
+        )
+        .unwrap();
+        (ids(&rows), paths::take())
+    };
+    let whole = SortPath::Index {
+        cap: READ_BUDGET,
+        matches: None,
+        refusal: None,
+    };
+    let source = "c = str('x') AND v >= u64(1) AND w >= u64(1) ORDER BY v:u64 DESC";
+    let statement = parse_query(source).unwrap();
+    let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
+    // The count runs out of its probe: each of the 600 candidates of `c`
+    // is probed on its row for two ranges.
+    let mut probe = COUNT_PROBE;
+    assert!(count_matches(&snapshot, query, bounds, &mut probe).is_err());
+    // One single-term count sizes `c`, from its posting: a term lookup.
+    let mut units = READ_BUDGET;
+    let term = Term::eq(CellName::new("c").unwrap(), Value::str("x"));
+    assert_eq!(
+        count_matches(&snapshot, &Query::term(term), bounds, &mut units).unwrap(),
+        600
+    );
+    assert_eq!(READ_BUDGET - units, 300);
+    assert_eq!(match_bound(query, size), Some(600));
+    // A hundred rows: the walk, even were there 600 matches, passes about
+    // 1,000 records and reads each row for `w`; fetch-and-sort reads 600.
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, READ_BUDGET).unwrap();
+    assert_eq!(path, SortPath::Fetch);
+    let (fetched, taken) = run(&statement, 100, path);
+    assert_eq!(taken, [0, 1, 0], "fetch-and-sort, without a walk first");
+    let (walked, taken) = run(&statement, 100, whole.clone());
+    assert_eq!(taken, [1, 0, 0]);
+    assert_eq!(walked, fetched);
+    assert_eq!(fetched.len(), 100);
+    // Twenty rows: the walk, with an allowance from its estimate.
+    let path = plan_sort(&snapshot, query, order, 0, 20, bounds, READ_BUDGET).unwrap();
+    let SortPath::Index {
+        cap,
+        matches: None,
+        refusal: None,
+    } = path
+    else {
+        panic!("{path:?}")
+    };
+    let estimate = walk_estimate(query, order, 600, 6_000, 6_000, 20);
+    assert_eq!(cap, estimate.units * WALK_SLACK + COUNT_PROBE);
+    let (indexed, taken) = run(&statement, 20, path);
+    assert_eq!(taken, [1, 0, 0]);
+    assert_eq!(indexed, fetched[..20]);
+
+    // A group without a positive `Eq` or `Exists`: no bound.
+    let source = "(c = str('x') AND v >= u64(1) AND w >= u64(1)) OR \
+                  (w >= u64(5990) AND v >= u64(1)) ORDER BY v:u64 DESC";
+    let statement = parse_query(source).unwrap();
+    let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
+    let mut probe = COUNT_PROBE;
+    assert!(count_matches(&snapshot, query, bounds, &mut probe).is_err());
+    assert_eq!(match_bound(query, size), None);
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, READ_BUDGET).unwrap();
+    let quarter = SortPath::Index {
+        cap: READ_BUDGET / 4,
+        matches: None,
+        refusal: None,
+    };
+    assert_eq!(path, quarter);
+    let (indexed, taken) = run(&statement, 100, path);
+    assert_eq!(taken, [1, 0, 0]);
+    let (fetched, _) = run(&statement, 100, SortPath::Fetch);
+    assert_eq!(indexed, fetched);
+    // So is a bound beyond what the budget sorts.
+    let most = 1_000 * least_per_match(snapshot.pricing(), KEY_BYTES);
+    let statement =
+        parse_query("c = str('y') AND v >= u64(1) AND w >= u64(1) ORDER BY v:u64").unwrap();
+    let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
+    assert_eq!(match_bound(query, size), Some(5_400));
+    let path = plan_sort(&snapshot, query, order, 0, 100, bounds, most).unwrap();
+    let quarter = SortPath::Index {
+        cap: most / 4,
+        matches: None,
+        refusal: None,
+    };
+    assert_eq!(path, quarter);
+}
+
+/// The bound of a query's matches: per group its smallest positive `Eq` or
+/// `Exists`, summed; each term sized once; nothing from negated literals,
+/// ranges or a group without such a literal.
+#[test]
+fn match_bounds_take_the_smallest_posting_of_each_group() {
+    let sizes = |source: &str| {
+        let statement = parse_query(source).unwrap();
+        let mut asked = Vec::new();
+        let bound = match_bound(&statement.query, |term| {
+            asked.push(term.clone());
+            match term {
+                Term::Eq { value, .. } => match value {
+                    Value::U64(n) => Some(*n),
+                    _ => None,
+                },
+                Term::Exists { .. } => Some(1_000),
+                _ => unreachable!("only Eq and Exists are sized"),
+            }
+        });
+        (bound, asked.len())
+    };
+    assert_eq!(sizes("a = u64(30)"), (Some(30), 1));
+    assert_eq!(
+        sizes("a = u64(30) AND b = u64(7) AND TYPEOF(c) = u64"),
+        (Some(7), 3)
+    );
+    assert_eq!(sizes("a = u64(30) OR b = u64(7)"), (Some(37), 2));
+    // The same term in two groups is sized once.
+    assert_eq!(
+        sizes("(a = u64(30) AND d >= u64(1)) OR (a = u64(30) AND e = u64(9))"),
+        (Some(39), 2)
+    );
+    // A term that cannot be sized is left out, and a group with none sized
+    // has no bound.
+    assert_eq!(sizes("a = u64(30) AND b = str('x')"), (Some(30), 2));
+    assert_eq!(sizes("b = str('x') AND d >= u64(1)"), (None, 1));
+    // Negations, ranges, prefixes and `!=` bound nothing.
+    assert_eq!(sizes("NOT a = u64(3)"), (None, 0));
+    assert_eq!(sizes("a = u64(30) OR d >= u64(1)"), (None, 1));
+    assert_eq!(sizes("s STARTSWITH str('x') OR a = u64(3)"), (None, 0));
+    assert_eq!(sizes("a != u64(3)"), (None, 0));
+    assert_eq!(sizes("*"), (None, 0));
+}
+
+/// The follower's shape of a sort the count probe cannot count: 1,076
+/// matches of `compilerversion` at most, 9.27 million of 16.83 million
+/// entities holding `verifiedat`. Fetch-and-sort reads 1,076 rows; the walk,
+/// even were they all matches, passes about 173,000 records.
+#[test]
+fn the_followers_uncounted_sort_takes_fetch_and_sort() {
+    let statement = parse_query(
+        "compilerversion = str('0.4.9+commit.364da425') AND verifiedat >= u64(1700000000) \
+         ORDER BY verifiedat:u64 ASC",
+    )
+    .unwrap();
+    let (query, order) = (&statement.query, statement.order.as_ref().unwrap());
+    let path = bounded_path(query, order, 1_076, 9_270_000, 16_830_000, 20, READ_BUDGET);
+    assert_eq!(path, SortPath::Fetch);
+    // A broad filter over an attribute every entity holds keeps the walk,
+    // with an allowance from its estimate.
+    let (bound, live) = (400_000, 16_830_000);
+    let path = bounded_path(query, order, bound, live, live, 20, READ_BUDGET);
+    let estimate = walk_estimate(query, order, bound, live, live, 20);
+    let cap = estimate.units * WALK_SLACK + COUNT_PROBE;
+    assert!(cap < READ_BUDGET / 4, "{estimate:?}");
+    assert_eq!(
+        path,
+        SortPath::Index {
+            cap,
+            matches: None,
+            refusal: None
+        }
+    );
+}
+
+/// Ranges on the sort attribute start and end the walk at their bounds: a
+/// keyset page (the matches after the last one seen) and a range with
+/// fewer matches than the page are answered from the index within an
+/// allowance that the same matches without the bound (a second group that
+/// holds nothing and has no range) spend before they fall back.
+#[test]
+fn a_walk_ended_by_a_range_on_the_sort_attribute_answers_the_page() {
+    let (engine, limits) = bounded_fixture();
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let run = |source: &str, limit: usize, path: SortPath| {
+        let statement = parse_query(source).unwrap();
+        let window = window_of(&snapshot, &statement, &limits, bounds, limit);
+        let mut budget = READ_BUDGET;
+        paths::take();
+        let rows = sort(
+            &window,
+            statement.order.as_ref().unwrap(),
+            path,
+            &mut budget,
+        )
+        .unwrap();
+        let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        (ids, paths::take(), READ_BUDGET - budget)
+    };
+    let cap = SortPath::Index {
+        cap: 20_000,
+        matches: None,
+        refusal: None,
+    };
+    for (range, direction, limit) in [
+        // The page after `v = 9000`, downwards and upwards.
+        ("v < u64(9000)", "DESC", 20),
+        ("v > u64(9000)", "ASC", 20),
+        // Fewer matches than the page.
+        ("v >= u64(17950)", "DESC", 50),
+        ("v <= u64(40)", "ASC", 50),
+        ("v BETWEEN u64(9000) AND u64(9060)", "DESC", 50),
+    ] {
+        let bounded = format!("{range} ORDER BY v:u64 {direction}");
+        let unbounded = format!("{range} OR c = str('none') ORDER BY v:u64 {direction}");
+        let (expected, _, _) = run(&bounded, limit, SortPath::Fetch);
+        let (rows, taken, units) = run(&bounded, limit, cap.clone());
+        assert_eq!((taken, &rows), ([1, 0, 0], &expected), "{bounded}");
+        assert!(units < 20_000, "{bounded}: {units}");
+        let (rows, taken, _) = run(&unbounded, limit, cap.clone());
+        assert_eq!((taken, &rows), ([0, 0, 1], &expected), "{unbounded}");
+    }
+}
+
+/// Filters with ranges on the sort attribute (lower, upper, both, edges on
+/// held values, intersections, several groups, a group without one, a
+/// negated one, one of another type) over the sort fixture: every window
+/// from the index, forced and chosen, is fetch-and-sort's.
+#[test]
+fn sorted_pages_within_ranges_on_the_sort_attribute_are_fetch_and_sort_pages() {
+    let (host, _) = sort_fixture();
+    let select = json!({"key": true, "attributes": true, "count": true});
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "t:u64",
+            &[
+                "t >= u64(5)",
+                "t > u64(5)",
+                "t < u64(7)",
+                "t <= u64(7)",
+                "t BETWEEN u64(3) AND u64(9)",
+                "t > u64(3) AND t < u64(9) AND t >= u64(5)",
+                "(t < u64(3) AND c = str('a')) OR (t > u64(10) AND f = true) OR t = u64(6)",
+                "(t >= u64(4) AND t <= u64(4)) OR (t > u64(4) AND t < u64(6))",
+                "t < u64(3) OR c = str('rare')",
+                "NOT t >= u64(5)",
+                "t >= u64(5) AND NOT t >= u64(9)",
+                "t >= u64(5) OR t >= str('a')",
+                "t > u64(9) AND t < u64(3)",
+                "t > u64(1000)",
+            ],
+        ),
+        (
+            "g:u64",
+            &[
+                "g < u64(300)",
+                "g >= u64(990) AND h = str('hi')",
+                "(g < u64(100) AND h = str('lo')) OR g > u64(900)",
+            ],
+        ),
+        (
+            "s:str",
+            &[
+                "s >= str('ab')",
+                "s > str('a') AND s < str('b')",
+                "s <= str('')",
+            ],
+        ),
+        ("i:i32", &["i >= i32(-2) AND i < i32(3)", "i < i32(0)"]),
+        ("bo:bool", &["bo >= true"]),
+    ];
+    let mut index_chosen = 0;
+    for (key, filters) in cases {
+        for filter in *filters {
+            for direction in ["ASC", "DESC"] {
+                let source = format!("{filter} ORDER BY {key} {direction}");
+                let params = |offset: usize, limit: usize| json!([source, {"offset": offset, "limit": limit, "select": select}]);
+                for (offset, limit) in [(0, 1), (0, 20), (5, 7), (0, 200), (30, 10)] {
+                    let (fetched, taken) =
+                        sorted_by(&host, &params(offset, limit), Some(paths::Path::Fetch));
+                    assert_eq!(taken, [0, 1, 0]);
+                    let fetched = fetched.unwrap();
+                    let (indexed, taken) =
+                        sorted_by(&host, &params(offset, limit), Some(paths::Path::Index));
+                    assert_eq!(taken, [1, 0, 0], "{source} {offset} {limit}");
+                    assert_eq!(indexed.unwrap(), fetched, "{source} {offset} {limit}");
+                    let (chosen, taken) = sorted_by(&host, &params(offset, limit), None);
+                    assert_eq!(chosen.unwrap(), fetched, "{source} {offset} {limit}");
+                    assert_eq!(taken[2], 0, "no fallback here: {source}");
+                    index_chosen += taken[0];
+                }
+            }
+        }
+    }
+    assert!(index_chosen > 20, "{index_chosen}");
+}
+
 /// Measures sorted pages on a synthetic state shaped like the Sourcify
 /// data (`SORT_MEASURE_ENTITIES` entities, 100,000 by default, in a durable
 /// engine on the memory store with an 8 MiB decoded-node cache): for each
@@ -2934,6 +3325,210 @@ fn measure_sorted_pages() {
                 "{source}"
             );
         }
+    }
+}
+
+/// Measures sorted pages whose walk a range on the sort attribute bounds,
+/// and a sort whose count the probe cannot read, on a synthetic state
+/// shaped like the Sourcify data (`BOUNDED_MEASURE_ENTITIES` entities,
+/// 100,000 by default, each holding `verifiedat` rising with its index; an
+/// `old` compiler version on one in twenty of the first fifth and one in
+/// 2,000 of the rest, about 1,050 in all; a durable engine on the memory
+/// store with an 8 MiB decoded-node cache): per request, the path the cost
+/// choice takes, the units charged to the read budget, the node loads
+/// through the cache (the choice's probes included), the store reads of a
+/// first and a repeated run, and the time. Run with `cargo test -p
+/// arkiv-node --lib measure_bounded_sorts -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement: prints the cost of sorted pages bounded by ranges"]
+fn measure_bounded_sorts() {
+    use arkiv_db::{
+        Budget, NamespaceName, OwnerId, WriteOp,
+        durable::{DurableEngine, EngineGenesis, Initialization, Options},
+    };
+    use arkiv_db_storage::trace;
+    let entities: u64 = std::env::var("BOUNDED_MEASURE_ENTITIES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000);
+    let genesis = EngineGenesis::new([0x42; 32], crate::gas::schedule());
+    let limits = genesis.limits;
+    let options = Options {
+        cache_bytes: 8 * 1024 * 1024,
+        ..Options::default()
+    };
+    let Initialization::Committed(mut engine) =
+        DurableEngine::initialize(Arc::new(MemoryVersionedStore::new()), genesis, options).unwrap()
+    else {
+        panic!("initialization did not commit")
+    };
+    let owner = OwnerId::new([1; 20]);
+    let name = |text: &str| CellName::new(text).unwrap();
+    let at = |i: u64| 1_700_000_000 + i * 3;
+    for chunk in (0..entities).step_by(10_000) {
+        let mut branch = engine.begin(engine.head(), None).unwrap();
+        if chunk == 0 {
+            let op = WriteOp::CreateNamespace {
+                name: NamespaceName::new("entities").unwrap(),
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        for i in chunk..(chunk + 10_000).min(entities) {
+            let hash = keccak256(i.to_be_bytes()).0;
+            let h = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            let version = match h % 2_000 {
+                _ if i < entities / 5 && h % 20 == 0 => "old".to_owned(),
+                7 => "old".to_owned(),
+                n if n % 5 == 0 => "large".to_owned(),
+                n if n % 50 == 1 => "mid".to_owned(),
+                n => format!("v{}", n % 40),
+            };
+            let mut attributes = vec![
+                (
+                    name("chainid"),
+                    arkiv_db::Cell::attribute(Value::U64(h % 8)),
+                ),
+                (
+                    name("compilerversion"),
+                    arkiv_db::Cell::attribute(Value::str(&version)),
+                ),
+                (
+                    name("metadata"),
+                    arkiv_db::Cell::field(Value::bytes(&[7; 200])),
+                ),
+                (
+                    name("verifiedat"),
+                    arkiv_db::Cell::attribute(Value::U64(at(i) + h % 3)),
+                ),
+            ];
+            attributes.sort_by(|a, b| a.0.cmp(&b.0));
+            let cells = arkiv::create_cells(hash, [2; 20], 0, 1_000_000, 0, &attributes);
+            let op = WriteOp::CreateRecord {
+                namespace: arkiv::entity_namespace(),
+                key: RecordKey::new(&hash).unwrap(),
+                cells,
+            };
+            branch
+                .try_execute(owner, op, Budget::unlimited())
+                .unwrap()
+                .unwrap();
+        }
+        engine.prepare(branch.try_seal().unwrap()).unwrap();
+        engine.commit().unwrap();
+    }
+    let snapshot = engine.head_snapshot();
+    let bounds = ReadLimits::default().query_limits(&limits);
+    let loads = |trace: &trace::Trace| {
+        trace
+            .maps()
+            .map(|(_, c)| c.node_hits + c.node_misses + c.value_hits + c.value_misses)
+            .sum::<u64>()
+    };
+    let misses = |trace: &trace::Trace| {
+        trace
+            .maps()
+            .map(|(_, c)| c.node_misses + c.value_misses)
+            .sum::<u64>()
+    };
+    let (old, middle, top) = (
+        at(entities / 5 - 50),
+        at(entities / 2),
+        at(entities - 5_000),
+    );
+    eprintln!(
+        "| request ({entities} entities) | path | units | node loads | store reads (first, repeat) | ms (debug) |"
+    );
+    eprintln!("|---|---|---:|---:|---|---:|");
+    let late_old = format!(
+        "compilerversion = str('old') AND verifiedat >= u64({old}) ORDER BY verifiedat:u64 ASC"
+    );
+    for (label, source, limit) in [
+        (
+            "uncounted: old version, from a late time, ASC",
+            late_old.clone(),
+            20,
+        ),
+        (
+            "uncounted: old version, from a late time, ASC",
+            late_old,
+            100,
+        ),
+        (
+            "keyset, no filter, DESC",
+            format!("verifiedat < u64({middle}) ORDER BY verifiedat:u64 DESC"),
+            20,
+        ),
+        (
+            "keyset, no filter, ASC",
+            format!("verifiedat > u64({middle}) ORDER BY verifiedat:u64 ASC"),
+            20,
+        ),
+        (
+            "keyset, large filter (20%), DESC",
+            format!(
+                "compilerversion = str('large') AND verifiedat < u64({middle}) \
+                 ORDER BY verifiedat:u64 DESC"
+            ),
+            20,
+        ),
+        (
+            "few matches: old version, the newest 5,000, DESC",
+            format!(
+                "compilerversion = str('old') AND verifiedat >= u64({top}) \
+                 ORDER BY verifiedat:u64 DESC"
+            ),
+            20,
+        ),
+    ] {
+        let Statement { query, order } = parse_query(&source).unwrap();
+        let order = order.unwrap();
+        let window = Window {
+            snapshot: &snapshot,
+            query: &query,
+            limits: &limits,
+            bounds,
+            limit,
+            offset: 0,
+        };
+        let mut row = (String::new(), 0, 0, [0; 2], 0, Vec::new());
+        for run in 0..2 {
+            let armed = trace::arm(0);
+            let started = std::time::Instant::now();
+            let mut budget = READ_BUDGET;
+            let path = plan_sort(&snapshot, &query, &order, 0, limit, bounds, budget).unwrap();
+            paths::take();
+            let rows = sort(&window, &order, path, &mut budget).unwrap();
+            let elapsed = started.elapsed();
+            let traced = armed.finish();
+            let taken = paths::take();
+            row.0 =
+                ["index", "fetch", "fallback"][taken.iter().position(|n| *n == 1).unwrap()].into();
+            row.1 = READ_BUDGET - budget;
+            row.2 = loads(&traced);
+            row.3[run] = misses(&traced);
+            row.4 = elapsed.as_millis();
+            row.5 = rows.iter().map(|r| r.id.ordinal()).collect();
+        }
+        let mut full = READ_BUDGET;
+        let expected = sort(&window, &order, SortPath::Fetch, &mut full).unwrap();
+        assert_eq!(
+            row.5,
+            expected.iter().map(|r| r.id.ordinal()).collect::<Vec<_>>(),
+            "{source}"
+        );
+        eprintln!(
+            "| {label}, limit {limit} ({} rows) | {} | {} | {} | {}, {} | {} |",
+            row.5.len(),
+            row.0,
+            row.1,
+            row.2,
+            row.3[0],
+            row.3[1],
+            row.4
+        );
     }
 }
 

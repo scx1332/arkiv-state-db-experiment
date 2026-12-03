@@ -38,6 +38,17 @@
 //!    candidate's row, read once (`RecordProbe` 1 per literal, as row
 //!    probes are). Each posting a group tests is looked up once
 //!    (`TermSeek` 1); a positive one that is missing rules the group out.
+//!    When every group has a positive `Range` literal on `(name, tag)`, only
+//!    the terms within the [`hull`] of those ranges are walked: the seek
+//!    starts at its near end (upwards a run from its lower bound, downwards
+//!    [`MerkleMap::range_rev`](arkiv_db_trie::MerkleMap::range_rev) from
+//!    its upper bound), and the first term past its far end completes the
+//!    walk, uncharged as the end of a run is. Such a group admits only
+//!    records whose attribute is within its ranges, so no record outside
+//!    the hull can match; nor is any of its matches outside the index (part
+//!    1 finds none: the planner empties a group holding a positive literal
+//!    and `NOT Exists` of its name and type). A hull that holds no value
+//!    skips the walk and the group tests.
 //! 3. The valued records from outside the index are merged into the walk
 //!    by value and id; those without a value come first ascending and last
 //!    descending, in id order.
@@ -51,11 +62,11 @@
 
 use std::{cmp::Ordering, ops::Bound};
 
-use arkiv_db_trie::RevRange;
+use arkiv_db_trie::{RevRange, TrieKey};
 
 use super::{
     Evaluation, RunTerm, TypedState, ValueRun, emit, evaluate, find, literal_matches, load_row,
-    lookup, planner::holds,
+    lookup, planner::holds, range_tag, term_bound,
 };
 use crate::{
     layout::{Posting, StoredRecord, TermKey},
@@ -256,25 +267,180 @@ fn admits(
     Ok(false)
 }
 
-/// The value terms of the sort, in its direction.
-enum Walk<'a> {
-    Up(ValueRun<'a>),
-    Down(RevRange<'a, TermKey, Posting, Loader<'a>>),
+/// A bound of term bytes of one `(name, tag)`.
+type TermBound = Bound<Vec<u8>>;
+
+/// The values of the sort attribute that an indexed record matching the
+/// query can hold, from the query's positive `Range` literals on `(name,
+/// tag)` ([`hull`]).
+#[derive(Debug, PartialEq)]
+enum Hull {
+    /// Any value: some group has no such literal.
+    Any,
+    /// The term bytes within the bounds.
+    Within(TermBound, TermBound),
+    /// No value: every group's literals admit none.
+    Empty,
 }
 
-impl Walk<'_> {
+/// Lower bounds in the order of how much they leave out: unbounded first,
+/// then by value, an excluded value after the included one.
+fn cmp_lower(a: &TermBound, b: &TermBound) -> Ordering {
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
+        (Bound::Unbounded, _) => Ordering::Less,
+        (_, Bound::Unbounded) => Ordering::Greater,
+        (Bound::Included(x) | Bound::Excluded(x), Bound::Included(y) | Bound::Excluded(y)) => x
+            .cmp(y)
+            .then(matches!(a, Bound::Excluded(_)).cmp(&matches!(b, Bound::Excluded(_)))),
+    }
+}
+
+/// Upper bounds in the order of how much they admit: by value, an excluded
+/// value before the included one, unbounded last.
+fn cmp_upper(a: &TermBound, b: &TermBound) -> Ordering {
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
+        (Bound::Unbounded, _) => Ordering::Greater,
+        (_, Bound::Unbounded) => Ordering::Less,
+        (Bound::Included(x) | Bound::Excluded(x), Bound::Included(y) | Bound::Excluded(y)) => x
+            .cmp(y)
+            .then(matches!(a, Bound::Included(_)).cmp(&matches!(b, Bound::Included(_)))),
+    }
+}
+
+/// Whether no term bytes lie within `lower` and `upper`. Two excluded
+/// bounds with nothing of the type between them are not detected; the
+/// walk between them then finds no term.
+fn admits_none(lower: &TermBound, upper: &TermBound) -> bool {
+    match (lower, upper) {
+        (Bound::Included(low), Bound::Included(high)) => low > high,
+        (
+            Bound::Included(low) | Bound::Excluded(low),
+            Bound::Included(high) | Bound::Excluded(high),
+        ) => low >= high,
+        _ => false,
+    }
+}
+
+/// The hull of the values the query's indexed matches can hold of the sort
+/// attribute. A positive `Range` literal holds only for a record whose
+/// *attribute* `name` is a `tag` value within its bounds (the term map
+/// holds exactly those), so in a group with such literals every match is
+/// in the index, within their intersection; a negated range, a range of
+/// another type, and every other literal bound nothing. Over the groups the
+/// hull is the smallest interval holding every group's intersection, a
+/// group whose intersection is empty left out. Comparing term bytes is
+/// comparing values: the term bytes of one type preserve its order.
+fn hull(query: &Query, sort: &SortKey) -> Hull {
+    let mut union: Option<(TermBound, TermBound)> = None;
+    for group in &query.groups {
+        let mut within: Option<(TermBound, TermBound)> = None;
+        for literal in group {
+            let Term::Range { name, lower, upper } = &literal.term else {
+                continue;
+            };
+            if literal.negated || *name != sort.name || range_tag(lower, upper) != sort.tag {
+                continue;
+            }
+            let (lower, upper) = (term_bound(lower), term_bound(upper));
+            within = Some(match within {
+                None => (lower, upper),
+                Some((low, high)) => (
+                    std::cmp::max_by(low, lower, cmp_lower),
+                    std::cmp::min_by(high, upper, cmp_upper),
+                ),
+            });
+        }
+        let Some((lower, upper)) = within else {
+            return Hull::Any;
+        };
+        if admits_none(&lower, &upper) {
+            continue;
+        }
+        union = Some(match union {
+            None => (lower, upper),
+            Some((low, high)) => (
+                std::cmp::min_by(low, lower, cmp_lower),
+                std::cmp::max_by(high, upper, cmp_upper),
+            ),
+        });
+    }
+    match union {
+        Some((lower, upper)) => Hull::Within(lower, upper),
+        None => Hull::Empty,
+    }
+}
+
+/// The value terms of the sort, in its direction, within the hull's
+/// bounds: upwards a run from the lower bound to the upper; downwards a
+/// reverse walk from the upper bound (one equal to an excluded upper bound
+/// is stepped over), ended by the first term below the lower bound. The
+/// step past the far bound ends the walk uncharged, as a run's end is.
+enum Walk<'a> {
+    Up(ValueRun<'a>),
+    Down {
+        range: RevRange<'a, TermKey, Posting, Loader<'a>>,
+        skip: Option<Vec<u8>>,
+        end: TermBound,
+    },
+}
+
+impl<'a> Walk<'a> {
+    /// Opens the walk (`TermSeek` 1).
+    fn open(
+        state: &TypedState,
+        loaders: &'a NamespaceLoaders<'a>,
+        sort: &SortKey,
+        lower: TermBound,
+        upper: TermBound,
+        meter: &mut Meter<'_>,
+    ) -> Result<Self, Fault> {
+        if !sort.descending {
+            let run = ValueRun::between(state, loaders, &sort.name, sort.tag, lower, upper, meter)?;
+            return Ok(Self::Up(run));
+        }
+        meter.charge(OperationClass::TermSeek, 1)?;
+        let prefix = TermKey::value_run(&sort.name, sort.tag);
+        let (start, skip) = match upper {
+            Bound::Unbounded => (None, None),
+            Bound::Included(bytes) => (Some(bytes), None),
+            Bound::Excluded(bytes) => (Some(bytes.clone()), Some(bytes)),
+        };
+        let range = match start {
+            None => state.terms.prefix_rev(&prefix, &loaders.terms),
+            Some(bytes) => {
+                let start = TermKey::run_start(&sort.name, sort.tag, &bytes).encode();
+                state.terms.range_rev(&prefix, &start, &loaders.terms)
+            }
+        };
+        Ok(Self::Down {
+            range,
+            skip,
+            end: lower,
+        })
+    }
+
     fn next(&mut self) -> Result<Option<RunTerm>, Fault> {
         match self {
             Self::Up(run) => run.next(),
-            Self::Down(range) => match range.next() {
-                None => Ok(None),
-                Some(entry) => {
-                    let (term, posting) = entry?;
-                    let value = term
-                        .value
-                        .ok_or_else(|| corrupt("an existence term inside a value run"))?;
-                    Ok(Some((value, posting)))
+            Self::Down { range, skip, end } => loop {
+                let Some(entry) = range.next() else {
+                    return Ok(None);
+                };
+                let (term, posting) = entry?;
+                let value = term
+                    .value
+                    .ok_or_else(|| corrupt("an existence term inside a value run"))?;
+                if skip.as_deref() == Some(&value[..]) {
+                    continue;
                 }
+                let inside = match end {
+                    Bound::Unbounded => true,
+                    Bound::Included(bound) => value.as_ref() >= bound.as_slice(),
+                    Bound::Excluded(bound) => value.as_ref() > bound.as_slice(),
+                };
+                return Ok(inside.then_some((value, posting)));
             },
         }
     }
@@ -282,7 +448,7 @@ impl Walk<'_> {
     fn nodes(&self) -> u64 {
         match self {
             Self::Up(run) => run.nodes(),
-            Self::Down(range) => range.probe().nodes,
+            Self::Down { range, .. } => range.probe().nodes,
         }
     }
 }
@@ -350,21 +516,18 @@ pub(crate) fn sorted<'a>(
     if !sort.descending {
         ordered.extend(missing.iter().take(want));
     }
-    // 2 and 3. The walk, merged with the valued records outside it.
+    // 2 and 3. The walk, merged with the valued records outside it, within
+    // the hull of the ranges on the sort attribute.
     let mut valued = valued.into_iter().peekable();
-    if ordered.len() < want {
+    let hull = hull(query, sort);
+    if ordered.len() < want && hull != Hull::Empty {
         let mut groups = tests(state, loaders, query, sort, meter)?;
         if !groups.is_empty() {
-            let mut walk = if sort.descending {
-                meter.charge(OperationClass::TermSeek, 1)?;
-                let prefix = TermKey::value_run(&sort.name, sort.tag);
-                Walk::Down(state.terms.prefix_rev(&prefix, &loaders.terms))
-            } else {
-                let all = Bound::Unbounded;
-                Walk::Up(ValueRun::range(
-                    state, loaders, &sort.name, sort.tag, &all, &all, meter,
-                )?)
+            let (lower, upper) = match hull {
+                Hull::Within(lower, upper) => (lower, upper),
+                Hull::Any | Hull::Empty => (Bound::Unbounded, Bound::Unbounded),
             };
+            let mut walk = Walk::open(state, loaders, sort, lower, upper, meter)?;
             let mut run = || -> Result<(), Fault> {
                 while let Some((bytes, posting)) = walk.next()? {
                     meter.charge(OperationClass::TermVisit, 1)?;

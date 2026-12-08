@@ -8,17 +8,16 @@
 //! - `FaultyStore<RedbStore>` without armed faults (the cases that arm none).
 //!
 //! The `faulty_*` cases wrap each store in a latching `FaultyStore`
-//! themselves. Object ids are `keccak256`, which the redb store verifies on
-//! every read.
+//! themselves.
 
-use crate::common::{BenchDir, crash_store, keccak};
-use arkiv_db_redb::{RedbConfig, RedbStore, WriteOrderMode, testing::CrashDisk};
+use crate::common::{BenchDir, crash_store};
+use arkiv_db_redb::{RedbConfig, RedbStore, testing::CrashDisk};
 use arkiv_db_storage::{
     testing::{
         FaultyStore,
         contract::{StoreFactory, TestStore},
     },
-    versioned::{ObjectId, VersionedStore},
+    versioned::VersionedStore,
 };
 
 /// A small cache, so the suite exercises reads from the file.
@@ -39,41 +38,9 @@ fn file_store() -> TestStore {
     }
 }
 
-/// A store of the write-order prototype (`ARKIV_STATE_WRITE_ORDER`).
-fn write_order_store(mode: WriteOrderMode) -> TestStore {
-    let dir = BenchDir::new("contract-write-order");
-    let path = dir.file("store.redb");
-    let store = RedbStore::open_write_order(&path, config(), true, Some(mode)).expect("create");
-    TestStore {
-        store: Box::new(store),
-        reopen: Some(Box::new(move || {
-            let _keep = &dir;
-            Box::new(
-                RedbStore::open_write_order(&path, config(), false, Some(mode)).expect("reopen"),
-            )
-        })),
-    }
-}
-
-struct RedbWriteOrder(WriteOrderMode);
-
-impl StoreFactory for RedbWriteOrder {
-    fn object_id(&self, bytes: &[u8]) -> ObjectId {
-        keccak(bytes)
-    }
-
-    fn create(&self) -> TestStore {
-        write_order_store(self.0)
-    }
-}
-
 struct RedbFile;
 
 impl StoreFactory for RedbFile {
-    fn object_id(&self, bytes: &[u8]) -> ObjectId {
-        keccak(bytes)
-    }
-
     fn create(&self) -> TestStore {
         file_store()
     }
@@ -82,10 +49,6 @@ impl StoreFactory for RedbFile {
 struct RedbCrashDisk;
 
 impl StoreFactory for RedbCrashDisk {
-    fn object_id(&self, bytes: &[u8]) -> ObjectId {
-        keccak(bytes)
-    }
-
     fn create(&self) -> TestStore {
         let disk = CrashDisk::new();
         let store = crash_store(&disk, config());
@@ -99,10 +62,6 @@ impl StoreFactory for RedbCrashDisk {
 struct WrappedRedb;
 
 impl StoreFactory for WrappedRedb {
-    fn object_id(&self, bytes: &[u8]) -> ObjectId {
-        keccak(bytes)
-    }
-
     fn create(&self) -> TestStore {
         let TestStore { store, reopen } = file_store();
         TestStore {
@@ -126,16 +85,4 @@ mod redb_crash_disk {
 
 mod faulty_redb {
     arkiv_db_storage::versioned_store_contract!(@base super::WrappedRedb);
-}
-
-mod redb_write_order {
-    arkiv_db_storage::versioned_store_contract!(@base super::RedbWriteOrder(
-        arkiv_db_redb::WriteOrderMode::Sequence
-    ));
-}
-
-mod redb_dead_lists {
-    arkiv_db_storage::versioned_store_contract!(@base super::RedbWriteOrder(
-        arkiv_db_redb::WriteOrderMode::Hash
-    ));
 }

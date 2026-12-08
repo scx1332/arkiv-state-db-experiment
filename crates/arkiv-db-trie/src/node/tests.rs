@@ -1,7 +1,5 @@
 //! Encodings by hand, strict decoding and its refusals.
 
-use std::sync::Arc;
-
 use alloy_primitives::{B256, keccak256};
 use alloy_rlp::Encodable;
 use alloy_trie::{
@@ -10,11 +8,41 @@ use alloy_trie::{
 };
 
 use super::{
-    BUCKET_WEIGHT, Entry, Held, INLINE_VALUE_MAX, Link, Node, NodeBox, NodeKind, ObjectKind,
-    RawChild, RawEntry, RawNode, RawValue, decode_raw, decode_value_object, encode_branch,
-    encode_bucket, encode_entry, encode_extension, encode_value_object, object_references,
+    BUCKET_WEIGHT, Entry, Held, INLINE_VALUE_MAX, Link, Node, NodeBox, NodeKind, RawChild,
+    RawEntry, RawNode, RawValue, StoredRef, decode_raw, decode_value_object, encode_branch,
+    encode_bucket, encode_entry, encode_extension, encode_stored, encode_value_object,
 };
-use crate::TrieError;
+use crate::{CodecError, Locator, TrieError, TrieValue};
+
+/// A stored link to `id` at locator `locator`.
+fn stored<V>(id: B256, locator: Locator) -> Link<V> {
+    Link::Stored(StoredRef::new(id, locator))
+}
+
+/// The locators a node's stored form takes: one per hash reference, in
+/// stored-form order (no value of these tests names a nested root).
+fn hash_references(node: &Node<Vec<u8>>) -> usize {
+    match node {
+        Node::Bucket { entries, .. } => entries
+            .iter()
+            .filter(|entry| !matches!(entry.value, Held::Inline { .. }))
+            .count(),
+        Node::Extension { child, .. } => usize::from(matches!(child, Link::Stored(_))),
+        Node::Branch { children, .. } => children
+            .iter()
+            .filter(|child| matches!(child, Link::Stored(_)))
+            .count(),
+    }
+}
+
+/// The stored form of `node` with locators `first, first + 1, ...`.
+fn stored_form(node: &Node<Vec<u8>>, first: Locator) -> (B256, Vec<u8>, Vec<Locator>) {
+    let canonical = encode(node);
+    let locators: Vec<Locator> = (first..).take(hash_references(node)).collect();
+    let mut bytes = Vec::new();
+    encode_stored(&canonical, &locators, &mut bytes);
+    (keccak256(&canonical), bytes, locators)
+}
 
 struct Rng(u64);
 
@@ -124,8 +152,8 @@ fn bucket_branch_and_value_object_encodings_by_hand() {
 
     // A branch carries its weight as the 17th item: 5000 = 82 13 88.
     let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|slot| match slot {
-        0 => Link::Stored(B256::repeat_byte(1)),
-        1 => Link::Stored(B256::repeat_byte(2)),
+        0 => stored(B256::repeat_byte(1), 1),
+        1 => stored(B256::repeat_byte(2), 2),
         _ => Link::Empty,
     });
     let branch = encode(&Node::Branch {
@@ -174,7 +202,7 @@ fn extensions_still_encode_as_alloy_does() {
     for _ in 0..300 {
         let path = rng.some_nibbles(1, 63);
         let child = if rng.next().is_multiple_of(2) {
-            Link::Stored(B256::from_slice(&rng.bytes(32)))
+            stored(B256::from_slice(&rng.bytes(32)), 1)
         } else {
             Link::Mem(NodeBox::new(bucket(
                 &rng.some_nibbles(0, 4),
@@ -215,7 +243,7 @@ fn random_node(rng: &mut Rng) -> Node<Vec<u8>> {
     if rng.below(2) == 0 {
         let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|index| {
             if index < 2 || rng.next().is_multiple_of(2) {
-                Link::Stored(B256::from_slice(&rng.bytes(32)))
+                stored(B256::from_slice(&rng.bytes(32)), 1)
             } else if rng.next().is_multiple_of(2) {
                 Link::Mem(NodeBox::new(bucket(
                     &rng.some_nibbles(0, 5),
@@ -267,21 +295,45 @@ fn decoding_round_trips_canonical_nodes() {
         let bytes = encode(&node);
         let raw = decode_raw(&bytes).unwrap();
         assert_eq!(reencode(&raw), bytes);
-        let id = keccak256(&bytes);
-        let decoded = NodeBox::<Vec<u8>>::decode_stored(&id, &bytes).unwrap();
+        let (id, stored_bytes, locators) = stored_form(&node, 100);
+        let at = StoredRef::new(id, 7);
+        let decoded = NodeBox::<Vec<u8>>::decode_stored(&at, &stored_bytes).unwrap();
         assert!(decoded.from_store());
+        assert_eq!(decoded.locator(), Some(7));
         let mut again = Vec::new();
         decoded.encode(&mut again);
         assert_eq!(again, bytes);
-        if let Node::Branch { children, .. } = &decoded.node {
-            assert_eq!(decoded.kind(), NodeKind::Branch);
-            for child in children.iter() {
-                if let Link::Mem(child) = child {
-                    assert!(child.from_store());
-                    assert_eq!(child.kind(), NodeKind::Bucket);
+        // Every hash reference got its locator, in stored-form order.
+        let mut named = Vec::new();
+        match &decoded.node {
+            Node::Branch { children, .. } => {
+                assert_eq!(decoded.kind(), NodeKind::Branch);
+                for child in children.iter() {
+                    match child {
+                        Link::Mem(child) => {
+                            assert!(child.from_store());
+                            assert_eq!(child.locator(), None, "inline children have none");
+                            assert_eq!(child.kind(), NodeKind::Bucket);
+                        }
+                        Link::Stored(at) => named.push(at.locator),
+                        Link::Empty => {}
+                    }
+                }
+            }
+            Node::Extension { child, .. } => {
+                if let Link::Stored(at) = child {
+                    named.push(at.locator);
+                }
+            }
+            Node::Bucket { entries, .. } => {
+                for entry in entries.iter() {
+                    if let Held::Stored(at) = &entry.value {
+                        named.push(at.locator);
+                    }
                 }
             }
         }
+        assert_eq!(named, locators);
     }
 }
 
@@ -289,16 +341,230 @@ fn decoding_round_trips_canonical_nodes() {
 fn decode_stored_verifies_the_hash() {
     let node = encode(&bucket(&[1; 40], &[(&[], &[9; 20])]));
     let id = keccak256(&node);
-    assert!(NodeBox::<Vec<u8>>::decode_stored(&id, &node).is_ok());
+    let at = StoredRef::new(id, 1);
+    assert!(NodeBox::<Vec<u8>>::decode_stored(&at, &node).is_ok());
     let mut flipped = node;
     flipped[10] ^= 1;
     assert_eq!(
-        NodeBox::<Vec<u8>>::decode_stored(&id, &flipped).unwrap_err(),
+        NodeBox::<Vec<u8>>::decode_stored(&at, &flipped).unwrap_err(),
         TrieError::HashMismatch { id }
     );
 }
 
-/// A bucket built item by item, without the encoder's checks.
+/// A locator that names another object (here, the right bytes under the
+/// wrong id) fails on the hash, never decodes as that object.
+#[test]
+fn a_locator_naming_another_object_fails_on_the_hash() {
+    let first = encode(&bucket(&[1; 40], &[(&[], &[9; 20])]));
+    let second = encode(&bucket(&[2; 40], &[(&[], &[8; 20])]));
+    let at = StoredRef::new(keccak256(&first), 1);
+    assert_eq!(
+        NodeBox::<Vec<u8>>::decode_stored(&at, &second).unwrap_err(),
+        TrieError::HashMismatch { id: at.id }
+    );
+}
+
+/// One refusal per malformed locator table: too few, too many, trailing
+/// bytes, and locator zero; for a node and for a value object.
+#[test]
+fn stored_forms_refuse_malformed_locator_tables() {
+    let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|slot| match slot {
+        0 => stored(B256::repeat_byte(1), 1),
+        9 => stored(B256::repeat_byte(2), 2),
+        _ => Link::Empty,
+    });
+    let branch = Node::Branch {
+        children: Box::new(children),
+        weight: 9999,
+    };
+    let canonical = encode(&branch);
+    let id = keccak256(&canonical);
+    let at = StoredRef::new(id, 3);
+    let with = |locators: &[Locator], extra: &[u8]| {
+        let mut bytes = Vec::new();
+        encode_stored(&canonical, locators, &mut bytes);
+        bytes.extend_from_slice(extra);
+        NodeBox::<Vec<u8>>::decode_stored(&at, &bytes).map(|_| ())
+    };
+    let malformed = |reason| Err(TrieError::Malformed { id, reason });
+    assert_eq!(with(&[5, 6], &[]), Ok(()));
+    assert_eq!(with(&[5], &[]), malformed("fewer locators than references"));
+    assert_eq!(with(&[], &[]), malformed("fewer locators than references"));
+    assert_eq!(
+        with(&[5, 6, 7], &[]),
+        malformed("more locators than references")
+    );
+    assert_eq!(
+        with(&[5, 6], &[1, 2, 3]),
+        malformed("locator table is not a whole number of locators")
+    );
+    assert_eq!(
+        with(&[5, 0], &[]),
+        malformed("locator table holds locator zero")
+    );
+    // The decoded links name the locators in slot order.
+    let mut bytes = Vec::new();
+    encode_stored(&canonical, &[5, 6], &mut bytes);
+    let decoded = NodeBox::<Vec<u8>>::decode_stored(&at, &bytes).unwrap();
+    let Node::Branch { children, .. } = &decoded.node else {
+        panic!("a branch");
+    };
+    assert!(matches!(&children[0], Link::Stored(at) if at.locator == 5));
+    assert!(matches!(&children[9], Link::Stored(at) if at.locator == 6));
+
+    // A value object of a plain value takes no locator.
+    let mut object = Vec::new();
+    encode_value_object(&[5; 65], &mut object);
+    let value_at = StoredRef::new(keccak256(&object), 4);
+    let value_id = value_at.id;
+    assert_eq!(
+        super::decode_stored_value::<Vec<u8>>(&value_at, &object),
+        Ok(vec![5; 65])
+    );
+    let mut extra = object.clone();
+    extra.extend_from_slice(&9u64.to_be_bytes());
+    assert_eq!(
+        super::decode_stored_value::<Vec<u8>>(&value_at, &extra),
+        Err(TrieError::Malformed {
+            id: value_id,
+            reason: "more locators than references"
+        })
+    );
+    let mut torn = object;
+    torn.push(1);
+    assert_eq!(
+        super::decode_stored_value::<Vec<u8>>(&value_at, &torn),
+        Err(TrieError::Malformed {
+            id: value_id,
+            reason: "locator table is not a whole number of locators"
+        })
+    );
+}
+
+/// A value type that names one nested root when its first byte is odd:
+/// the type, never the bytes alone, says how many locators follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Nesting {
+    bytes: Vec<u8>,
+    located: Option<Locator>,
+}
+
+impl TrieValue for Nesting {
+    fn encode(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.is_empty() {
+            return Err(CodecError::new("empty"));
+        }
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            located: None,
+        })
+    }
+
+    fn nested_count(&self) -> usize {
+        usize::from(self.bytes[0] % 2 == 1)
+    }
+
+    fn locate(&mut self, locators: &[Locator]) -> Result<(), CodecError> {
+        match (self.nested_count(), locators) {
+            (0, []) => Ok(()),
+            (1, [locator]) => {
+                self.located = Some(*locator);
+                Ok(())
+            }
+            _ => Err(CodecError::new("wrong locator count")),
+        }
+    }
+}
+
+/// Nested roots follow the values held by hash: inline values' roots in
+/// entry order, and a value object carries its own value's roots.
+#[test]
+fn nested_roots_take_locators_after_hashed_values() {
+    let object_value = {
+        let mut bytes = vec![3];
+        bytes.extend_from_slice(&[0; 70]);
+        bytes
+    };
+    let mut object = Vec::new();
+    encode_value_object(&object_value, &mut object);
+    let object_id = keccak256(&object);
+    let node: Node<Nesting> = Node::Bucket {
+        shared: Box::new([]),
+        entries: vec![
+            Entry {
+                rest: vec![1, 0].into(),
+                value: Held::Inline {
+                    value: Nesting::decode(&[1, 7]).unwrap(),
+                    len: 2,
+                },
+            },
+            Entry {
+                rest: vec![2, 0].into(),
+                value: Held::Stored(StoredRef::new(object_id, 11)),
+            },
+            Entry {
+                rest: vec![3, 0].into(),
+                value: Held::Inline {
+                    value: Nesting::decode(&[2, 7]).unwrap(),
+                    len: 2,
+                },
+            },
+            Entry {
+                rest: vec![4, 0].into(),
+                value: Held::Inline {
+                    value: Nesting::decode(&[5, 7]).unwrap(),
+                    len: 2,
+                },
+            },
+        ]
+        .into_boxed_slice(),
+    };
+    let mut canonical = Vec::new();
+    node.encode(&mut canonical);
+    let id = keccak256(&canonical);
+    let mut bytes = Vec::new();
+    // The value object's locator, then the two odd inline values' roots.
+    encode_stored(&canonical, &[11, 21, 22], &mut bytes);
+    let decoded = NodeBox::<Nesting>::decode_stored(&StoredRef::new(id, 1), &bytes).unwrap();
+    let Node::Bucket { entries, .. } = &decoded.node else {
+        panic!("a bucket");
+    };
+    let located: Vec<_> = entries
+        .iter()
+        .map(|entry| match &entry.value {
+            Held::Inline { value, .. } => value.located,
+            Held::Stored(at) => Some(at.locator + 1000),
+            Held::Object(_) => None,
+        })
+        .collect();
+    assert_eq!(located, vec![Some(21), Some(1011), None, Some(22)]);
+    // One locator short of the two nested roots.
+    let mut short = Vec::new();
+    encode_stored(&canonical, &[11, 21], &mut short);
+    assert_eq!(
+        NodeBox::<Nesting>::decode_stored(&StoredRef::new(id, 1), &short).unwrap_err(),
+        TrieError::Malformed {
+            id,
+            reason: "fewer locators than references"
+        }
+    );
+    // The value object names one root of its own.
+    let mut stored_object = Vec::new();
+    encode_stored(&object, &[31], &mut stored_object);
+    let value =
+        super::decode_stored_value::<Nesting>(&StoredRef::new(object_id, 11), &stored_object)
+            .unwrap();
+    assert_eq!(value.located, Some(31));
+    assert!(matches!(
+        super::decode_stored_value::<Nesting>(&StoredRef::new(object_id, 11), &object),
+        Err(TrieError::Malformed { .. })
+    ));
+}
+
 fn raw_bucket(shared: &[u8], entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut items = Vec::new();
     for (path, value) in entries {
@@ -513,88 +779,20 @@ fn value_objects_are_strict_rlp_strings_over_64_bytes() {
     wide.extend_from_slice(&[5; 65]);
     assert_eq!(decode_value_object(&wide), Err("invalid RLP header"));
     let id = keccak256(&object);
+    let at = StoredRef::new(id, 1);
     assert_eq!(
-        super::decode_stored_value::<Vec<u8>>(&id, &object),
+        super::decode_stored_value::<Vec<u8>>(&at, &object),
         Ok(vec![5; 65])
     );
     assert_eq!(
-        super::decode_stored_value::<Vec<u8>>(&id, &short),
+        super::decode_stored_value::<Vec<u8>>(&at, &short),
         Err(TrieError::HashMismatch { id })
     );
-    let short_id = keccak256(&short);
+    let short_at = StoredRef::new(keccak256(&short), 1);
     assert!(matches!(
-        super::decode_stored_value::<Vec<u8>>(&short_id, &short),
+        super::decode_stored_value::<Vec<u8>>(&short_at, &short),
         Err(TrieError::Malformed { .. })
     ));
-}
-
-#[test]
-fn object_references_tell_nodes_from_value_objects() {
-    let value = [7; 80];
-    let mut object = Vec::new();
-    encode_value_object(&value, &mut object);
-    let id = keccak256(&object);
-    let inline_child = NodeBox::new(bucket(&[3], &[(&[], &[4])]));
-    let node = Node::Bucket {
-        shared: Box::new([]),
-        entries: vec![
-            Entry {
-                rest: vec![1].into(),
-                value: held(&[9; 3]),
-            },
-            Entry {
-                rest: vec![2].into(),
-                value: held(&value),
-            },
-        ]
-        .into_boxed_slice(),
-    };
-    let bytes = encode(&node);
-    let (mut nodes, mut objects, mut values) = (Vec::new(), Vec::new(), Vec::new());
-    assert_eq!(
-        object_references(&bytes, &mut nodes, &mut objects, &mut values),
-        Ok(ObjectKind::Node)
-    );
-    assert_eq!(
-        (nodes.len(), objects, values.clone()),
-        (0, vec![id], vec![vec![9; 3]])
-    );
-    let mut objects = Vec::new();
-    values.clear();
-    assert_eq!(
-        object_references(&object, &mut nodes, &mut objects, &mut values),
-        Ok(ObjectKind::Value)
-    );
-    assert_eq!(values, vec![value.to_vec()]);
-    // A branch: hashed children, and the values of inline children.
-    let children: [Link<Vec<u8>>; 16] = std::array::from_fn(|slot| match slot {
-        0 => Link::Stored(B256::repeat_byte(1)),
-        5 => Link::Mem(Arc::clone(&inline_child)),
-        _ => Link::Empty,
-    });
-    let branch = encode(&Node::Branch {
-        children: Box::new(children),
-        weight: 9999,
-    });
-    let (mut nodes, mut objects, mut values) = (Vec::new(), Vec::new(), Vec::new());
-    assert_eq!(
-        object_references(&branch, &mut nodes, &mut objects, &mut values),
-        Ok(ObjectKind::Node)
-    );
-    assert_eq!(
-        (nodes, objects.len(), values),
-        (vec![B256::repeat_byte(1)], 0, vec![vec![4]])
-    );
-    assert!(object_references(&[0xc0], &mut Vec::new(), &mut Vec::new(), &mut Vec::new()).is_err());
-    assert!(
-        object_references(
-            &[0x85, 1, 2, 3, 4, 5],
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new()
-        )
-        .is_err()
-    );
 }
 
 #[test]
@@ -634,7 +832,7 @@ fn alloy_node_decoder_panics_on_paths_beyond_32_bytes() {
     // of returning an error. Our decoder returns the node.
     let node = encode(&Node::Extension {
         path: vec![0x5; 70].into_boxed_slice(),
-        child: Link::Stored(B256::repeat_byte(3)),
+        child: stored(B256::repeat_byte(3), 1),
     });
     let outcome = std::panic::catch_unwind(|| {
         <TrieNode as alloy_rlp::Decodable>::decode(&mut node.as_slice())

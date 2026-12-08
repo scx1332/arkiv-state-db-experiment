@@ -5,6 +5,7 @@
 
 pub mod durable;
 pub mod isolation;
+pub mod located;
 pub mod metering;
 pub mod model;
 pub mod object_store;

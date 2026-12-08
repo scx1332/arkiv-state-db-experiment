@@ -1,9 +1,10 @@
 //! Storage contracts shared by database backends.
 //!
 //! [`versioned`] is the contract durable engine state and block history are
-//! built on: immutable content-addressed objects, insert-only records and one
-//! durable head committed atomically, with explicit commit outcomes and store
-//! health.
+//! built on: immutable objects under locators taken in write order,
+//! insert-only records and one durable head committed atomically, with
+//! explicit commit outcomes and store health. [`collect`] is how objects
+//! that left the head are listed and deleted.
 //!
 //! [`trace`] attributes reads to one request: a collector armed on the
 //! thread that serves it counts what the cache, the store and the file
@@ -16,7 +17,7 @@
 //! fault-injecting wrapper and the behavioural suite every
 //! [`versioned::VersionedStore`] implementation runs.
 
-pub mod gc;
+pub mod collect;
 pub mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

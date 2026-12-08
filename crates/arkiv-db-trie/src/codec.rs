@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use crate::stage::ObjectSink;
+use crate::{Locator, stage::ObjectSink};
 
 /// A key or value encoding that could not be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,9 +130,12 @@ impl TrieKey for u64 {
 /// directory inside a term entry). Such a value encodes the nested map's root
 /// hash (and whatever count it records), which
 /// is the hashing hook: hashing the outer map hashes the nested map's dirty
-/// nodes on demand. [`stage_nested`](Self::stage_nested) is the staging
-/// hook: the staging walk calls it for every value of a new bucket so the
-/// value can stage its nested maps into the same object space.
+/// nodes on demand. The value type alone says how many nested roots a value
+/// names ([`nested_count`](Self::nested_count)): the stored form of the
+/// object holding the value carries one locator per non-empty nested map,
+/// which the decoder hands to [`locate`](Self::locate), and the staging walk
+/// collects them from [`stage_nested`](Self::stage_nested). Bytes are never
+/// guessed to be roots.
 pub trait TrieValue: Clone {
     /// Returns the canonical, nonempty encoding.
     fn encode(&self) -> Vec<u8>;
@@ -156,15 +159,45 @@ pub trait TrieValue: Clone {
         self.encode().len()
     }
 
-    /// Stages the new nodes of maps nested in this value into `sink`.
+    /// The number of nested map roots this value names that are stored
+    /// objects: one per non-empty nested map. Each takes a locator in the
+    /// stored form of the object holding the value. The default is zero.
+    ///
+    /// A value decoded by [`decode`](Self::decode) answers from its
+    /// canonical bytes alone, so the decoder knows how many locators to
+    /// hand to [`locate`](Self::locate) before it has them.
+    fn nested_count(&self) -> usize {
+        0
+    }
+
+    /// Gives the nested roots of a value just decoded with
+    /// [`decode`](Self::decode) their locators, in the value's order;
+    /// `locators` has [`nested_count`](Self::nested_count) entries. Until
+    /// then a decoded value's nested maps are known by their root hash
+    /// alone and cannot be read. The default accepts only no locators.
+    fn locate(&mut self, locators: &[Locator]) -> Result<(), CodecError> {
+        if locators.is_empty() {
+            Ok(())
+        } else {
+            Err(CodecError::new(
+                "a value without nested maps given locators",
+            ))
+        }
+    }
+
+    /// Stages the new nodes of maps nested in this value into `sink`, and
+    /// appends the locator of every non-empty nested map's root to
+    /// `locators`, in the order [`locate`](Self::locate) takes them
+    /// ([`nested_count`](Self::nested_count) of them).
     ///
     /// The default has nothing nested. An implementation holding a
     /// [`MerkleMap`](crate::MerkleMap) calls its
-    /// [`stage`](crate::MerkleMap::stage) with the same sink. Maps that
-    /// belong to another object space are staged by the caller with
+    /// [`stage`](crate::MerkleMap::stage) with the same sink and appends the
+    /// root's locator. Maps that belong to another object space are staged
+    /// by the caller with
     /// [`MerkleMap::stage_with`](crate::MerkleMap::stage_with) instead.
-    fn stage_nested(&self, sink: &mut dyn ObjectSink) {
-        let _ = sink;
+    fn stage_nested(&self, sink: &mut dyn ObjectSink, locators: &mut Vec<Locator>) {
+        let _ = (sink, locators);
     }
 
     /// Approximate heap bytes owned by this value beyond its inline size,

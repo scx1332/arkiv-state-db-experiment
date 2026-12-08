@@ -23,9 +23,10 @@
 //! its sequence here until its last clone (including branches built on it)
 //! is dropped. Pins do not hold the logical floor back (answers stay a pure
 //! function of head and window), and a handle opened before the floor passed
-//! keeps reading until it is dropped. Physical deletion (`durable::gc`)
-//! removes nothing at or above
-//! `min(durable floor, lowest pinned sequence)`.
+//! keeps reading until it is dropped. Physical deletion (`durable::collect`)
+//! deletes only the dead lists of heights at or below
+//! `min(durable floor, lowest pinned sequence)`, whose objects no snapshot
+//! at or above that height reaches.
 
 use std::{
     collections::BTreeMap,

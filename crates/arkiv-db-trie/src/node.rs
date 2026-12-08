@@ -26,6 +26,18 @@
 //! A child reference is the child's own encoding when that is shorter than
 //! 32 bytes (an *inline* child) and otherwise `0xa0 ‖ keccak256(encoding)`.
 //!
+//! The **stored form** of an object is its canonical encoding followed by
+//! the [`Locator`]s of everything it references by hash, eight bytes each,
+//! big-endian, in the order the canonical encoding names them: a branch's
+//! hashed slots, an extension's child, a bucket's values held by hash in
+//! entry order, then the roots of the nested maps inside its inline values,
+//! in entry order. A value object is followed by the locators of the nested
+//! map roots its value names. The canonical part is one RLP item and gives
+//! its own length, so the number of locators follows from the stored
+//! length; the typed decoder checks it against the references the canonical
+//! bytes and the values ([`TrieValue::nested_count`]) name. Hashes, proofs
+//! and the root are computed from the canonical part alone.
+//!
 //! Decoding is strict and total: it never panics, accepts only the encoding
 //! this module produces for some node (so `encode(decode(b)) == b`), and
 //! rejects every shape a canonical map never contains that the bytes alone
@@ -44,11 +56,64 @@ use alloy_trie::nodes::RlpNode;
 
 use crate::{TrieError, TrieValue, nibbles};
 
-/// The identity of a stored object: keccak256 of its bytes.
+/// The identity of a stored object: keccak256 of its canonical bytes.
 ///
 /// This is the same 32-byte value that a parent embeds as its hash
-/// reference, so a store keyed by object id is content-addressed.
+/// reference. Stores do not key objects by it: they key them by
+/// [`Locator`], and every load checks the bytes it reads against the id the
+/// parent names.
 pub type ObjectId = B256;
+
+/// Where a committed object is stored: a number a store hands out once, in
+/// the order a commit writes its objects. Local to one store; never part
+/// of a hash. Zero is not a locator: it marks a reference known only by its
+/// hash ([`StoredRef::unlocated`]).
+pub type Locator = u64;
+
+/// The locator no object has.
+pub const UNLOCATED: Locator = 0;
+
+/// A reference to a committed object: the hash its parent names and where
+/// the object is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StoredRef {
+    /// keccak256 of the object's canonical bytes.
+    pub id: ObjectId,
+    /// Where it is stored; [`UNLOCATED`] for a reference decoded from
+    /// canonical bytes alone (a proof), which cannot be read.
+    pub locator: Locator,
+}
+
+impl StoredRef {
+    /// A reference to the object stored at `locator`.
+    pub const fn new(id: ObjectId, locator: Locator) -> Self {
+        Self { id, locator }
+    }
+
+    /// A reference known only by its hash: decoded from canonical bytes
+    /// (a value read from a proof) and never readable through a loader.
+    pub const fn unlocated(id: ObjectId) -> Self {
+        Self {
+            id,
+            locator: UNLOCATED,
+        }
+    }
+
+    /// Whether the reference names where the object is stored.
+    pub const fn is_located(&self) -> bool {
+        self.locator != UNLOCATED
+    }
+
+    /// The locator, or [`TrieError::Unlocated`] for a reference known only
+    /// by its hash.
+    pub fn located(&self) -> Result<Locator, TrieError> {
+        if self.is_located() {
+            Ok(self.locator)
+        } else {
+            Err(TrieError::Unlocated { id: self.id })
+        }
+    }
+}
 
 /// `W`: the most a bucket of two or more entries may weigh. A subtree that
 /// weighs more is a branch; one that weighs this much or less is a bucket.
@@ -95,15 +160,16 @@ pub(crate) const fn entry_weight(key_nibbles: usize, stored: usize) -> u64 {
 
 /// A reference to a node from a map handle or a parent node.
 ///
-/// A [`Stored`](Self::Stored) link is only an id; reading through it takes
-/// a [`NodeLoader`](crate::NodeLoader) argument. Cloning a link is O(1).
+/// A [`Stored`](Self::Stored) link is only an id and a locator; reading
+/// through it takes a [`NodeLoader`](crate::NodeLoader) argument. Cloning a
+/// link is O(1).
 pub enum Link<V> {
     /// No node: an empty map, or an unused branch slot.
     Empty,
     /// A node held in memory: built by an update, or decoded from the store.
     Mem(Arc<NodeBox<V>>),
     /// A committed node that has not been loaded into this handle.
-    Stored(ObjectId),
+    Stored(StoredRef),
 }
 
 impl<V> Clone for Link<V> {
@@ -111,7 +177,7 @@ impl<V> Clone for Link<V> {
         match self {
             Self::Empty => Self::Empty,
             Self::Mem(node) => Self::Mem(Arc::clone(node)),
-            Self::Stored(id) => Self::Stored(*id),
+            Self::Stored(at) => Self::Stored(*at),
         }
     }
 }
@@ -121,7 +187,7 @@ impl<V> fmt::Debug for Link<V> {
         match self {
             Self::Empty => formatter.write_str("Empty"),
             Self::Mem(node) => formatter.debug_tuple("Mem").field(node).finish(),
-            Self::Stored(id) => formatter.debug_tuple("Stored").field(id).finish(),
+            Self::Stored(at) => formatter.debug_tuple("Stored").field(at).finish(),
         }
     }
 }
@@ -139,7 +205,7 @@ impl<V: TrieValue> Link<V> {
         match self {
             Self::Empty => None,
             Self::Mem(node) => Some(node.reference().clone()),
-            Self::Stored(id) => Some(RlpNode::word_rlp(id)),
+            Self::Stored(at) => Some(RlpNode::word_rlp(&at.id)),
         }
     }
 }
@@ -173,8 +239,8 @@ pub(crate) enum Held<V> {
     Inline { value: V, len: u8 },
     /// A longer value built in memory: an object of its own, not committed.
     Object(Arc<ValueObject<V>>),
-    /// A committed value object, known only by its id.
-    Stored(ObjectId),
+    /// A committed value object, known only by its id and locator.
+    Stored(StoredRef),
 }
 
 impl<V: Clone> Clone for Held<V> {
@@ -185,7 +251,7 @@ impl<V: Clone> Clone for Held<V> {
                 len: *len,
             },
             Self::Object(object) => Self::Object(Arc::clone(object)),
-            Self::Stored(id) => Self::Stored(*id),
+            Self::Stored(at) => Self::Stored(*at),
         }
     }
 }
@@ -226,7 +292,7 @@ pub(crate) struct ValueObject<V> {
 }
 
 impl<V: TrieValue> ValueObject<V> {
-    /// The object's bytes: the value's encoding as an RLP string.
+    /// The object's canonical bytes: the value's encoding as an RLP string.
     pub(crate) fn encoding(&self) -> Vec<u8> {
         let value = self.value.encode();
         assert!(
@@ -266,14 +332,18 @@ impl<V: Clone> Clone for Entry<V> {
 /// the inline children decoded out of such a node; it is false for a node
 /// built in memory by an update. The invariant is that a `from_store` node's
 /// bytes are durably committed in the map's object space, either as an
-/// object of their own or inside the committed object of an ancestor; the
-/// staging walk relies on it to stop there. A `NodeBox` holds no store,
-/// loader or cache reference, so a decoded-node cache can own it without
-/// creating cycles.
+/// object of their own (then `locator` says where) or inside the committed
+/// object of an ancestor; the staging walk relies on it to stop there and,
+/// for an object of its own, to reference it by its locator instead of
+/// writing it again. A `NodeBox` holds no store, loader or cache reference,
+/// so a decoded-node cache can own it without creating cycles.
 pub struct NodeBox<V> {
     pub(crate) node: Node<V>,
     rlp: OnceLock<RlpNode>,
     from_store: bool,
+    /// Where a node decoded as an object of its own is stored;
+    /// [`UNLOCATED`] for a node built in memory and an inline child.
+    locator: Locator,
     /// [`NodeBox::retained_bytes`] of a decoded node, measured once at
     /// decode; zero for a node built in memory.
     retained: usize,
@@ -296,6 +366,7 @@ impl<V> NodeBox<V> {
             node,
             rlp: OnceLock::new(),
             from_store: false,
+            locator: UNLOCATED,
             retained: 0,
         })
     }
@@ -303,6 +374,16 @@ impl<V> NodeBox<V> {
     /// Whether the node was decoded from committed bytes.
     pub const fn from_store(&self) -> bool {
         self.from_store
+    }
+
+    /// Where a node decoded as an object of its own is stored; `None` for
+    /// a node built in memory and for an inline child.
+    pub const fn locator(&self) -> Option<Locator> {
+        if self.locator == UNLOCATED {
+            None
+        } else {
+            Some(self.locator)
+        }
     }
 
     /// Reads only a reference installed by `decode_stored`, never computing it.
@@ -321,7 +402,7 @@ impl<V> NodeBox<V> {
     /// (recursively) and the [`TrieValue::heap_bytes`] of each inline value.
     ///
     /// A decoded node references other committed nodes and value objects
-    /// only by id, and values decoded from the store hold nested maps only
+    /// only by reference, and values decoded from the store hold nested maps only
     /// as stored roots, so this is everything it retains. Measured once at
     /// decode; a node built in memory reports zero (it is never retained by
     /// a host cache).
@@ -354,13 +435,15 @@ impl<V: TrieValue> NodeBox<V> {
         })
     }
 
-    /// Wraps a node decoded from committed bytes, with its reference.
-    fn stored(node: Node<V>, rlp: RlpNode) -> Arc<Self> {
+    /// Wraps a node decoded from committed bytes, with its reference and,
+    /// for an object of its own, its locator.
+    fn stored(node: Node<V>, rlp: RlpNode, locator: Locator) -> Arc<Self> {
         Arc::new(Self {
             retained: measure(&node),
             node,
             rlp: OnceLock::from(rlp),
             from_store: true,
+            locator,
         })
     }
 
@@ -369,70 +452,230 @@ impl<V: TrieValue> NodeBox<V> {
         self.node.encode(out);
     }
 
-    /// Verifies and decodes the committed object `id`.
+    /// Verifies and decodes the stored object `at`.
     ///
-    /// Checks `keccak256(bytes) == id`, decodes the node strictly, decodes
-    /// its inline children into [`Link::Mem`] nodes and every inline value
-    /// with [`TrieValue::decode`], and marks them all `from_store`. Values
-    /// held by hash stay ids. Loaders that keep a decoded-node cache call
-    /// this on a miss.
-    pub fn decode_stored(id: &ObjectId, bytes: &[u8]) -> Result<Arc<Self>, TrieError> {
-        if keccak256(bytes) != *id {
+    /// Splits the stored form into the canonical node and its locators,
+    /// checks `keccak256(canonical) == at.id`, decodes the node strictly,
+    /// decodes its inline children into [`Link::Mem`] nodes and every inline
+    /// value with [`TrieValue::decode`], gives every hash reference and
+    /// every nested root its locator in order, and marks them all
+    /// `from_store`. A locator table with fewer or more locators than the
+    /// node and its values reference, with locator zero or with a partial
+    /// locator is [`TrieError::Malformed`]. Values held by hash stay
+    /// references. Loaders that keep a decoded-node cache call this on a
+    /// miss.
+    pub fn decode_stored(at: &StoredRef, bytes: &[u8]) -> Result<Arc<Self>, TrieError> {
+        let id = &at.id;
+        let malformed = |reason| TrieError::Malformed { id: *id, reason };
+        let (canonical, table) = split_stored(bytes).map_err(malformed)?;
+        if keccak256(canonical) != *id {
             return Err(TrieError::HashMismatch { id: *id });
         }
-        Self::decode_verified(id, bytes)
-    }
-
-    /// [`decode_stored`](Self::decode_stored) without the hash check, for a
-    /// caller that has itself checked `keccak256(bytes) == id` on exactly
-    /// these bytes (a store that verifies every object it returns). Every
-    /// other check is the same. Bytes nobody verified must go through
-    /// `decode_stored`.
-    pub fn decode_verified(id: &ObjectId, bytes: &[u8]) -> Result<Arc<Self>, TrieError> {
-        let raw = decode_raw(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
-        let node = materialize(raw, id)?;
+        let raw = decode_raw(canonical).map_err(malformed)?;
+        let mut locators = Locators::new(table).map_err(malformed)?;
+        let node = materialize(raw, id, &mut locators)?;
+        locators.finish().map_err(malformed)?;
         // A committed object is at least 32 bytes unless it is a map root,
         // which is stored by hash whatever its size.
-        let rlp = if bytes.len() < 32 {
-            RlpNode::from_raw(bytes).ok_or(TrieError::Malformed {
-                id: *id,
-                reason: "node too long for an inline reference",
-            })?
+        let rlp = if canonical.len() < 32 {
+            RlpNode::from_raw(canonical)
+                .ok_or(malformed("node too long for an inline reference"))?
         } else {
             RlpNode::word_rlp(id)
         };
-        Ok(Self::stored(node, rlp))
+        Ok(Self::stored(node, rlp, at.locator))
     }
 }
 
-/// Verifies and decodes the committed value object `id`: checks
-/// `keccak256(bytes) == id` and the object's form (an RLP string of more
-/// than [`INLINE_VALUE_MAX`] bytes), then decodes the value with
-/// [`TrieValue::decode`]. Loaders that cache values call this on a miss.
-pub fn decode_stored_value<V: TrieValue>(id: &ObjectId, bytes: &[u8]) -> Result<V, TrieError> {
-    if keccak256(bytes) != *id {
-        return Err(TrieError::HashMismatch { id: *id });
-    }
-    decode_verified_value(id, bytes)
+/// What a node references, as [`NodeBox::references`] reports it.
+pub enum Reference<'a, V> {
+    /// A child node stored as an object of its own.
+    Node(StoredRef),
+    /// A value object a bucket holds by hash.
+    Value(StoredRef),
+    /// A value the node holds itself (or one of its inline children does,
+    /// or a value object not committed yet).
+    Inline(&'a V),
 }
 
-/// [`decode_stored_value`] without the hash check, for a caller that has
-/// itself checked `keccak256(bytes) == id` on exactly these bytes (see
-/// [`NodeBox::decode_verified`]). The form check and decoding are the same.
-pub fn decode_verified_value<V: TrieValue>(id: &ObjectId, bytes: &[u8]) -> Result<V, TrieError> {
-    let value =
-        decode_value_object(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
-    V::decode(value).map_err(|error| TrieError::Value { id: *id, error })
+impl<V: TrieValue> NodeBox<V> {
+    /// Reports every child node stored as an object of its own, every value
+    /// object held by hash and every value held in the node, in stored-form
+    /// order within each kind; inline children are part of the node and
+    /// are searched too. For walks that follow stored objects (collection,
+    /// copies, checks) without knowing a node's layout; the values' nested
+    /// roots are the value type's to report.
+    pub fn references<'a>(&'a self, visit: &mut dyn FnMut(Reference<'a, V>)) {
+        let child = |link: &'a Link<V>, visit: &mut dyn FnMut(Reference<'a, V>)| match link {
+            Link::Empty => {}
+            Link::Stored(at) => visit(Reference::Node(*at)),
+            Link::Mem(node) => match node.locator() {
+                Some(locator) => {
+                    let id = node
+                        .reference()
+                        .as_hash()
+                        .unwrap_or_else(|| keccak256(node.reference().as_slice()));
+                    visit(Reference::Node(StoredRef::new(id, locator)));
+                }
+                None => node.references(visit),
+            },
+        };
+        match &self.node {
+            Node::Bucket { entries, .. } => {
+                for entry in entries.iter() {
+                    match &entry.value {
+                        Held::Inline { value, .. } => visit(Reference::Inline(value)),
+                        Held::Object(object) => visit(Reference::Inline(&object.value)),
+                        Held::Stored(at) => visit(Reference::Value(*at)),
+                    }
+                }
+            }
+            Node::Extension { child: link, .. } => child(link, visit),
+            Node::Branch { children, .. } => {
+                for link in children.iter() {
+                    child(link, visit);
+                }
+            }
+        }
+    }
 }
 
-/// Checks that `bytes` are the committed value object `id`: its hash and its
-/// form (an RLP string of more than [`INLINE_VALUE_MAX`] bytes).
-pub(crate) fn check_value_object(id: &ObjectId, bytes: &[u8]) -> Result<(), TrieError> {
-    if keccak256(bytes) != *id {
-        return Err(TrieError::HashMismatch { id: *id });
+/// Verifies and decodes the stored value object `at`: splits off its
+/// locators, checks `keccak256(canonical) == at.id` and the object's form
+/// (an RLP string of more than [`INLINE_VALUE_MAX`] bytes), decodes the
+/// value with [`TrieValue::decode`] and gives its nested roots their
+/// locators ([`TrieValue::locate`]). Loaders that cache values call this on
+/// a miss.
+pub fn decode_stored_value<V: TrieValue>(at: &StoredRef, bytes: &[u8]) -> Result<V, TrieError> {
+    let id = &at.id;
+    let malformed = |reason| TrieError::Malformed { id: *id, reason };
+    let canonical = check_value_object(at, bytes)?;
+    let table = &bytes[canonical.len()..];
+    let value = decode_value_object(canonical).map_err(malformed)?;
+    let mut value = V::decode(value).map_err(|error| TrieError::Value { id: *id, error })?;
+    let mut locators = Locators::new(table).map_err(malformed)?;
+    locate_value(&mut value, id, &mut locators)?;
+    locators.finish().map_err(malformed)?;
+    Ok(value)
+}
+
+/// Checks that `bytes` are the stored value object `at` (its hash and its
+/// form, as [`decode_stored_value`] does, without decoding the value) and
+/// returns its canonical part.
+pub(crate) fn check_value_object<'a>(
+    at: &StoredRef,
+    bytes: &'a [u8],
+) -> Result<&'a [u8], TrieError> {
+    let malformed = |reason| TrieError::Malformed { id: at.id, reason };
+    let (canonical, _) = split_stored(bytes).map_err(malformed)?;
+    if keccak256(canonical) != at.id {
+        return Err(TrieError::HashMismatch { id: at.id });
     }
-    decode_value_object(bytes).map_err(|reason| TrieError::Malformed { id: *id, reason })?;
-    Ok(())
+    decode_value_object(canonical).map_err(malformed)?;
+    Ok(canonical)
+}
+
+/// Bytes of one locator in a stored form.
+pub const LOCATOR_LEN: usize = 8;
+
+/// Splits a stored object into its canonical part (one RLP item: a node's
+/// list or a value object's string) and its locator table (what follows,
+/// a whole number of eight-byte locators). Checks nothing else.
+pub fn split_stored(bytes: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
+    let mut rest = bytes;
+    let header = Header::decode(&mut rest).map_err(|_| "invalid RLP header")?;
+    // A single byte below 0x80 is its own item; no object is one byte.
+    let len = (bytes.len() - rest.len())
+        .checked_add(header.payload_length)
+        .filter(|len| *len <= bytes.len())
+        .ok_or("RLP item overruns the stored object")?;
+    let (canonical, table) = bytes.split_at(len);
+    if !table.len().is_multiple_of(LOCATOR_LEN) {
+        return Err("locator table is not a whole number of locators");
+    }
+    Ok((canonical, table))
+}
+
+/// The locators of a stored object, in order, without decoding its
+/// canonical part (see [`split_stored`]).
+pub fn stored_locators(bytes: &[u8]) -> Result<Vec<Locator>, &'static str> {
+    let (_, table) = split_stored(bytes)?;
+    let mut locators = Locators::new(table)?;
+    let mut out = Vec::with_capacity(table.len() / LOCATOR_LEN);
+    while let Some(locator) = locators.next() {
+        out.push(locator);
+    }
+    Ok(out)
+}
+
+/// Appends a stored form: `canonical` followed by `locators`.
+pub fn encode_stored(canonical: &[u8], locators: &[Locator], out: &mut Vec<u8>) {
+    out.reserve(canonical.len() + LOCATOR_LEN * locators.len());
+    out.extend_from_slice(canonical);
+    for locator in locators {
+        out.extend_from_slice(&locator.to_be_bytes());
+    }
+}
+
+/// The locator table of one stored object, read in order.
+pub(crate) struct Locators<'a> {
+    table: &'a [u8],
+}
+
+impl<'a> Locators<'a> {
+    /// Checks the table: whole locators, none of them zero.
+    pub(crate) fn new(table: &'a [u8]) -> Result<Self, &'static str> {
+        if !table.len().is_multiple_of(LOCATOR_LEN) {
+            return Err("locator table is not a whole number of locators");
+        }
+        if table
+            .chunks_exact(LOCATOR_LEN)
+            .any(|chunk| chunk.iter().all(|byte| *byte == 0))
+        {
+            return Err("locator table holds locator zero");
+        }
+        Ok(Self { table })
+    }
+
+    /// The next locator, if any is left.
+    pub(crate) fn next(&mut self) -> Option<Locator> {
+        let (head, rest) = self.table.split_first_chunk::<LOCATOR_LEN>()?;
+        self.table = rest;
+        Some(Locator::from_be_bytes(*head))
+    }
+
+    /// The next locator; the table must have one.
+    fn take(&mut self) -> Result<Locator, &'static str> {
+        self.next().ok_or("fewer locators than references")
+    }
+
+    /// Every locator must have been taken.
+    pub(crate) fn finish(&self) -> Result<(), &'static str> {
+        if self.table.is_empty() {
+            Ok(())
+        } else {
+            Err("more locators than references")
+        }
+    }
+}
+
+/// Gives a decoded value's nested roots their locators.
+fn locate_value<V: TrieValue>(
+    value: &mut V,
+    id: &ObjectId,
+    locators: &mut Locators<'_>,
+) -> Result<(), TrieError> {
+    let count = value.nested_count();
+    if count == 0 {
+        return Ok(());
+    }
+    let taken = (0..count)
+        .map(|_| locators.take())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|reason| TrieError::Malformed { id: *id, reason })?;
+    value
+        .locate(&taken)
+        .map_err(|error| TrieError::Value { id: *id, error })
 }
 
 /// The `Arc` allocation of one node: the two reference counts plus the box.
@@ -510,8 +753,8 @@ impl<V: TrieValue> Node<V> {
                         Held::Object(object) => {
                             encode_entry(&entry.rest, RawValue::Hash(object.id()), &mut payload);
                         }
-                        Held::Stored(id) => {
-                            encode_entry(&entry.rest, RawValue::Hash(*id), &mut payload);
+                        Held::Stored(at) => {
+                            encode_entry(&entry.rest, RawValue::Hash(at.id), &mut payload);
                         }
                     }
                 }
@@ -873,97 +1116,55 @@ pub(crate) fn decode_value_object(bytes: &[u8]) -> Result<&[u8], &'static str> {
     Ok(rest)
 }
 
-/// The references one committed object makes, read from its bytes alone.
-///
-/// An object is a trie node (an RLP list) or a value object (an RLP
-/// string); the first byte decides, and the kind is returned. For a node:
-/// the id of every child stored as its own object goes to `nodes`, the id
-/// of every value object its buckets reference goes to `value_objects`, and
-/// every inline value goes to `values` (inline children are part of this
-/// object and are searched too). For a value object: its value goes to
-/// `values`.
-///
-/// This is the value-agnostic view garbage collection needs: it does not
-/// check the hash and does not decode values. Fails on bytes that are
-/// neither a canonical node nor a value object.
-pub fn object_references(
-    bytes: &[u8],
-    nodes: &mut Vec<B256>,
-    value_objects: &mut Vec<B256>,
-    values: &mut Vec<Vec<u8>>,
-) -> Result<ObjectKind, &'static str> {
-    fn node(
-        bytes: &[u8],
-        nodes: &mut Vec<B256>,
-        value_objects: &mut Vec<B256>,
-        values: &mut Vec<Vec<u8>>,
-    ) -> Result<(), &'static str> {
-        let mut child = |child: RawChild<'_>| match child {
-            RawChild::Empty => Ok(()),
-            RawChild::Hash(hash) => {
-                nodes.push(hash);
-                Ok(())
-            }
-            RawChild::Inline(bytes) => node(bytes, nodes, value_objects, values),
-        };
-        match decode_raw(bytes)? {
-            RawNode::Bucket { entries, .. } => {
-                for entry in entries {
-                    match entry.value {
-                        RawValue::Inline(value) => values.push(value.to_vec()),
-                        RawValue::Hash(id) => value_objects.push(id),
-                    }
-                }
-                Ok(())
-            }
-            RawNode::Extension { child: link, .. } => child(link),
-            RawNode::Branch { children, .. } => children.into_iter().try_for_each(child),
-        }
-    }
-    match bytes.first() {
-        Some(first) if *first >= 0xc0 => {
-            node(bytes, nodes, value_objects, values)?;
-            Ok(ObjectKind::Node)
-        }
-        _ => {
-            values.push(decode_value_object(bytes)?.to_vec());
-            Ok(ObjectKind::Value)
-        }
-    }
-}
-
-/// Builds a node from a decoded object, decoding inline children and values.
-fn materialize<V: TrieValue>(raw: RawNode<'_>, id: &ObjectId) -> Result<Node<V>, TrieError> {
+/// Builds a node from a decoded object, decoding inline children and
+/// values and giving every hash reference and nested root its locator from
+/// `locators`, in stored-form order.
+fn materialize<V: TrieValue>(
+    raw: RawNode<'_>,
+    id: &ObjectId,
+    locators: &mut Locators<'_>,
+) -> Result<Node<V>, TrieError> {
+    let malformed = |reason| TrieError::Malformed { id: *id, reason };
     Ok(match raw {
-        RawNode::Bucket { shared, entries } => Node::Bucket {
-            shared: shared.into_boxed_slice(),
-            entries: entries
-                .into_iter()
-                .map(|entry| {
-                    let value = match entry.value {
-                        RawValue::Inline(bytes) => Held::Inline {
-                            value: V::decode(bytes)
-                                .map_err(|error| TrieError::Value { id: *id, error })?,
-                            len: bytes.len() as u8,
-                        },
-                        RawValue::Hash(hash) => Held::Stored(hash),
-                    };
-                    Ok(Entry {
+        RawNode::Bucket { shared, entries } => {
+            // Values held by hash first, in entry order.
+            let mut held = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                held.push(match entry.value {
+                    RawValue::Inline(bytes) => Held::Inline {
+                        value: V::decode(bytes)
+                            .map_err(|error| TrieError::Value { id: *id, error })?,
+                        len: bytes.len() as u8,
+                    },
+                    RawValue::Hash(hash) => {
+                        Held::Stored(StoredRef::new(hash, locators.take().map_err(malformed)?))
+                    }
+                });
+            }
+            // Then the nested roots of inline values, in entry order.
+            for value in &mut held {
+                if let Held::Inline { value, .. } = value {
+                    locate_value(value, id, locators)?;
+                }
+            }
+            Node::Bucket {
+                shared: shared.into_boxed_slice(),
+                entries: entries
+                    .into_iter()
+                    .zip(held)
+                    .map(|(entry, value)| Entry {
                         rest: entry.rest.into_boxed_slice(),
                         value,
                     })
-                })
-                .collect::<Result<_, TrieError>>()?,
-        },
+                    .collect(),
+            }
+        }
         RawNode::Extension { path, child } => {
-            let child = materialize_child(child, id)?;
+            let child = materialize_child(child, id, locators)?;
             if let Link::Mem(inline) = &child
                 && inline.kind() != NodeKind::Branch
             {
-                return Err(TrieError::Malformed {
-                    id: *id,
-                    reason: "extension child is not a branch",
-                });
+                return Err(malformed("extension child is not a branch"));
             }
             Node::Extension {
                 path: path.into_boxed_slice(),
@@ -973,7 +1174,7 @@ fn materialize<V: TrieValue>(raw: RawNode<'_>, id: &ObjectId) -> Result<Node<V>,
         RawNode::Branch { children, weight } => {
             let mut links: [Link<V>; 16] = std::array::from_fn(|_| Link::Empty);
             for (link, child) in links.iter_mut().zip(*children) {
-                *link = materialize_child(child, id)?;
+                *link = materialize_child(child, id, locators)?;
             }
             Node::Branch {
                 children: Box::new(links),
@@ -983,18 +1184,34 @@ fn materialize<V: TrieValue>(raw: RawNode<'_>, id: &ObjectId) -> Result<Node<V>,
     })
 }
 
+/// A child reference: a hash child takes the next locator; an inline child
+/// is part of this object and takes none (an inline node is shorter than
+/// a hash reference, so it holds none, and no value naming a nested root
+/// fits in it).
 fn materialize_child<V: TrieValue>(
     child: RawChild<'_>,
     id: &ObjectId,
+    locators: &mut Locators<'_>,
 ) -> Result<Link<V>, TrieError> {
+    let malformed = |reason| TrieError::Malformed { id: *id, reason };
     Ok(match child {
         RawChild::Empty => Link::Empty,
-        RawChild::Hash(hash) => Link::Stored(hash),
+        RawChild::Hash(hash) => {
+            Link::Stored(StoredRef::new(hash, locators.take().map_err(malformed)?))
+        }
         RawChild::Inline(bytes) => {
-            let malformed = |reason| TrieError::Malformed { id: *id, reason };
-            let node = materialize(decode_raw(bytes).map_err(malformed)?, id)?;
+            let mut none = Locators { table: &[] };
+            let node = materialize(decode_raw(bytes).map_err(malformed)?, id, &mut none).map_err(
+                |error| match error {
+                    TrieError::Malformed {
+                        reason: "fewer locators than references",
+                        ..
+                    } => malformed("an inline node names a nested root"),
+                    other => other,
+                },
+            )?;
             let rlp = RlpNode::from_raw(bytes).ok_or(malformed("inline child too long"))?;
-            Link::Mem(NodeBox::stored(node, rlp))
+            Link::Mem(NodeBox::stored(node, rlp, UNLOCATED))
         }
     })
 }

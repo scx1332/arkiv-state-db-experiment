@@ -6,7 +6,8 @@ use alloy_primitives::keccak256;
 use alloy_trie::EMPTY_ROOT_HASH;
 
 use crate::{
-    KeyRange, Link, NodeBox, NodeKind, NodeLoader, ObjectId, TrieError, TrieKey, TrieValue,
+    KeyRange, Link, Locator, NodeBox, NodeKind, NodeLoader, ObjectId, StoredRef, TrieError,
+    TrieKey, TrieValue,
     nibbles::{self, common_prefix, join},
     node::{BUCKET_WEIGHT, Entry, Held, Node, check_bucket_at, entry_weight},
     proof::ProofIter,
@@ -83,9 +84,10 @@ where
     let node = match link {
         Link::Empty => return Ok(None),
         Link::Mem(node) => Arc::clone(node),
-        Link::Stored(id) => {
+        Link::Stored(at) => {
+            at.located()?;
             probe.loads += 1;
-            let node = loader.load(id)?;
+            let node = loader.load(at)?;
             if role != Role::Root && !node.reference().is_hash() {
                 return Err(
                     TrieError::inconsistent("hash-referenced node shorter than 32 bytes").into(),
@@ -114,10 +116,11 @@ where
             probe.nodes += 1;
             Ok(object.value.clone())
         }
-        Held::Stored(id) => {
+        Held::Stored(at) => {
             probe.nodes += 1;
+            at.located()?;
             probe.loads += 1;
-            loader.load_value(id)
+            loader.load_value(at)
         }
     }
 }
@@ -238,21 +241,59 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         }
     }
 
-    /// Opens a committed map from its root hash and entry count.
+    /// A handle known by its root hash and entry count alone, as a value's
+    /// canonical bytes name a nested map.
     ///
     /// `(EMPTY_ROOT_HASH, 0)` is the empty map; any other pair involving the
-    /// empty root or a zero length is [`TrieError::InvalidHandle`]. Nothing
-    /// is read: the root is a [`Link::Stored`] loaded on first use.
+    /// empty root or a zero length is [`TrieError::InvalidHandle`]. The root
+    /// of a non-empty map has no locator, so the handle cannot be read until
+    /// it gets one ([`with_locator`](Self::with_locator)); its root hash and
+    /// length are known.
     pub fn from_root(root: ObjectId, len: u64) -> Result<Self, TrieError> {
+        Self::from_stored(StoredRef::unlocated(root), len)
+    }
+
+    /// Opens a committed map from its root's reference and entry count.
+    ///
+    /// `(EMPTY_ROOT_HASH, 0)` is the empty map (the locator is then
+    /// ignored); any other pair involving the empty root or a zero length
+    /// is [`TrieError::InvalidHandle`]. Nothing is read: the root is a
+    /// [`Link::Stored`] loaded on first use.
+    pub fn from_stored(root: StoredRef, len: u64) -> Result<Self, TrieError> {
         const { assert!(K::MAX_LEN > 0, "TrieKey::MAX_LEN must be at least one byte") };
-        match (root == EMPTY_ROOT_HASH, len == 0) {
+        match (root.id == EMPTY_ROOT_HASH, len == 0) {
             (true, true) => Ok(Self::new()),
             (false, false) => Ok(Self {
                 root: Link::Stored(root),
                 len,
                 key: PhantomData,
             }),
-            _ => Err(TrieError::InvalidHandle { root, len }),
+            _ => Err(TrieError::InvalidHandle { root: root.id, len }),
+        }
+    }
+
+    /// Gives a handle known by its root hash alone
+    /// ([`from_root`](Self::from_root)) the root's locator. An empty map is
+    /// returned as it is; a handle whose root is located already, or in
+    /// memory, is [`TrieError::Inconsistent`].
+    pub fn with_locator(self, locator: Locator) -> Result<Self, TrieError> {
+        match self.root {
+            Link::Stored(at) if !at.is_located() && locator != crate::UNLOCATED => Ok(Self {
+                root: Link::Stored(StoredRef::new(at.id, locator)),
+                ..self
+            }),
+            _ => Err(TrieError::inconsistent(
+                "a locator for a map whose root is not known by hash alone",
+            )),
+        }
+    }
+
+    /// The root's reference when it is a committed node not loaded into
+    /// this handle; `None` for an empty map and a root in memory.
+    pub const fn stored_root(&self) -> Option<StoredRef> {
+        match &self.root {
+            Link::Stored(at) => Some(*at),
+            _ => None,
         }
     }
 
@@ -281,7 +322,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
     pub fn root_hash(&self) -> ObjectId {
         match &self.root {
             Link::Empty => EMPTY_ROOT_HASH,
-            Link::Stored(id) => *id,
+            Link::Stored(at) => at.id,
             Link::Mem(node) => {
                 let reference = node.reference();
                 reference
@@ -298,20 +339,23 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         match (&self.root, &other.root) {
             (Link::Empty, Link::Empty) => true,
             (Link::Mem(left), Link::Mem(right)) if Arc::ptr_eq(left, right) => true,
-            (Link::Stored(left), Link::Stored(right)) if left == right => true,
+            (Link::Stored(left), Link::Stored(right)) if left.id == right.id => true,
             _ => self.root_hash() == other.root_hash(),
         }
     }
 
-    /// A handle to the same contents whose root is a [`Link::Stored`] link.
+    /// A handle to the same contents whose root is the [`Link::Stored`]
+    /// link at `locator`, which [`stage`](Self::stage) returned for this
+    /// map (ignored for an empty map).
     ///
-    /// Use it once every object [`stage`](Self::stage) emitted is committed:
-    /// the new handle drops this handle's in-memory nodes and loads lazily.
-    pub fn to_stored(&self) -> Self {
+    /// Use it once every object the walk emitted is committed: the new
+    /// handle drops this handle's in-memory nodes and loads lazily.
+    pub fn to_stored(&self, locator: Option<Locator>) -> Self {
         Self {
-            root: match &self.root {
-                Link::Empty => Link::Empty,
-                _ => Link::Stored(self.root_hash()),
+            root: match (&self.root, locator) {
+                (Link::Empty, _) => Link::Empty,
+                (_, Some(locator)) => Link::Stored(StoredRef::new(self.root_hash(), locator)),
+                (_, None) => Link::Stored(StoredRef::unlocated(self.root_hash())),
             },
             len: self.len,
             key: PhantomData,
@@ -661,30 +705,45 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         nodes
     }
 
-    /// Stages this map's new objects into `sink`, and, through
-    /// [`TrieValue::stage_nested`], the new nodes of maps nested in the
-    /// values of new buckets.
+    /// Stages this map's new objects into `sink`, children before parents,
+    /// and, through [`TrieValue::stage_nested`], the new nodes of maps
+    /// nested in the values of new buckets. Returns the root's locator
+    /// (`None` for an empty map).
     ///
     /// Emits the root (whatever its size), every other node of 32 bytes or
     /// more that an update built in memory, and every value object an update
-    /// built; stops at stored links and at nodes decoded from the store
-    /// (`from_store`); never emits an inline node. Every new node is walked,
-    /// and every value of a new bucket is visited, even when the sink
-    /// already holds the node's id (the sink deduplicates what it keeps).
-    /// Hashes whatever is not hashed yet; reads nothing.
-    pub fn stage(&self, sink: &mut dyn ObjectSink) {
-        stage_link(&self.root, sink, &mut |value, sink| {
-            value.stage_nested(sink)
-        });
+    /// built, each with the locators of what it references; stops at stored
+    /// links and at nodes decoded from the store (`from_store`), reporting
+    /// them to the sink as kept; never emits an inline node. A node held in
+    /// two places is emitted twice. Hashes whatever is not hashed yet; reads
+    /// nothing.
+    ///
+    /// # Panics
+    ///
+    /// If a new object references a value decoded from canonical bytes
+    /// alone (no locators), or a value's staging hook disagrees with its
+    /// nested-root count; [`try_stage_with`](Self::try_stage_with) reports
+    /// both as errors.
+    pub fn stage(&self, sink: &mut dyn ObjectSink) -> Option<Locator> {
+        stage_link(&self.root, sink, &mut |value, sink, locators| {
+            value.stage_nested(sink, locators)
+        })
     }
 
     /// Stages like [`stage`](Self::stage), but hands every value of a new
-    /// bucket to `nested` instead of [`TrieValue::stage_nested`].
+    /// bucket to `nested` instead of [`TrieValue::stage_nested`]; `nested`
+    /// appends the locators of the value's nested roots.
     ///
     /// For values whose nested maps belong to another object space: the
     /// caller stages them into that space's sink.
-    pub fn stage_with(&self, sink: &mut dyn ObjectSink, nested: &mut dyn FnMut(&V)) {
-        stage_link(&self.root, sink, &mut |value, _| nested(value));
+    pub fn stage_with(
+        &self,
+        sink: &mut dyn ObjectSink,
+        nested: &mut dyn FnMut(&V, &mut Vec<Locator>),
+    ) -> Option<Locator> {
+        stage_link(&self.root, sink, &mut |value, _, locators| {
+            nested(value, locators)
+        })
     }
 
     /// Checks new nodes' and new value objects' full encoded-size bounds
@@ -710,22 +769,24 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
         preflight_link(&self.root, max_object_bytes, budget, value_size).map(|_| ())
     }
 
-    /// Stages preflighted new objects with immediate error propagation.
+    /// Stages preflighted new objects with immediate error propagation, and
+    /// returns the root's locator (`None` for an empty map).
     ///
     /// Run [`preflight_with`](Self::preflight_with) for the complete reachable
     /// graph first: computing a parent reference hashes its new descendants
-    /// before this walk visits them. The sink bounds retained objects/bytes;
-    /// `budget` bounds visits, shared with synchronous nested-map callbacks.
-    /// Neither the sink nor callback is called after an error. Duplicate object
-    /// ids do not suppress nested visits. This does not use the infallible
+    /// before this walk visits them. The sink bounds retained objects/bytes
+    /// and hands out locators; `budget` bounds visits, shared with
+    /// synchronous nested-map callbacks, which stage a value's nested maps
+    /// and append their roots' locators. Neither the sink nor callback is
+    /// called after an error. This does not use the infallible
     /// [`TrieValue::stage_nested`] hook; the callback routes every nested map.
     pub fn try_stage_with<S: TryObjectSink + ?Sized>(
         &self,
         sink: &mut S,
         budget: &mut StageBudget,
         nested: &mut NestedStageVisitor<'_, V, S>,
-    ) -> Result<(), S::Error> {
-        try_stage_link(&self.root, true, sink, budget, nested, &mut Vec::new())
+    ) -> Result<Option<Locator>, S::Error> {
+        try_stage_link(&self.root, true, sink, budget, nested)
     }
 }
 
@@ -1261,15 +1322,79 @@ mod staging_ownership_tests {
     impl NodeLoader<Vec<u8>> for TrackingLoader {
         type Error = TrieError;
 
-        fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, TrieError> {
-            <MemoryNodeStore as NodeLoader<Vec<u8>>>::read(&self.store, id)
+        fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, TrieError> {
+            <MemoryNodeStore as NodeLoader<Vec<u8>>>::read(&self.store, at)
         }
 
-        fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
-            let node = <MemoryNodeStore as NodeLoader<Vec<u8>>>::load(&self.store, id)?;
+        fn load(&self, at: &StoredRef) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
+            let node = <MemoryNodeStore as NodeLoader<Vec<u8>>>::load(&self.store, at)?;
             track(&Link::Mem(Arc::clone(&node)), &mut self.weak.borrow_mut());
             Ok(node)
         }
+    }
+
+    /// A node decoded from the store and held in memory unchanged keeps
+    /// its locator: staging references it there (kept) and writes nothing
+    /// for it, whether it is a root or a child of a new node.
+    #[test]
+    fn loaded_unchanged_nodes_keep_their_locators_and_are_not_written_again() {
+        let mut map: MerkleMap<[u8; 2], Vec<u8>> = MerkleMap::new();
+        for i in 0_u16..400 {
+            map = map
+                .insert(
+                    &[i as u8, (i >> 8) as u8],
+                    vec![7; 30],
+                    &MemoryOnly,
+                    &mut Probe::new(),
+                )
+                .unwrap()
+                .0;
+        }
+        let mut store = MemoryNodeStore::new();
+        let stored = store.commit_map(&map);
+        let root_at = stored.stored_root().unwrap();
+        // The root, loaded and placed in memory as it is.
+        let loaded = NodeLoader::<Vec<u8>>::load(&store, &root_at).unwrap();
+        assert_eq!(loaded.locator(), Some(root_at.locator));
+        let in_memory = MerkleMap::<[u8; 2], Vec<u8>> {
+            root: Link::Mem(Arc::clone(&loaded)),
+            len: stored.len(),
+            key: PhantomData,
+        };
+        let mut staged = store.staging();
+        assert_eq!(in_memory.stage(&mut staged), Some(root_at.locator));
+        assert!(staged.is_empty(), "nothing written again");
+        assert_eq!(staged.kept(), &[root_at]);
+        // A loaded child placed in a new branch in place of its stored
+        // link: the branch is new, the child is kept under its locator.
+        let Node::Branch { children, weight } = &loaded.node else {
+            panic!("400 entries are a branch");
+        };
+        let slot = children
+            .iter()
+            .position(|child| matches!(child, Link::Stored(_)))
+            .unwrap();
+        let Link::Stored(child_at) = children[slot] else {
+            unreachable!()
+        };
+        let child = NodeLoader::<Vec<u8>>::load(&store, &child_at).unwrap();
+        let mut replaced = children.clone();
+        replaced[slot] = Link::Mem(child);
+        let branch = MerkleMap::<[u8; 2], Vec<u8>> {
+            root: Link::Mem(NodeBox::new(Node::Branch {
+                children: replaced,
+                weight: *weight,
+            })),
+            len: stored.len(),
+            key: PhantomData,
+        };
+        assert_eq!(branch.root_hash(), stored.root_hash());
+        let mut staged = store.staging();
+        branch.stage(&mut staged);
+        assert_eq!(staged.len(), 1, "only the new branch");
+        let locators = staged.objects()[0].locators();
+        assert!(locators.contains(&child_at.locator));
+        assert!(staged.kept().contains(&child_at));
     }
 
     #[test]
@@ -1292,10 +1417,10 @@ mod staging_ownership_tests {
         assert!(weak.len() > 8, "{}", weak.len());
         let caller_clone = map.clone();
         let mut staged = Staged::new();
-        map.stage(&mut staged);
+        let root = map.stage(&mut staged);
         let mut store = MemoryNodeStore::new();
         store.commit(&staged);
-        let stored = map.to_stored();
+        let stored = map.to_stored(root);
         assert!(matches!(stored.root, Link::Stored(_)));
         drop(map);
         assert!(weak.iter().all(|node| node.strong_count() > 0));

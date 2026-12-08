@@ -4,7 +4,7 @@
 //! publication, never a mix.
 
 use crate::common::{
-    BenchDir, block, commit, config,
+    BenchDir, block, block_after, commit, config,
     crash::{SEEDS, assert_integrity, modes},
     crash_store, durable_image, head, object,
 };
@@ -34,10 +34,10 @@ fn publication() -> (CommitBatch, Relabel) {
         .put_record(Table::Meta, "engine/profile", b"staged".to_vec())
         .put_record(Table::Meta, "engine/genesis", b"staged genesis".to_vec());
     let new_head = head(0, 2);
-    let mut batch = CommitBatch::new(None, new_head);
-    let (id, bytes) = object(77, 1, 300);
+    let mut batch = CommitBatch::new(None, new_head, first.next_locator());
+    let (_, bytes) = object(77, 1, 300);
+    batch.push_object(SpaceId::Host, bytes);
     batch
-        .put_object(SpaceId::Host, id, bytes)
         .put_record(Table::Meta, "engine/profile", b"node".to_vec())
         .put_record(Table::Meta, "simulator/identity", b"identity".to_vec())
         .put_record(Table::Manifests, height_key(0), b"node manifest".to_vec())
@@ -61,7 +61,7 @@ fn is_old(store: &dyn VersionedStore, first: &CommitBatch, relabel: &Relabel) ->
             .batch
             .objects
             .iter()
-            .all(|(s, id, _)| store.read_object(*s, id).unwrap().is_none())
+            .all(|(s, at, _)| store.read_object(*s, *at).unwrap().is_none())
 }
 
 fn is_new(store: &dyn VersionedStore, relabel: &Relabel) -> bool {
@@ -87,14 +87,14 @@ fn is_new(store: &dyn VersionedStore, relabel: &Relabel) -> bool {
             .batch
             .objects
             .iter()
-            .all(|(s, id, b)| store.read_object(*s, id).unwrap().as_ref() == Some(b))
+            .all(|(s, at, b)| store.read_object(*s, *at).unwrap().as_ref() == Some(b))
 }
 
 fn objects_kept(store: &dyn VersionedStore, first: &CommitBatch) -> bool {
     first
         .objects
         .iter()
-        .all(|(s, id, b)| store.read_object(*s, id).unwrap().as_ref() == Some(b))
+        .all(|(s, at, b)| store.read_object(*s, *at).unwrap().as_ref() == Some(b))
 }
 
 #[test]
@@ -152,12 +152,7 @@ fn relabel_replaces_only_an_exact_publication_and_survives_reopen() {
     assert_eq!(reopened.database_id(), id);
     assert!(is_new(&reopened, &relabel) && objects_kept(&reopened, &first));
     // An ordinary commit continues from the relabelled head.
-    let next = block(
-        Some(relabel.batch.new_head),
-        1,
-        2,
-        &[(SpaceId::Namespace(1), 3, 180)],
-    );
+    let next = block_after(&relabel.batch, 1, 2, &[(SpaceId::Namespace(1), 3, 180)]);
     commit(&reopened, &next);
 }
 
@@ -217,7 +212,7 @@ fn relabel_never_applies_to_a_headless_store() {
     let store = crash_store(&disk, config(true));
     let (first, mut relabel) = publication();
     assert_eq!(
-        store.stage_objects(&first.objects),
+        store.stage_objects(first.first_locator, &first.objects),
         CommitOutcome::Committed
     );
     relabel.retired.clear();

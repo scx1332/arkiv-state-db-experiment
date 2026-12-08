@@ -7,7 +7,7 @@ use crate::{
     StateHeader,
 };
 use arkiv_db_storage::versioned::SpaceId;
-use arkiv_db_trie::{MerkleMap, SortedTrieBuilder, TrieKey, TrieValue, TryObjectSink};
+use arkiv_db_trie::{MerkleMap, SortedTrieBuilder, StoredRef, TrieKey, TrieValue, TryObjectSink};
 use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
@@ -323,9 +323,13 @@ impl Sink {
 }
 impl TryObjectSink for Sink {
     type Error = DurableError;
-    fn record(&mut self, id: B256, bytes: &[u8]) -> Result<(), DurableError> {
-        self.max_object = self.max_object.max(bytes.len());
-        // The staged copy charges 32 per object; this constant decides where
+    fn record(&mut self, _id: B256, bytes: &[u8]) -> Result<Locator, DurableError> {
+        let canonical = arkiv_db_trie::split_stored(bytes)
+            .map_err(|reason| corrupt(format!("bulk object: {reason}")))?
+            .0
+            .len();
+        self.max_object = self.max_object.max(canonical);
+        // The staged copy charges 8 per object; this constant decides where
         // batches end, so the two are kept apart.
         let size = bytes.len() + 64;
         if size > self.options.prepare_bytes || self.options.prepare_objects == 0 {
@@ -336,8 +340,7 @@ impl TryObjectSink for Sink {
         if self.pending.is_full(size, &self.options) {
             self.flush()?
         }
-        self.pending.push(self.space, id.0, bytes, size);
-        Ok(())
+        Ok(self.pending.push(self.space, bytes, size))
     }
 }
 
@@ -345,6 +348,7 @@ impl TryObjectSink for Sink {
 pub struct BulkBuild {
     store: Arc<dyn VersionedStore>,
     header: StateHeader,
+    roots: RootLocators,
     limits: Limits,
     max_object: usize,
 }
@@ -503,7 +507,7 @@ impl BulkGenesisBuilder {
             store: target.clone(),
             space: SpaceId::Namespace(1),
             options,
-            pending: prepare::ObjectBatch::default(),
+            pending: prepare::ObjectBatch::new(target.next_locator()?),
             max_object: 0,
             disk_check: self.keys.disk_check.clone(),
         };
@@ -541,17 +545,20 @@ impl BulkGenesisBuilder {
             records: MerkleMap::new(),
             typed: crate::typed::TypedState {
                 next_record: self.next,
-                keys: MerkleMap::from_root(keys.0, keys.1).map_err(io)?,
-                rows: MerkleMap::from_root(rows.0, rows.1).map_err(io)?,
-                terms: MerkleMap::from_root(terms.0, terms.1).map_err(io)?,
+                keys: stored_map(keys)?,
+                rows: stored_map(rows)?,
+                terms: stored_map(terms)?,
             },
         };
+        // The catalog value names the non-empty maps' roots, in field order.
+        let nested: Vec<Locator> = [keys.1, rows.1, terms.1].into_iter().flatten().collect();
         sink.flush()?;
         sink.space = SpaceId::Catalog;
         let mut catalog = SortedTrieBuilder::<crate::NamespaceId>::new();
         catalog.push(
             &TrieKey::encode(&self.descriptor.id),
             &state.encode(),
+            &nested,
             &mut sink,
         )?;
         let catalog = catalog.finish(&mut sink)?;
@@ -592,7 +599,7 @@ impl BulkGenesisBuilder {
                 }
                 _ => return Err(io("invalid host run")),
             };
-            host.push(&key, &Blob(bytes.into()).encode(), &mut sink)?;
+            host.push(&key, &Blob(bytes.into()).encode(), &[], &mut sink)?;
             pending = next;
         }
         let host = host.finish(&mut sink)?;
@@ -602,17 +609,32 @@ impl BulkGenesisBuilder {
             store: target,
             limits: self.limits,
             max_object: sink.max_object,
+            roots: RootLocators {
+                catalog: catalog.1,
+                host: host.1,
+            },
             header: StateHeader {
                 format: STATE_FORMAT,
                 catalog_root: catalog.0,
-                catalog_len: catalog.1,
+                catalog_len: catalog.2,
                 next_namespace: 2,
                 pricing,
                 host_root: host.0,
-                host_len: host.1,
+                host_len: host.2,
             },
         })
     }
+}
+/// The handle of a map a sorted builder finished: `(root, root locator,
+/// entries)`.
+fn stored_map<K: TrieKey, V: TrieValue>(
+    (root, locator, len): (B256, Option<Locator>, u64),
+) -> Result<MerkleMap<K, V>, DurableError> {
+    match locator {
+        Some(locator) => MerkleMap::from_stored(StoredRef::new(root, locator), len),
+        None => MerkleMap::from_root(root, len),
+    }
+    .map_err(io)
 }
 /// Seal one term's posting (its directory's last objects) and add its
 /// entry to the term map.
@@ -622,21 +644,22 @@ fn push_posting(
     posting: PostingBuilder,
     sink: &mut Sink,
 ) -> Result<(), DurableError> {
-    let value = posting
+    let (value, directory) = posting
         .finish(sink)?
         .ok_or_else(|| io("a term without ids"))?;
-    Ok(terms.push(term, &value, sink)?)
+    let nested: Vec<Locator> = directory.into_iter().collect();
+    Ok(terms.push(term, &value, &nested, sink)?)
 }
 fn build_map<K: TrieKey>(
     sorter: Sorter,
     sink: &mut Sink,
     phase: &'static str,
-) -> Result<(B256, u64), DurableError> {
+) -> Result<(B256, Option<Locator>, u64), DurableError> {
     let mut progress = Progress::new(sorter.progress.clone(), phase, true);
     let mut input = sorter.finish()?;
     let mut map = SortedTrieBuilder::<K>::new();
     while let Some((k, v)) = read_entry(&mut input)? {
-        map.push(&k, &v, sink)?;
+        map.push(&k, &v, &[], sink)?;
         progress.tick();
     }
     let result = map.finish(sink)?;
@@ -669,11 +692,27 @@ impl DurableEngine {
             return Err(io("bulk target has metadata"));
         }
         let manifest = EngineManifest::genesis(&genesis, build.header);
-        let batch = genesis_batch(&manifest, &genesis, None, None)?;
+        let mut batch = genesis_batch(
+            &manifest,
+            build.roots,
+            target.next_locator()?,
+            &genesis,
+            None,
+            None,
+        )?;
+        if options.retention.window().is_some() {
+            batch.put_record(
+                Table::Meta,
+                collect::COLLECTS_FROM_KEY,
+                0u64.to_be_bytes().to_vec(),
+            );
+        }
         if batch.logical_bytes() > options.prepare_bytes as u64 {
             return Err(DurableError::ResourceLimit("bulk metadata cap".into()));
         }
-        let engine = Self::from_manifest(target, genesis, options, manifest, None)?;
+        let mut engine =
+            Self::from_manifest(target, genesis, options, manifest, build.roots, None)?;
+        engine.collects_from = engine.collects.then_some(0);
         InitializationPending::first_commit(engine, batch)
     }
 }

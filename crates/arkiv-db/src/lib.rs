@@ -110,7 +110,9 @@ pub use record::{
     ArgumentFault, Cell, CellKind, CellName, Float32, Float64, Limits, NameFault, RecordId,
     RecordKey, Row, TypeTag, Value,
 };
-pub use state::{MapKind, NamespaceRoots, STATE_FORMAT, StagedObject, StateHeader};
+pub use state::{
+    MapKind, NamespaceRoots, RootLocators, STATE_FORMAT, StagedObject, StagedState, StateHeader,
+};
 
 /// Version of the logical trie layout and of the state and proof formats
 /// built on it. Version 3 stores maps as weighted bucket tries (entries

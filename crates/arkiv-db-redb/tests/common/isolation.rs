@@ -17,8 +17,8 @@ use std::path::Path;
 
 use arkiv_db_redb::{RedbConfig, RedbStore};
 use arkiv_db_storage::versioned::{
-    BackendStats, CommitBatch, Head, ObjectId, ObjectReader, SpaceId, SpaceStats, Table,
-    VersionedStore, height_key,
+    BackendStats, CommitBatch, FIRST_LOCATOR, Head, Locator, ObjectReader, SpaceId, SpaceStats,
+    Table, VersionedStore, height_key,
 };
 
 use super::{BenchDir, block, commit, object};
@@ -81,12 +81,25 @@ impl Phase {
 struct Chain {
     parent: Option<Head>,
     height: u64,
+    next: Locator,
 }
 
 impl Chain {
+    /// An empty batch of the next block.
+    fn batch(&self) -> CommitBatch {
+        CommitBatch::new(self.parent, super::head(self.height, 1), self.next)
+    }
+
     fn commit(&mut self, store: &RedbStore, mut batch: CommitBatch) {
         batch.expected_head = self.parent;
         batch.new_head = super::head(self.height, 1);
+        // The objects take the store's next locators.
+        let objects = std::mem::take(&mut batch.objects);
+        batch.first_locator = self.next;
+        for (space, _, bytes) in objects {
+            batch.push_object(space, bytes);
+        }
+        self.next = batch.next_locator();
         // Keep the records consistent with the (re-numbered) head.
         batch.records.clear();
         let hash = batch.new_head.hash;
@@ -103,9 +116,9 @@ impl Chain {
     }
 }
 
-fn a_objects(params: &Params) -> Vec<(ObjectId, Vec<u8>)> {
+fn a_objects(params: &Params) -> Vec<Vec<u8>> {
     (0..params.a_objects)
-        .map(|n| object(0xa, n, params.object_len))
+        .map(|n| object(0xa, n, params.object_len).1)
         .collect()
 }
 
@@ -113,10 +126,10 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
 
-fn read_a(store: &RedbStore, objects: &[(ObjectId, Vec<u8>)]) {
-    for (id, bytes) in objects {
+fn read_a(store: &RedbStore, objects: &[(Locator, Vec<u8>)]) {
+    for (locator, bytes) in objects {
         assert_eq!(
-            store.read_object(A, id).expect("read A").as_ref(),
+            store.read_object(A, *locator).expect("read A").as_ref(),
             Some(bytes),
             "A's object changed"
         );
@@ -125,13 +138,13 @@ fn read_a(store: &RedbStore, objects: &[(ObjectId, Vec<u8>)]) {
 
 fn measure(
     path: &Path,
-    params: &Params,
+    objects: &[(Locator, Vec<u8>)],
+    small_cache: usize,
     name: &str,
     chain: &Chain,
     b_objects: u64,
     namespaces: u64,
 ) -> Phase {
-    let objects = a_objects(params);
     let (directory_height, tables, a_height) = {
         let store = RedbStore::open(path, RedbConfig::default()).expect("open for layout");
         let layout = store.layout(&[A]).expect("layout");
@@ -144,16 +157,16 @@ fn measure(
 
     let store = RedbStore::open(path, RedbConfig::with_cache_size(0)).expect("uncached open");
     let before = store.stats();
-    read_a(&store, &objects);
+    read_a(&store, objects);
     let delta = store.stats().since(&before);
     drop(store);
 
-    let store = RedbStore::open(path, RedbConfig::with_cache_size(params.small_cache))
-        .expect("small-cache open");
+    let store =
+        RedbStore::open(path, RedbConfig::with_cache_size(small_cache)).expect("small-cache open");
     let start = store.stats().backend.expect("backend");
-    read_a(&store, &objects);
+    read_a(&store, objects);
     let mid = store.stats().backend.expect("backend");
-    read_a(&store, &objects);
+    read_a(&store, objects);
     let end = store.stats().backend.expect("backend");
     drop(store);
 
@@ -180,6 +193,7 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
     let mut chain = Chain {
         parent: None,
         height: 0,
+        next: FIRST_LOCATOR,
     };
     let mut phases = Vec::new();
 
@@ -188,15 +202,16 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
     let store = RedbStore::create(&path, RedbConfig::default()).expect("create");
     let mut b_objects = 0;
     let first_b = params.b_factors[0] * params.a_objects;
+    let mut stored_a = Vec::with_capacity(a.len());
     for chunk in a.chunks(params.objects_per_block as usize) {
-        let mut batch = CommitBatch::default();
-        for (id, bytes) in chunk {
-            batch.put_object(A, *id, bytes.clone());
+        let mut batch = chain.batch();
+        for bytes in chunk {
+            stored_a.push((batch.push_object(A, bytes.clone()), bytes.clone()));
         }
         let b_now = (chunk.len() as u64 * params.b_factors[0]).min(first_b - b_objects);
         for n in b_objects..b_objects + b_now {
-            let (id, bytes) = object(0xb, n, params.object_len);
-            batch.put_object(B, id, bytes);
+            let (_, bytes) = object(0xb, n, params.object_len);
+            batch.push_object(B, bytes);
         }
         b_objects += b_now;
         chain.commit(&store, batch);
@@ -204,7 +219,13 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
     drop(store);
     let mut namespaces = 2;
     phases.push(measure(
-        &path, params, "baseline", &chain, b_objects, namespaces,
+        &path,
+        &stored_a,
+        params.small_cache,
+        "baseline",
+        &chain,
+        b_objects,
+        namespaces,
     ));
 
     // B grows.
@@ -212,11 +233,11 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
         let store = RedbStore::open(&path, RedbConfig::default()).expect("open");
         let target = factor * params.a_objects;
         while b_objects < target {
-            let mut batch = CommitBatch::default();
+            let mut batch = chain.batch();
             let end = (b_objects + params.objects_per_block).min(target);
             for n in b_objects..end {
-                let (id, bytes) = object(0xb, n, params.object_len);
-                batch.put_object(B, id, bytes);
+                let (_, bytes) = object(0xb, n, params.object_len);
+                batch.push_object(B, bytes);
             }
             b_objects = end;
             chain.commit(&store, batch);
@@ -224,7 +245,8 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
         drop(store);
         phases.push(measure(
             &path,
-            params,
+            &stored_a,
+            params.small_cache,
             &format!("B x{factor}"),
             &chain,
             b_objects,
@@ -236,13 +258,13 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
     for count in &params.namespace_counts {
         let store = RedbStore::open(&path, RedbConfig::default()).expect("open");
         while namespaces < *count {
-            let mut batch = CommitBatch::default();
+            let mut batch = chain.batch();
             let end = (namespaces + params.objects_per_block / 2).min(*count);
             for ns in namespaces..end {
                 let space = SpaceId::Namespace(ns + 1);
                 for n in 0..2 {
-                    let (id, bytes) = object(0xc0_0000 + ns, n, params.object_len);
-                    batch.put_object(space, id, bytes);
+                    let (_, bytes) = object(0xc0_0000 + ns, n, params.object_len);
+                    batch.push_object(space, bytes);
                 }
             }
             namespaces = end;
@@ -251,7 +273,8 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
         drop(store);
         phases.push(measure(
             &path,
-            params,
+            &stored_a,
+            params.small_cache,
             &format!("{count} namespaces"),
             &chain,
             b_objects,
@@ -276,7 +299,8 @@ pub fn run(dir: &BenchDir, params: &Params) -> Vec<Phase> {
         drop(store);
         phases.push(measure(
             &path,
-            params,
+            &stored_a,
+            params.small_cache,
             &format!("+{} blocks", params.history_blocks),
             &chain,
             b_objects,

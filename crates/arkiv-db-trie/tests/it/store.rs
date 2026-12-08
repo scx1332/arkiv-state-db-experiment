@@ -19,8 +19,8 @@ use std::{
 use crate::support::{Rng, byte_model, reference, spine_keys};
 use alloy_primitives::{B256, keccak256};
 use arkiv_db_trie::{
-    CodecError, INLINE_VALUE_MAX, MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox, NodeLoader,
-    ObjectId, ObjectSink, Probe, Staged, TrieError, TrieValue, walk,
+    CodecError, INLINE_VALUE_MAX, Locator, MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox,
+    NodeLoader, ObjectSink, Probe, Staged, StoredRef, TrieError, TrieValue, walk,
 };
 
 type Map<const N: usize> = MerkleMap<[u8; N], Vec<u8>>;
@@ -37,19 +37,51 @@ fn build<const N: usize>(entries: &BTreeMap<[u8; N], Vec<u8>>) -> Map<N> {
 }
 
 fn staged_ids(staged: &Staged) -> BTreeSet<B256> {
-    staged.objects().iter().map(|(id, _)| *id).collect()
+    staged.objects().iter().map(|object| object.id).collect()
 }
 
-/// Every staged object is content-addressed, only a root may be short,
-/// and no node exceeds the bound on node encodings for the longest keys
-/// the tests use.
+/// Every staged object's canonical part hashes to its id, only a root may
+/// be short, no node exceeds the bound on node encodings for the longest
+/// keys the tests use, objects come children first (every locator a staged
+/// object names is staged before it, or committed), and every staged object
+/// but the root is named exactly once: one parent per object.
 fn check_staged(staged: &Staged, root: B256) {
-    for (id, bytes) in staged.objects() {
-        assert_eq!(keccak256(bytes), *id);
-        assert!(*id == root || bytes.len() >= 32, "short non-root object");
+    for object in staged.objects() {
+        let bytes = object.canonical();
+        assert_eq!(keccak256(bytes), object.id);
+        assert!(
+            object.id == root || bytes.len() >= 32,
+            "short non-root object"
+        );
         if bytes[0] >= 0xc0 {
             assert!(bytes.len() <= arkiv_db_trie::max_node_len(2048));
         }
+    }
+    check_tree(staged);
+}
+
+/// Children first, and one parent per staged object but the last (the
+/// root), for a sink that starts after every committed locator.
+fn check_tree(staged: &Staged) {
+    let mut named = BTreeMap::<Locator, usize>::new();
+    let first = staged.objects().first().map_or(0, |object| object.locator);
+    for object in staged.objects() {
+        for locator in object.locators() {
+            assert!(locator < object.locator, "a parent before its child");
+            if locator >= first {
+                *named.entry(locator).or_default() += 1;
+            }
+        }
+    }
+    let last = staged.objects().last().map(|object| object.locator);
+    for object in staged.objects() {
+        let expected = usize::from(Some(object.locator) != last);
+        assert_eq!(
+            named.get(&object.locator).copied().unwrap_or(0),
+            expected,
+            "object at {} named once",
+            object.locator
+        );
     }
 }
 
@@ -75,20 +107,24 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
     // Staging emits exactly the trie's objects, nodes and value objects,
     // each once and byte for byte.
     let mut staged = Staged::new();
-    memory.stage(&mut staged);
+    let root_locator = memory.stage(&mut staged);
     check_staged(&staged, root);
     let expected = reference::object_bytes(&byte_model(&model));
     let objects: BTreeSet<B256> = expected.keys().copied().collect();
     assert_eq!(staged_ids(&staged), objects);
-    assert_eq!(staged.len(), objects.len(), "no object staged twice");
-    for (id, bytes) in staged.objects() {
-        assert_eq!(&expected[id], bytes);
+    assert_eq!(
+        staged.len(),
+        objects.len(),
+        "random values: no equal objects"
+    );
+    for object in staged.objects() {
+        assert_eq!(expected[&object.id], object.canonical());
     }
     let mut store = MemoryNodeStore::new();
     assert_eq!(store.commit(&staged), objects.len());
 
     // Reopen from the root alone; nothing is read until used.
-    let stored = Map::<N>::from_root(root, model.len() as u64).unwrap();
+    let stored = memory.to_stored(root_locator);
     assert_eq!(store.reads(), 0);
     assert_eq!(stored.root_hash(), root);
     for (key, value) in model.iter().take(300) {
@@ -191,10 +227,10 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
     assert!(loads <= operations * update, "only touched paths load");
     assert_eq!(map.root_hash(), reference::root(&byte_model(&model)));
 
-    // Staging again emits only nodes of the new trie, every one the store
-    // lacks, and no more than the touched paths can hold.
-    let mut again = Staged::new();
-    map.stage(&mut again);
+    // Staging again emits only nodes of the new trie, every one the old
+    // trie lacks, and no more than the touched paths can hold.
+    let mut again = store.staging();
+    let again_root = map.stage(&mut again);
     check_staged(&again, map.root_hash());
     let new_objects = reference::objects(&byte_model(&model));
     let again_ids = staged_ids(&again);
@@ -202,13 +238,10 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
         again_ids.is_subset(&new_objects),
         "staged an unreachable node"
     );
-    let missing: BTreeSet<B256> = new_objects
-        .iter()
-        .filter(|id| !store.contains(id))
-        .copied()
-        .collect();
     assert!(
-        missing.is_subset(&again_ids),
+        new_objects
+            .difference(&objects)
+            .all(|id| again_ids.contains(id)),
         "a needed node was not staged"
     );
     // An update creates at most 2·N + 16 + ℓ nodes and one value object;
@@ -221,7 +254,7 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
     );
     store.commit(&again);
 
-    let reopened = Map::<N>::from_root(map.root_hash(), map.len()).unwrap();
+    let reopened = map.to_stored(again_root);
     let entries: Vec<_> = reopened.iter(&store).map(Result::unwrap).collect();
     assert_eq!(
         entries,
@@ -231,7 +264,7 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
             .collect::<Vec<_>>()
     );
     // History: the old root is still complete in the store.
-    let old = Map::<N>::from_root(root, old_model.len() as u64).unwrap();
+    let old = stored.clone();
     let entries: Vec<_> = old.iter(&store).map(Result::unwrap).collect();
     assert_eq!(entries.len(), old_model.len());
     assert!(
@@ -239,14 +272,16 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
             .iter()
             .all(|(key, value)| old_model.get(key) == Some(value))
     );
-    // After the commit, a stored handle has nothing left to stage.
-    let mut nothing = Staged::new();
-    map.to_stored().stage(&mut nothing);
+    // After the commit, a stored handle has nothing left to stage: its
+    // root is kept.
+    let mut nothing = store.staging();
+    assert_eq!(reopened.stage(&mut nothing), again_root);
     assert!(nothing.is_empty());
-    // Staging the same map again into the same sink adds nothing.
-    let before = again.len();
-    map.stage(&mut again);
-    assert_eq!(again.len(), before);
+    assert_eq!(nothing.kept().len(), 1);
+    // Staging the same map again writes it again: nothing is shared.
+    let mut twice = store.staging();
+    map.stage(&mut twice);
+    assert_eq!(twice.len(), again.len());
 }
 
 /// What garbage collection relies on: a walk from a root reaches exactly
@@ -257,17 +292,19 @@ fn store_and_reopen<const N: usize>(seed: u64, count: usize, alphabet: u8) {
 fn walks_reach_exactly_the_objects_of_their_version() {
     let walk_ids = |map: &Map<8>, store: &MemoryNodeStore| {
         let mut ids = BTreeSet::new();
+        let mut locators = BTreeSet::new();
         let mut kinds = [0usize; 2];
         map.walk_stored::<_, TrieError>(
             store,
-            &mut |id: &ObjectId, _, kind| {
+            &mut |at: &StoredRef, _, kind| {
                 kinds[usize::from(kind == arkiv_db_trie::ObjectKind::Value)] += 1;
-                ids.insert(*id)
+                ids.insert(at.id);
+                locators.insert(at.locator)
             },
             &mut |_| Ok(()),
         )
         .unwrap();
-        (ids, kinds)
+        (ids, kinds, locators)
     };
     let mut rng = Rng(31);
     let mut model: BTreeMap<[u8; 8], Vec<u8>> = (0..1500)
@@ -290,22 +327,38 @@ fn walks_reach_exactly_the_objects_of_their_version() {
             model.insert(key, value);
         }
     }
-    let mut staged = Staged::new();
-    map.stage(&mut staged);
+    let mut staged = store.staging();
+    let root = map.stage(&mut staged);
     store.commit(&staged);
-    let new = Map::<8>::from_root(map.root_hash(), map.len()).unwrap();
-    let (old_ids, old_kinds) = walk_ids(&stored, &store);
-    let (new_ids, new_kinds) = walk_ids(&new, &store);
+    let new = map.to_stored(root);
+    let (old_ids, old_kinds, old_locators) = walk_ids(&stored, &store);
+    let (new_ids, new_kinds, new_locators) = walk_ids(&new, &store);
     assert_eq!(old_ids, reference::objects(&byte_model(&old_model)));
     assert_eq!(new_ids, reference::objects(&byte_model(&model)));
     assert!(
         old_kinds[1] > 0 && new_kinds[1] > 0,
         "value objects reached"
     );
-    // The store holds the union; the objects only the old version reaches
-    // are what collection may delete once that version is released.
-    let union: BTreeSet<B256> = old_ids.union(&new_ids).copied().collect();
-    assert_eq!(store.len(), union.len());
+    // The store holds the union; the new version reaches what the commit
+    // staged and what it kept of the old; the objects only the old version
+    // reaches are what collection may delete once that version is
+    // released.
+    let union: BTreeSet<Locator> = old_locators.union(&new_locators).copied().collect();
+    assert_eq!(store.locators().collect::<BTreeSet<_>>(), union);
+    let staged_locators: BTreeSet<Locator> = staged.objects().iter().map(|o| o.locator).collect();
+    assert_eq!(
+        new_locators
+            .difference(&old_locators)
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        staged_locators
+    );
+    assert!(
+        staged
+            .kept()
+            .iter()
+            .all(|at| old_locators.contains(&at.locator) && new_locators.contains(&at.locator))
+    );
 }
 
 #[test]
@@ -321,14 +374,16 @@ fn build_stage_store_reopen_and_update_lazily() {
 fn a_short_root_is_stored_by_hash() {
     let map = build(&BTreeMap::from([([1u8; 4], vec![2])]));
     let mut staged = Staged::new();
-    map.stage(&mut staged);
+    let root = map.stage(&mut staged);
     assert_eq!(staged.len(), 1);
-    let (id, bytes) = &staged.objects()[0];
-    assert!(bytes.len() < 32);
+    let object = &staged.objects()[0];
+    let id = &object.id;
+    assert!(object.stored.len() < 32);
     assert_eq!(*id, map.root_hash());
+    assert_eq!(root, Some(object.locator));
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
-    let stored = Map::<4>::from_root(*id, 1).unwrap();
+    let stored = Map::<4>::from_stored(StoredRef::new(*id, object.locator), 1).unwrap();
     let mut probe = Probe::new();
     assert_eq!(
         stored.get(&[1; 4], &store, &mut probe).unwrap(),
@@ -345,11 +400,8 @@ fn a_short_root_is_stored_by_hash() {
 /// Commits `model` and reopens it from its root.
 fn committed<const N: usize>(model: &BTreeMap<[u8; N], Vec<u8>>) -> (MemoryNodeStore, Map<N>) {
     let memory = build(model);
-    let mut staged = Staged::new();
-    memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
-    store.commit(&staged);
-    let stored = Map::<N>::from_root(memory.root_hash(), model.len() as u64).unwrap();
+    let stored = store.commit_map(&memory);
     (store, stored)
 }
 
@@ -447,8 +499,8 @@ fn update_creation_bounds<const N: usize>(value_len: usize) {
         .unwrap();
     assert_eq!(previous, None);
     assert_eq!(probe.nodes, 2 * N as u64);
-    let mut again = Staged::new();
-    grown.stage(&mut again);
+    let mut again = store.staging();
+    let grown_root = grown.stage(&mut again);
     check_staged(&again, grown.root_hash());
     assert_eq!(again.len(), 2 * N + 16 + usize::from(hashed));
     // Independently: exactly the objects of the new trie the old one lacks.
@@ -474,7 +526,7 @@ fn update_creation_bounds<const N: usize>(value_len: usize) {
     // 2·N + 17. It creates the 2·N − 1 branches above and the merged
     // bucket: 2·N nodes, every one already stored.
     store.commit(&again);
-    let full = Map::<N>::from_root(grown.root_hash(), grown.len()).unwrap();
+    let full = grown.to_stored(grown_root);
     let mut probe = Probe::new();
     let (shrunk, removed) = full.remove(&last, &store, &mut probe).unwrap();
     assert_eq!(removed, Some(fresh));
@@ -550,7 +602,7 @@ fn the_insert_bound_with_unequal_weights_is_reached() {
             reference::path_shape(&with, &last),
             ("b".repeat(2 * N) + "k", 1)
         );
-        let mut again = Staged::new();
+        let mut again = store.staging();
         grown.stage(&mut again);
         check_staged(&again, grown.root_hash());
         // 2L + 16 + ℓ, every one a new object of the new trie.
@@ -573,7 +625,15 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     let memory = build(&model);
     let root = memory.root_hash();
     let mut staged = Staged::new();
-    memory.stage(&mut staged);
+    let root_locator = memory.stage(&mut staged);
+    let locator_of = |id: B256| {
+        staged
+            .objects()
+            .iter()
+            .find(|object| object.id == id)
+            .unwrap()
+            .locator
+    };
     let (victim_key, victim_value) = model
         .iter()
         .filter(|(_, value)| value.len() <= 64)
@@ -588,8 +648,9 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     // A lost object: reads through it fail with `Missing`.
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
-    let lost = store.remove(&victim).unwrap();
-    let map = Map::<8>::from_root(root, model.len() as u64).unwrap();
+    let victim_at = locator_of(victim);
+    let lost = store.remove(victim_at).unwrap();
+    let map = memory.to_stored(root_locator);
     let mut probe = Probe::new();
     let missing = TrieError::Missing { id: victim };
     assert_eq!(
@@ -630,17 +691,25 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     // node under the id are corrupt too.
     let mut flipped = lost.clone();
     flipped[5] ^= 0x40;
-    store.overwrite(victim, flipped);
+    store.overwrite(victim_at, flipped);
     assert_eq!(
         map.get(victim_key, &store, &mut probe),
         Err(TrieError::HashMismatch { id: victim })
     );
-    store.overwrite(victim, proof[0].clone());
+    store.overwrite(victim_at, proof[0].clone());
     assert_eq!(
         map.get(victim_key, &store, &mut probe),
         Err(TrieError::HashMismatch { id: victim })
     );
-    store.overwrite(victim, lost);
+    // The right canonical bytes with a malformed locator table.
+    let mut torn = lost.clone();
+    torn.push(0);
+    store.overwrite(victim_at, torn);
+    assert!(matches!(
+        map.get(victim_key, &store, &mut probe),
+        Err(TrieError::Malformed { id, .. }) if id == victim
+    ));
+    store.overwrite(victim_at, lost);
     assert_eq!(
         map.get(victim_key, &store, &mut probe).unwrap().as_ref(),
         Some(victim_value)
@@ -653,7 +722,8 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
         .prove(held_key, &MemoryOnly, &mut Probe::new())
         .unwrap();
     let object = keccak256(proof.last().unwrap());
-    let bytes = store.remove(&object).unwrap();
+    let object_at = locator_of(object);
+    let bytes = store.remove(object_at).unwrap();
     let missing = TrieError::Missing { id: object };
     assert_eq!(
         map.get(held_key, &store, &mut Probe::new()),
@@ -670,12 +740,12 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     assert!(map.iter(&store).any(|item| item == Err(missing.clone())));
     let mut flipped = bytes.clone();
     flipped[9] ^= 1;
-    store.overwrite(object, flipped);
+    store.overwrite(object_at, flipped);
     assert_eq!(
         map.get(held_key, &store, &mut Probe::new()),
         Err(TrieError::HashMismatch { id: object })
     );
-    store.overwrite(object, bytes);
+    store.overwrite(object_at, bytes);
     assert_eq!(
         map.get(held_key, &store, &mut Probe::new())
             .unwrap()
@@ -693,6 +763,23 @@ fn missing_and_corrupt_objects_are_errors_not_absence() {
     assert_eq!(
         map.get(victim_key, &MemoryOnly, &mut probe),
         Err(TrieError::Missing { id: root })
+    );
+    // A handle known by its root hash alone is never read: `Unlocated`,
+    // before the loader is asked.
+    let reads = store.reads();
+    let unlocated = Map::<8>::from_root(root, model.len() as u64).unwrap();
+    assert_eq!(
+        unlocated.get(victim_key, &store, &mut probe),
+        Err(TrieError::Unlocated { id: root })
+    );
+    assert_eq!(store.reads(), reads);
+    let located = unlocated.with_locator(root_locator.unwrap()).unwrap();
+    assert_eq!(
+        located
+            .get(victim_key, &store, &mut probe)
+            .unwrap()
+            .as_ref(),
+        Some(victim_value)
     );
 }
 
@@ -718,13 +805,13 @@ struct FlakyStore<'a> {
 impl<V: TrieValue> NodeLoader<V> for FlakyStore<'_> {
     type Error = HostError;
 
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, HostError> {
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, HostError> {
         let left = self.budget.get();
         if left == 0 {
             return Err(HostError::Io);
         }
         self.budget.set(left - 1);
-        NodeLoader::<V>::read(self.store, id).map_err(HostError::Trie)
+        NodeLoader::<V>::read(self.store, at).map_err(HostError::Trie)
     }
 }
 
@@ -735,11 +822,8 @@ fn host_loader_errors_pass_through_unchanged() {
         .map(|_| (rng.key::<8>(255), rng.value(40)))
         .collect();
     let memory = build(&model);
-    let mut staged = Staged::new();
-    memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
-    store.commit(&staged);
-    let map = Map::<8>::from_root(memory.root_hash(), model.len() as u64).unwrap();
+    let map = store.commit_map(&memory);
     let (key, value) = model.iter().next().unwrap();
     for budget in 0..4 {
         let flaky = FlakyStore {
@@ -780,23 +864,23 @@ fn host_loader_errors_pass_through_unchanged() {
 /// A loader with a decoded-node cache, as an engine would plug one in.
 struct CachingLoader<'a> {
     store: &'a MemoryNodeStore,
-    cache: Mutex<HashMap<ObjectId, Arc<NodeBox<Vec<u8>>>>>,
+    cache: Mutex<HashMap<StoredRef, Arc<NodeBox<Vec<u8>>>>>,
 }
 
 impl NodeLoader<Vec<u8>> for CachingLoader<'_> {
     type Error = TrieError;
 
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, TrieError> {
-        NodeLoader::<Vec<u8>>::read(self.store, id)
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, TrieError> {
+        NodeLoader::<Vec<u8>>::read(self.store, at)
     }
 
-    fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
-        if let Some(node) = self.cache.lock().unwrap().get(id) {
+    fn load(&self, at: &StoredRef) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
+        if let Some(node) = self.cache.lock().unwrap().get(at) {
             return Ok(Arc::clone(node));
         }
-        let bytes = self.read(id)?.ok_or(TrieError::Missing { id: *id })?;
-        let node = NodeBox::decode_stored(id, &bytes)?;
-        self.cache.lock().unwrap().insert(*id, Arc::clone(&node));
+        let bytes = self.read(at)?.ok_or(TrieError::Missing { id: at.id })?;
+        let node = NodeBox::decode_stored(at, &bytes)?;
+        self.cache.lock().unwrap().insert(*at, Arc::clone(&node));
         Ok(node)
     }
 }
@@ -808,11 +892,8 @@ fn a_caching_loader_changes_reads_but_not_visits() {
         .map(|_| (rng.key::<8>(255), rng.value(40)))
         .collect();
     let memory = build(&model);
-    let mut staged = Staged::new();
-    memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
-    store.commit(&staged);
-    let map = Map::<8>::from_root(memory.root_hash(), model.len() as u64).unwrap();
+    let map = store.commit_map(&memory);
     let loader = CachingLoader {
         store: &store,
         cache: Mutex::new(HashMap::new()),
@@ -866,8 +947,27 @@ impl TrieValue for Postings {
             .map_err(|_| CodecError::new("invalid posting handle"))
     }
 
-    fn stage_nested(&self, sink: &mut dyn ObjectSink) {
-        self.0.stage(sink);
+    fn nested_count(&self) -> usize {
+        usize::from(!self.0.is_empty())
+    }
+
+    fn locate(&mut self, locators: &[Locator]) -> Result<(), CodecError> {
+        match locators {
+            [] if self.0.is_empty() => Ok(()),
+            [locator] => {
+                self.0 = self
+                    .0
+                    .clone()
+                    .with_locator(*locator)
+                    .map_err(|error| CodecError::new(error.to_string()))?;
+                Ok(())
+            }
+            _ => Err(CodecError::new("a posting names one root")),
+        }
+    }
+
+    fn stage_nested(&self, sink: &mut dyn ObjectSink, locators: &mut Vec<Locator>) {
+        locators.extend(self.0.stage(sink));
     }
 }
 
@@ -911,7 +1011,7 @@ fn nested_maps_stage_through_the_value_hook() {
         let ids = (0..size).map(|_| rng.next() % 1000).collect();
         model.insert(rng.key::<4>(255), ids);
     }
-    // Two terms with identical postings share their nested nodes.
+    // Two terms with identical postings: equal nested nodes, stored twice.
     let shared: BTreeSet<u64> = (1..=30).collect();
     model.insert(*b"aaaa", shared.clone());
     model.insert(*b"bbbb", shared);
@@ -926,18 +1026,23 @@ fn nested_maps_stage_through_the_value_hook() {
     assert_eq!(terms.root_hash(), reference::root(&outer));
 
     let mut staged = Staged::new();
-    terms.stage(&mut staged);
+    let root = terms.stage(&mut staged);
+    check_tree(&staged);
     let mut expected = reference::objects(&outer);
+    let mut copies = expected.len();
     for ids in model.values() {
-        expected.extend(reference::objects(&posting_model(ids)));
+        let nested = reference::objects(&posting_model(ids));
+        copies += nested.len();
+        expected.extend(nested);
     }
     assert_eq!(staged_ids(&staged), expected);
-    assert_eq!(staged.len(), expected.len());
+    assert_eq!(staged.len(), copies, "one copy per reference");
+    let old_objects = expected;
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
 
     // Reopen the outer map; the nested map loads lazily from its handle.
-    let reopened = Terms::from_root(terms.root_hash(), terms.len()).unwrap();
+    let reopened = terms.to_stored(root);
     let mut probe = Probe::new();
     let term = *model.keys().nth(5).unwrap();
     let found = reopened.get(&term, &store, &mut probe).unwrap().unwrap();
@@ -960,8 +1065,9 @@ fn nested_maps_stage_through_the_value_hook() {
     model.get_mut(&term).unwrap().insert(5000);
     let outer = terms_model(&model);
     assert_eq!(updated.root_hash(), reference::root(&outer));
-    let mut again = Staged::new();
+    let mut again = store.staging();
     updated.stage(&mut again);
+    check_tree(&again);
     let mut expected = reference::objects(&outer);
     for ids in model.values() {
         expected.extend(reference::objects(&posting_model(ids)));
@@ -970,8 +1076,7 @@ fn nested_maps_stage_through_the_value_hook() {
     assert!(again_ids.is_subset(&expected));
     assert!(
         expected
-            .iter()
-            .filter(|id| !store.contains(id))
+            .difference(&old_objects)
             .all(|id| again_ids.contains(id))
     );
     // Replacing the term's value by one of the same length rebuilds its
@@ -999,10 +1104,18 @@ fn stage_with_routes_nested_maps_to_another_space() {
             .0;
     }
     let mut outer_space = Staged::new();
-    let mut inner_space = Staged::new();
-    terms.stage_with(&mut outer_space, &mut |value: &Postings| {
-        value.0.stage(&mut inner_space)
+    let mut inner_space = Staged::starting_at(1000);
+    terms.stage_with(&mut outer_space, &mut |value: &Postings, locators| {
+        locators.extend(value.0.stage(&mut inner_space))
     });
+    // The outer buckets name roots in the other space's locator range.
+    assert!(
+        outer_space
+            .objects()
+            .iter()
+            .flat_map(|object| object.locators())
+            .any(|locator| locator >= 1000)
+    );
     assert_eq!(
         staged_ids(&outer_space),
         reference::objects(&terms_model(&model))
@@ -1018,10 +1131,11 @@ fn stage_with_routes_nested_maps_to_another_space() {
 /// plain map holds, as bytes, exactly the encoding of a terms map's value,
 /// so the two single-entry maps have the same root leaf (same path, same
 /// value bytes) and the same id, but only the terms leaf names a nested
-/// posting map. Whichever map is staged first, the posting map is staged,
-/// and both maps read back in full after the commit.
+/// posting map: the two are separate objects whose stored forms differ by
+/// the nested root's locator, whichever map is staged first, and both maps
+/// read back in full after the commit.
 #[test]
-fn a_shared_sink_stages_nested_maps_whatever_was_staged_first() {
+fn equal_leaves_of_different_value_types_are_separate_objects() {
     let ids: BTreeSet<u64> = (1..=20).collect();
     let term = *b"term";
     let terms = Terms::new()
@@ -1037,45 +1151,102 @@ fn a_shared_sink_stages_nested_maps_whatever_was_staged_first() {
         .0;
     assert_eq!(plain.root_hash(), terms.root_hash(), "one leaf, one id");
     let mut expected = reference::objects(&terms_model(&BTreeMap::from([(term, ids.clone())])));
-    expected.extend(reference::objects(&posting_model(&ids)));
+    let nested = reference::objects(&posting_model(&ids));
+    expected.extend(nested.iter().copied());
 
     for plain_first in [true, false] {
         let mut sink = Staged::new();
-        if plain_first {
-            plain.stage(&mut sink);
-            terms.stage(&mut sink);
+        let (plain_root, terms_root) = if plain_first {
+            let plain_root = plain.stage(&mut sink);
+            (plain_root, terms.stage(&mut sink))
         } else {
-            terms.stage(&mut sink);
-            plain.stage(&mut sink);
-        }
+            let terms_root = terms.stage(&mut sink);
+            (plain.stage(&mut sink), terms_root)
+        };
         assert_eq!(staged_ids(&sink), expected, "plain first: {plain_first}");
-        assert_eq!(sink.len(), expected.len());
+        assert_eq!(sink.len(), nested.len() + 2);
+        let leaf = |locator: Option<Locator>| {
+            sink.objects()
+                .iter()
+                .find(|object| Some(object.locator) == locator)
+                .unwrap()
+                .clone()
+        };
+        let (plain_leaf, terms_leaf) = (leaf(plain_root), leaf(terms_root));
+        assert_eq!(plain_leaf.canonical(), terms_leaf.canonical());
+        assert!(plain_leaf.locators().is_empty());
+        assert_eq!(terms_leaf.locators().len(), 1);
         let mut store = MemoryNodeStore::new();
         store.commit(&sink);
 
-        let reopened = Terms::from_root(terms.root_hash(), 1).unwrap();
+        let reopened = terms.to_stored(terms_root);
         let found = reopened
             .get(&term, &store, &mut Probe::new())
             .unwrap()
             .unwrap();
         let read: Vec<u64> = found.0.iter(&store).map(|entry| entry.unwrap().0).collect();
         assert_eq!(read, ids.iter().copied().collect::<Vec<_>>());
-        let reopened = Map::<4>::from_root(plain.root_hash(), 1).unwrap();
+        let reopened = plain.to_stored(plain_root);
         assert_eq!(
             reopened.get(&term, &store, &mut Probe::new()).unwrap(),
             Some(plain_value.clone())
         );
+        // Read as the other type, each leaf's locator table is refused.
+        let wrong =
+            Terms::from_stored(StoredRef::new(plain.root_hash(), plain_root.unwrap()), 1).unwrap();
+        assert!(matches!(
+            wrong.get(&term, &store, &mut Probe::new()),
+            Err(TrieError::Malformed { .. })
+        ));
     }
 }
 
-/// Stores hand-built nodes and returns the id of the first.
-fn put_all(store: &mut MemoryNodeStore, nodes: &[Vec<u8>]) -> B256 {
-    let mut staged = Staged::new();
+/// A stored object kept by two references of one staging walk is refused:
+/// the single-parent invariant collection by dead lists relies on.
+#[test]
+#[should_panic(expected = "referenced twice")]
+fn a_stored_object_kept_twice_in_one_walk_is_refused() {
+    let model: BTreeMap<[u8; 4], Vec<u8>> = (0..200u32)
+        .map(|i| (i.to_be_bytes(), vec![7; 20]))
+        .collect();
+    let (store, stored) = committed(&model);
+    let mut sink = store.staging();
+    stored.stage(&mut sink);
+    stored.stage(&mut sink);
+}
+
+/// Stores hand-built nodes, each with the locators of the others it names
+/// by hash (in the order it names them), and returns the first's reference.
+fn put_all(store: &mut MemoryNodeStore, nodes: &[Vec<u8>]) -> StoredRef {
+    let first = store.next_locator();
+    let ids: Vec<B256> = nodes.iter().map(keccak256).collect();
+    let mut staged = store.staging();
     for node in nodes {
-        staged.record(keccak256(node), node);
+        let mut named: Vec<(usize, Locator)> = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let mut reference = vec![0xa0];
+            reference.extend_from_slice(id.as_slice());
+            named.extend(
+                node.windows(33)
+                    .enumerate()
+                    .filter(|(_, window)| *window == reference.as_slice())
+                    .map(|(at, _)| (at, first + index as u64)),
+            );
+        }
+        named.sort_unstable();
+        let mut stored = Vec::new();
+        arkiv_db_trie::encode_stored(
+            node,
+            &named
+                .iter()
+                .map(|(_, locator)| *locator)
+                .collect::<Vec<_>>(),
+            &mut stored,
+        );
+        staged.record(keccak256(node), &stored);
     }
     store.commit(&staged);
-    keccak256(&nodes[0])
+    StoredRef::new(ids[0], first)
 }
 
 /// A bucket from raw parts: the shared path and `(rest, value)` entries,
@@ -1112,13 +1283,13 @@ fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     let child = bucket(&[2, 3, 4], &[(&[], &[9; 40])]);
     let extension = list(&[string(&compact(&[1], false)), hashed(&child)]);
     let root = put_all(&mut store, &[extension.clone(), child.clone()]);
-    let map = Map::<2>::from_root(root, 1).unwrap();
+    let map = Map::<2>::from_stored(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("extension child is not a branch"))
     );
     assert!(matches!(
-        walk(root, &key, &[extension, child]),
+        walk(root.id, &key, &[extension, child]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
     ));
 
@@ -1128,13 +1299,13 @@ fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     let big = bucket(&[3, 4, 5], &[(&[], &[6; 40])]);
     let root_branch = branch(&[(1, hashed(&small)), (2, hashed(&big))], 5000);
     let root = put_all(&mut store, &[root_branch.clone(), small.clone(), big]);
-    let map = Map::<2>::from_root(root, 2).unwrap();
+    let map = Map::<2>::from_stored(root, 2).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("hash-referenced node shorter than 32 bytes"))
     );
     assert!(matches!(
-        walk(root, &key, &[root_branch, small]),
+        walk(root.id, &key, &[root_branch, small]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
     ));
 
@@ -1143,30 +1314,30 @@ fn hash_valid_but_noncanonical_tries_are_inconsistent() {
     // iteration decodes the stored key and rejects its width.
     let short = bucket(&[1, 2], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&short));
-    let map = Map::<2>::from_root(root, 1).unwrap();
+    let map = Map::<2>::from_stored(root, 1).unwrap();
     assert_eq!(map.get(&key, &store, &mut Probe::new()), Ok(None));
     let items: Vec<_> = map.iter(&store).collect();
     assert!(
         matches!(items.as_slice(), [Err(TrieError::Key { .. })]),
         "{items:?}"
     );
-    assert_eq!(walk(root, &key, &[short]), Ok(None));
+    assert_eq!(walk(root.id, &key, &[short]), Ok(None));
 
     // A root bucket whose key ends inside a byte, or beyond the key bound.
     let odd = bucket(&[1, 2, 3], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&odd));
-    let map = Map::<2>::from_root(root, 1).unwrap();
+    let map = Map::<2>::from_stored(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("bucket key ends inside a byte"))
     );
     assert!(matches!(
-        walk(root, &key, &[odd]),
+        walk(root.id, &key, &[odd]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 0, .. })
     ));
     let long = bucket(&[1, 2, 3, 4, 5, 6], &[(&[], &[7])]);
     let root = put_all(&mut store, std::slice::from_ref(&long));
-    let map = Map::<2>::from_root(root, 1).unwrap();
+    let map = Map::<2>::from_stored(root, 1).unwrap();
     assert_eq!(
         map.get(&key, &store, &mut Probe::new()),
         Err(inconsistent("bucket key exceeds the key length bound"))
@@ -1199,7 +1370,13 @@ fn weights_are_checked_where_they_are_known() {
     };
     let (low, high) = (rest(1), rest(2));
     let heavy = bucket(&[], &[(&low, &[1; 64]), (&high, &[2; 64])]);
-    assert!(arkiv_db_trie::NodeBox::<Vec<u8>>::decode_stored(&keccak256(&heavy), &heavy).is_ok());
+    assert!(
+        arkiv_db_trie::NodeBox::<Vec<u8>>::decode_stored(
+            &StoredRef::new(keccak256(&heavy), 1),
+            &heavy
+        )
+        .is_ok()
+    );
     let other = bucket(&[0; 3964], &[(&[], &[3; 64])]);
     let inner = branch(&[(0, hashed(&heavy)), (1, hashed(&other))], 9000);
     let root_node = list(&[string(&compact(&[5], false)), hashed(&inner)]);
@@ -1207,7 +1384,7 @@ fn weights_are_checked_where_they_are_known() {
         &mut store,
         &[root_node.clone(), inner.clone(), heavy.clone(), other],
     );
-    let map = MerkleMap::<[u8; 1983], Vec<u8>>::from_root(root, 3).unwrap();
+    let map = MerkleMap::<[u8; 1983], Vec<u8>>::from_stored(root, 3).unwrap();
     let mut key = [0u8; 1983];
     key[0] = 0x50;
     key[1] = 0x10;
@@ -1218,7 +1395,7 @@ fn weights_are_checked_where_they_are_known() {
         })
     );
     assert!(matches!(
-        walk(root, &key, &[root_node, inner, heavy]),
+        walk(root.id, &key, &[root_node, inner, heavy]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 2, .. })
     ));
 
@@ -1237,7 +1414,7 @@ fn weights_are_checked_where_they_are_known() {
         4200,
     );
     let root = put_all(&mut store, std::slice::from_ref(&forged));
-    let map = Map::<2>::from_root(root, 3).unwrap();
+    let map = Map::<2>::from_stored(root, 3).unwrap();
     // A removal that keeps the branch over the bound rebuilds it with the
     // claimed weight less the entry: not detectable from the path.
     let removed = map.remove(&[0x01, 0x23], &store, &mut Probe::new());
@@ -1253,7 +1430,7 @@ fn weights_are_checked_where_they_are_known() {
         4108,
     );
     let root = put_all(&mut store, std::slice::from_ref(&forged));
-    let map = Map::<2>::from_root(root, 3).unwrap();
+    let map = Map::<2>::from_stored(root, 3).unwrap();
     assert_eq!(
         map.remove(&[0x01, 0x23], &store, &mut Probe::new())
             .unwrap_err(),
@@ -1264,7 +1441,7 @@ fn weights_are_checked_where_they_are_known() {
     // Two children: the collapse compares the survivor's weight.
     let forged = branch(&[(0, children[0].clone()), (1, children[1].clone())], 5000);
     let root = put_all(&mut store, std::slice::from_ref(&forged));
-    let map = Map::<2>::from_root(root, 2).unwrap();
+    let map = Map::<2>::from_stored(root, 2).unwrap();
     assert_eq!(
         map.remove(&[0x01, 0x23], &store, &mut Probe::new())
             .unwrap_err(),
@@ -1277,7 +1454,7 @@ fn weights_are_checked_where_they_are_known() {
     let parent = branch(&[(0, hashed(&heavy_child)), (1, children[2].clone())], 5000);
     let root = put_all(&mut store, &[parent.clone(), heavy_child.clone()]);
     assert!(matches!(
-        walk(root, &[0x00, 0x23], &[parent, heavy_child]),
+        walk(root.id, &[0x00, 0x23], &[parent, heavy_child]),
         Err(arkiv_db_trie::ProofError::InvalidNode { index: 1, .. })
     ));
 }
@@ -1301,8 +1478,9 @@ fn largest_node<const N: usize>(count: u32, value: usize) -> usize {
     staged
         .objects()
         .iter()
-        .filter(|(_, bytes)| bytes[0] >= 0xc0)
-        .map(|(_, bytes)| bytes.len())
+        .map(|object| object.canonical())
+        .filter(|bytes| bytes[0] >= 0xc0)
+        .map(<[u8]>::len)
         .max()
         .unwrap()
 }

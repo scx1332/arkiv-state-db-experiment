@@ -18,6 +18,7 @@ pub mod reconcile;
 pub mod recovery;
 
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -29,8 +30,12 @@ use arkiv_db_redb::{
     RedbConfig, RedbStore,
     testing::{CrashDisk, CrashMode, DiskOp},
 };
-use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, Head, ObjectId, SpaceId, Table, VersionedStore, height_key,
+use arkiv_db_storage::{
+    collect::{Collect, decode_dead_list, encode_dead_list},
+    versioned::{
+        CommitBatch, CommitOutcome, FIRST_LOCATOR, Head, Locator, ObjectId, SpaceId, Table,
+        VersionedStore, height_key,
+    },
 };
 
 /// A unique directory on a real disk, removed on drop.
@@ -134,15 +139,43 @@ pub fn block_bytes(height: u64, fork: u8, len: usize) -> Vec<u8> {
 
 /// A block-shaped batch: `objects` objects per listed space, plus a block,
 /// manifest, block-index and one inclusion record, moving the head from
-/// `parent` to `head(height, fork)`.
+/// `parent` to `head(height, fork)`; a first block, whose objects start at
+/// the first locator.
 pub fn block(
     parent: Option<Head>,
     height: u64,
     fork: u8,
     objects: &[(SpaceId, u64, usize)],
 ) -> CommitBatch {
+    block_at(FIRST_LOCATOR, parent, height, fork, objects)
+}
+
+/// [`block`] on top of `previous`, its objects after `previous`'s.
+pub fn block_after(
+    previous: &CommitBatch,
+    height: u64,
+    fork: u8,
+    objects: &[(SpaceId, u64, usize)],
+) -> CommitBatch {
+    block_at(
+        previous.next_locator(),
+        Some(previous.new_head),
+        height,
+        fork,
+        objects,
+    )
+}
+
+/// [`block`] with its objects from locator `first`.
+pub fn block_at(
+    first: Locator,
+    parent: Option<Head>,
+    height: u64,
+    fork: u8,
+    objects: &[(SpaceId, u64, usize)],
+) -> CommitBatch {
     let new = head(height, fork);
-    let mut batch = CommitBatch::new(parent, new);
+    let mut batch = CommitBatch::new(parent, new, first);
     for (space, count, len) in objects {
         let tag = match space {
             SpaceId::Catalog => 1,
@@ -150,12 +183,12 @@ pub fn block(
             SpaceId::Namespace(id) => 1_000 + id,
         };
         for n in 0..*count {
-            let (id, bytes) = object(
+            let (_, bytes) = object(
                 tag * 1_000_003 + u64::from(fork),
                 height * 100_000 + n,
                 *len,
             );
-            batch.put_object(*space, id, bytes);
+            batch.push_object(*space, bytes);
         }
     }
     batch
@@ -178,10 +211,36 @@ pub fn block(
     batch
 }
 
-/// Consecutive blocks of one chain (fork 1), each built on the one before.
-#[derive(Clone, Debug, Default)]
+/// Consecutive blocks of one chain (fork 1), each built on the one before,
+/// its objects after the one before's.
+#[derive(Clone, Debug)]
 pub struct Chain {
     head: Option<Head>,
+    next: Locator,
+    /// When collecting: each block lists the first `dead` objects of the
+    /// block before it dead, with the horizon `lag` heights below the new
+    /// head, and pushes and pops one release entry in turn.
+    collecting: Option<Collecting>,
+    previous: Vec<(SpaceId, Locator)>,
+    release: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Collecting {
+    dead: usize,
+    lag: u64,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Self {
+            head: None,
+            next: FIRST_LOCATOR,
+            collecting: None,
+            previous: Vec::new(),
+            release: 0,
+        }
+    }
 }
 
 impl Chain {
@@ -195,11 +254,146 @@ impl Chain {
         self.head.map_or(0, |head| head.height + 1)
     }
 
+    /// A chain whose blocks collect: each lists the first `dead` objects
+    /// of the block before it dead, so every block from the second on
+    /// writes a dead list, and deletes the lists `lag` or more heights
+    /// below it (at least one: the horizon is below the new head).
+    pub fn collecting(dead: usize, lag: u64) -> Self {
+        Self {
+            collecting: Some(Collecting {
+                dead,
+                lag: lag.max(1),
+            }),
+            ..Self::default()
+        }
+    }
+
     /// Builds the next block; see [`block`] for `objects`.
     pub fn next(&mut self, objects: &[(SpaceId, u64, usize)]) -> CommitBatch {
-        let batch = block(self.head, self.height(), 1, objects);
+        let height = self.height();
+        let mut batch = block_at(self.next, self.head, height, 1, objects);
+        // The first block replaces nothing (and a horizon must be below the
+        // new head): it lists nothing.
+        if let Some(Collecting { dead, lag }) = self.collecting.filter(|_| height > 0) {
+            let mut collect = Collect {
+                dead: self.previous.iter().take(dead).copied().collect(),
+                horizon: height.saturating_sub(lag),
+                delete_budget: 0,
+                ..Collect::default()
+            };
+            // Alternately push one opaque release entry and pop it.
+            if height % 2 == 1 {
+                collect.release_push.push(height.to_be_bytes().to_vec());
+            } else if height > 0 {
+                self.release += 1;
+                collect.release_pop.push(self.release);
+            }
+            batch.collect = Some(collect);
+        }
+        self.previous = batch
+            .objects
+            .iter()
+            .map(|(space, locator, _)| (*space, *locator))
+            .collect();
         self.head = Some(batch.new_head);
+        self.next = batch.next_locator();
         batch
+    }
+}
+
+/// What a store holds after committing `batches` in order: objects, dead
+/// lists (sorted as stored) and release entries, by the rules of
+/// `arkiv_db_storage::collect::apply`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Model {
+    pub objects: BTreeMap<(SpaceId, Locator), Vec<u8>>,
+    pub dead: BTreeMap<u64, Vec<(SpaceId, Locator)>>,
+    pub release: BTreeMap<u64, Vec<u8>>,
+    pub next_locator: Locator,
+}
+
+impl Model {
+    pub fn of<'a>(batches: impl IntoIterator<Item = &'a CommitBatch>) -> Self {
+        let mut model = Self {
+            next_locator: FIRST_LOCATOR,
+            ..Self::default()
+        };
+        let mut next_release = 1;
+        for batch in batches {
+            for (space, locator, bytes) in &batch.objects {
+                model.objects.insert((*space, *locator), bytes.clone());
+            }
+            model.next_locator = batch.next_locator();
+            let Some(collect) = &batch.collect else {
+                continue;
+            };
+            let height = batch.new_head.height;
+            if !collect.dead.is_empty() {
+                let list = decode_dead_list(&encode_dead_list(&collect.dead)).unwrap();
+                model.dead.insert(height, list);
+            }
+            for sequence in &collect.release_pop {
+                model
+                    .release
+                    .remove(sequence)
+                    .expect("popped entry present");
+            }
+            for entry in &collect.release_push {
+                model.release.insert(next_release, entry.clone());
+                next_release += 1;
+            }
+            let floor = collect.delete_budget + 2 * collect.dead.len() as u64;
+            let mut deleted = 0;
+            while deleted < floor {
+                let Some((&listed, _)) = model.dead.first_key_value() else {
+                    break;
+                };
+                if listed > collect.horizon {
+                    break;
+                }
+                for key in model.dead.remove(&listed).unwrap() {
+                    model.objects.remove(&key).expect("listed object present");
+                    deleted += 1;
+                }
+            }
+        }
+        model
+    }
+}
+
+/// Asserts that `store` holds exactly what committing `batches` leaves:
+/// every object, dead list and release entry (none more), the counter, and
+/// every record of the batches.
+pub fn assert_holds<'a>(
+    store: &dyn VersionedStore,
+    batches: impl IntoIterator<Item = &'a CommitBatch> + Clone,
+    context: &str,
+) {
+    let model = Model::of(batches.clone());
+    let dump = store.dump().unwrap();
+    assert_eq!(
+        dump.objects.keys().collect::<Vec<_>>(),
+        model.objects.keys().collect::<Vec<_>>(),
+        "{context}: stored objects"
+    );
+    assert!(dump.objects == model.objects, "{context}: object bytes");
+    assert_eq!(dump.dead, model.dead, "{context}: dead lists");
+    assert_eq!(dump.release, model.release, "{context}: release list");
+    assert_eq!(dump.next_locator, model.next_locator, "{context}: counter");
+    assert_eq!(
+        dump.collector.stored_objects,
+        model.objects.len() as u64,
+        "{context}: counted objects"
+    );
+    for batch in batches {
+        for (table, key, value) in &batch.records {
+            assert_eq!(
+                store.read_record(*table, key).unwrap().as_ref(),
+                Some(value),
+                "{context}: {table:?} record of block {}",
+                batch.new_head.height
+            );
+        }
     }
 }
 
@@ -211,9 +405,9 @@ pub fn commit(store: &dyn VersionedStore, batch: &CommitBatch) {
 
 /// Asserts that every object and record of `batch` is stored.
 pub fn assert_applied(store: &dyn VersionedStore, batch: &CommitBatch) {
-    for (space, id, bytes) in &batch.objects {
+    for (space, locator, bytes) in &batch.objects {
         assert_eq!(
-            store.read_object(*space, id).unwrap().as_ref(),
+            store.read_object(*space, *locator).unwrap().as_ref(),
             Some(bytes),
             "object of block {} in {space:?}",
             batch.new_head.height
@@ -232,9 +426,9 @@ pub fn assert_applied(store: &dyn VersionedStore, batch: &CommitBatch) {
 /// Asserts that no object and no record of `batch` is stored (for batches
 /// whose objects and records are all new).
 pub fn assert_absent(store: &dyn VersionedStore, batch: &CommitBatch) {
-    for (space, id, _) in &batch.objects {
+    for (space, locator, _) in &batch.objects {
         assert_eq!(
-            store.read_object(*space, id).unwrap(),
+            store.read_object(*space, *locator).unwrap(),
             None,
             "object of uncommitted block {} in {space:?}",
             batch.new_head.height

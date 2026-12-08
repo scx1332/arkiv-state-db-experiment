@@ -79,6 +79,8 @@ struct RetentionSample {
     /// stored.
     record_floor: u64,
     record_backlog: u64,
+    /// The engine's release walks, when its commits collect.
+    walks: Option<arkiv_db::durable::ReleaseWalks>,
 }
 
 #[derive(Default)]
@@ -271,6 +273,10 @@ fn sample_node(rt: &Shared) -> Option<NodeSample> {
                 pinned_handles: status.pinned_handles,
                 record_floor: h.engine.record_floor().floor,
                 record_backlog: h.engine.record_floor().backlog(),
+                walks: h
+                    .engine
+                    .collects_garbage()
+                    .then(|| h.engine.release_walks()),
             });
             sample.cache = Some(h.engine.cache_stats());
         }
@@ -406,13 +412,13 @@ impl Metrics {
             if let Some(file) = FileSize::of(&db.path) {
                 file.export(&mut families, &labels);
             }
-            if let Ok(Some(state)) = store.gc_state() {
+            if let Ok(state) = store.collector() {
                 export_gc(
                     &mut families,
                     &labels,
                     &state,
-                    store.gc_report(),
-                    store.gc_seconds(),
+                    store.collect_report(),
+                    store.collect_seconds(),
                 );
             }
             if self.table_stats {
@@ -597,6 +603,29 @@ impl NodeSample {
                 "",
                 r.horizon,
             );
+            if let Some(walks) = r.walks {
+                families.gauge(
+                    "state_gc_last_walk_replaced",
+                    "Objects of the paths the last commit replaced that its release walk \
+                     listed dead.",
+                    "",
+                    walks.last_replaced,
+                );
+                families.gauge(
+                    "state_gc_last_walk_released",
+                    "Objects of dropped subtrees (the release list) the last commit's walk \
+                     listed dead.",
+                    "",
+                    walks.last_released,
+                );
+                families.counter(
+                    "state_gc_walk_seconds_total",
+                    "Wall time of the engine's release walks in this process: finding what \
+                     each commit makes unreachable from the head.",
+                    "",
+                    walks.seconds,
+                );
+            }
             if let Some(pin) = r.lowest_pin {
                 families.gauge(
                     "state_lowest_pin_height",
@@ -742,8 +771,8 @@ fn export_store(families: &mut Families, database: &str, stats: &StoreStats) {
         ),
         (
             "db_entries_removed_total",
-            "Records and objects removed by committed batches (expiry); objects deleted \
-             by garbage collection are in state_gc_deleted_total.",
+            "Records and objects removed by committed batches: expired records, and \
+             objects collection deleted (also in state_gc_deleted_total).",
             stats.removed,
         ),
     ] {
@@ -786,71 +815,45 @@ impl Activity {
     }
 }
 
-/// The garbage-collection counters the store keeps in every commit: no
-/// walk, no read.
+/// The object and collection counters the store keeps in every commit (one
+/// metadata record): no walk. An archive's lists and deletions stay zero.
 fn export_gc(
     families: &mut Families,
     labels: &str,
-    state: &arkiv_db_storage::gc::GcState,
-    report: Option<arkiv_db_storage::gc::GcReport>,
+    state: &arkiv_db_storage::collect::CollectorState,
+    report: Option<arkiv_db_storage::collect::CollectReport>,
     seconds: f64,
 ) {
     for (name, help, value) in [
         (
-            "state_gc_suspended",
-            "1 when an invariant failed and collection stopped until a rebuild.",
-            u64::from(state.suspended),
-        ),
-        ("state_gc_epoch", "Commit epoch of the head.", state.epoch),
-        (
             "state_gc_stored_objects",
-            "Objects in the object tables, live or dead.",
+            "Objects in the object tables, live or listed dead.",
             state.stored_objects,
         ),
         (
             "state_gc_stored_bytes",
-            "Encoded bytes of the stored objects (values only).",
+            "Stored bytes of those objects (values only).",
             state.stored_bytes,
         ),
         (
             "state_gc_live_objects",
-            "Stored objects that are not dead.",
+            "Stored objects not on a dead list (subtrees waiting on the release list included).",
             state.live_objects(),
         ),
         (
-            "state_gc_live_bytes",
-            "Stored bytes not queued for deletion (pending objects included).",
-            state.live_bytes(),
-        ),
-        (
             "state_gc_dead_objects",
-            "Dead objects not yet deleted: pending release or queued.",
+            "Objects on dead lists, waiting for the horizon to pass their list.",
             state.dead_objects,
         ),
         (
-            "state_gc_pending_release",
-            "Dead objects whose references are not released yet (backlog).",
-            state.pending,
+            "state_gc_dead_lists",
+            "Dead lists not yet deleted: one per commit that listed objects.",
+            state.dead_lists,
         ),
         (
-            "state_gc_queued_objects",
-            "Released dead objects waiting for the horizon.",
-            state.queued,
-        ),
-        (
-            "state_gc_queued_bytes",
-            "Bytes of the queued dead objects.",
-            state.queued_bytes,
-        ),
-        (
-            "state_gc_shared_entries",
-            "Rows of the sparse count table (objects referenced twice or more).",
-            state.shared,
-        ),
-        (
-            "state_gc_phantom_entries",
-            "Rows counting speculative references to absent objects.",
-            state.phantoms,
+            "state_gc_release_entries",
+            "Dropped subtrees waiting for their release walk (backlog).",
+            state.release_entries,
         ),
     ] {
         families.gauge(name, help, labels, value);
@@ -858,19 +861,19 @@ fn export_gc(
     if let Some(report) = report {
         for (name, help, value) in [
             (
-                "state_gc_last_released",
-                "Dead objects released by the last commit.",
-                report.released,
+                "state_gc_last_born",
+                "Objects the last commit of this process stored.",
+                report.born,
+            ),
+            (
+                "state_gc_last_died",
+                "Objects the last commit listed dead.",
+                report.died,
             ),
             (
                 "state_gc_last_deleted",
-                "Objects deleted by the last commit.",
+                "Objects the last commit deleted.",
                 report.deleted,
-            ),
-            (
-                "state_gc_last_eligible",
-                "Deletable objects when the last commit started (deletion backlog).",
-                report.eligible,
             ),
         ] {
             families.gauge(name, help, labels, value);
@@ -879,18 +882,13 @@ fn export_gc(
     for (name, help, value) in [
         (
             "state_gc_born_total",
-            "Objects inserted since the counts were built.",
+            "Objects stored since the store was created.",
             state.born_total,
         ),
         (
             "state_gc_died_total",
-            "Objects whose count reached zero.",
+            "Objects listed dead.",
             state.died_total,
-        ),
-        (
-            "state_gc_released_total",
-            "Dead objects whose references were released.",
-            state.released_total,
         ),
         (
             "state_gc_deleted_total",
@@ -903,13 +901,14 @@ fn export_gc(
             state.deleted_bytes_total,
         ),
         (
-            "state_gc_resurrected_total",
-            "Dead objects a later commit brought back.",
-            state.resurrected_total,
+            "state_gc_absent_deletes_total",
+            "Listed objects already absent when their list was deleted: zero unless an \
+             object was listed twice.",
+            state.absent_deletes_total,
         ),
         (
             "state_gc_over_budget_total",
-            "Commits that released or deleted past their budget to shrink a backlog.",
+            "Commits that deleted past their floor to finish a dead list.",
             state.over_budget_total,
         ),
     ] {
@@ -917,9 +916,10 @@ fn export_gc(
     }
     families.counter(
         "state_gc_seconds_total",
-        "Wall time of garbage collection work inside commits in this process: reference \
-         counting, release, deletion and the GC tables; excludes storing the block's own \
-         objects and records and the durable commit (page writes, fsync).",
+        "Wall time of the store's collection work inside commits in this process: the \
+         dead list, the release list and deleting what the horizon passed; excludes \
+         storing the block's own objects and records, the durable commit (page writes, \
+         fsync) and the engine's release walk (state_gc_walk_seconds_total).",
         labels,
         seconds,
     );
@@ -1203,6 +1203,12 @@ mod tests {
                 pinned_handles: 2,
                 record_floor: 2,
                 record_backlog: 1,
+                walks: Some(arkiv_db::durable::ReleaseWalks {
+                    last_replaced: 6,
+                    last_released: 2,
+                    walks: 9,
+                    seconds: 0.25,
+                }),
             }),
             cache: Some(CacheStats {
                 hits: 5,
@@ -1241,15 +1247,16 @@ mod tests {
         assert!(!metrics.render().contains("db_file_apparent_bytes{"));
     }
 
-    /// A state file with garbage collection exports its counters at each
-    /// scrape, read from the store's cached state: no table is walked.
+    /// A collecting state file exports its counters at each scrape, read
+    /// from the store's one collector record: no table is walked.
     #[test]
     fn collecting_state_exports_gc_counters_without_reading() {
         use arkiv_db::durable::{DurableEngine, EngineGenesis, Initialization, Options, Retention};
+        use arkiv_db::{Budget, NamespaceId, NamespaceName, OwnerId, WriteOp};
         let (path, metrics) = walking_databases(false);
         let store = state(&metrics);
         let options = Options {
-            retention: Retention::Window(4),
+            retention: Retention::Window(1),
             ..Options::default()
         };
         let Initialization::Committed(mut engine) = DurableEngine::initialize(
@@ -1260,9 +1267,27 @@ mod tests {
         .unwrap() else {
             panic!("initialization commits")
         };
-        engine.enable_gc(None).unwrap();
-        for _ in 0..3 {
-            let branch = engine.begin(engine.head(), None).unwrap();
+        let owner = OwnerId::new([3; 20]);
+        for n in 0..6u8 {
+            let mut branch = engine.begin(engine.head(), None).unwrap();
+            if n == 0 {
+                let create = WriteOp::CreateNamespace {
+                    name: NamespaceName::new("metrics").unwrap(),
+                };
+                branch
+                    .try_execute(owner, create, Budget::unlimited())
+                    .unwrap()
+                    .unwrap();
+            }
+            let put = WriteOp::Put {
+                namespace: NamespaceId::from_ordinal(1).unwrap(),
+                key: b"key".to_vec(),
+                value: vec![n; 80],
+            };
+            branch
+                .try_execute(owner, put, Budget::unlimited())
+                .unwrap()
+                .unwrap();
             engine.prepare(branch.try_seal().unwrap()).unwrap();
             engine.commit().unwrap();
         }
@@ -1271,18 +1296,24 @@ mod tests {
         assert_eq!(store.probe().stats().read_bytes, reads);
         for family in [
             "rogue_one_state_gc_live_objects{database=\"state\"}",
-            "rogue_one_state_gc_pending_release{database=\"state\"}",
+            "rogue_one_state_gc_dead_objects{database=\"state\"}",
             "rogue_one_state_gc_deleted_total{database=\"state\"}",
-            "rogue_one_state_gc_last_eligible{database=\"state\"}",
+            "rogue_one_state_gc_last_died{database=\"state\"}",
             "rogue_one_state_gc_seconds_total{database=\"state\"}",
         ] {
             assert!(rendered.contains(family), "{family} missing");
         }
-        // The GC time is the collection work alone: part of the commits,
-        // never the whole of them.
+        assert!(
+            value(
+                &rendered,
+                "rogue_one_state_gc_deleted_total{database=\"state\"}"
+            ) > 0.
+        );
+        // The collection time is the store's collection work alone: part
+        // of the commits, never the whole of them.
         let commits = store.operation_timings()[3];
         assert_eq!(commits.operation, "commit");
-        let collecting = store.gc_seconds();
+        let collecting = store.collect_seconds();
         assert!(collecting > 0.0);
         assert!(collecting < commits.total_nanoseconds as f64 / 1e9);
         drop(engine);
@@ -1308,31 +1339,24 @@ mod tests {
         use arkiv_db_storage::versioned::{CommitBatch, CommitOutcome, Head, ObjectReader, Table};
         let (path, metrics) = walking_databases(false);
         let store = state(&metrics);
-        let object = |tag: u8, len: usize| {
-            let bytes = vec![tag; len];
-            (alloy_primitives::keccak256(&bytes).0, bytes)
-        };
         let head = Head {
             height: 0,
             hash: [1; 32],
         };
-        let mut batch = CommitBatch::new(None, head);
-        let (host, host_bytes) = object(1, 10);
-        batch.put_object(SpaceId::Host, host, host_bytes);
-        let (first, first_bytes) = object(2, 100);
-        batch.put_object(SpaceId::Namespace(0xabcdef), first, first_bytes);
-        let (second, second_bytes) = object(3, 1000);
-        batch.put_object(SpaceId::Namespace(0x123456), second, second_bytes);
+        let mut batch = CommitBatch::new(None, head, store.next_locator().unwrap());
+        batch.push_object(SpaceId::Host, vec![1; 10]);
+        let first = batch.push_object(SpaceId::Namespace(0xabcdef), vec![2; 100]);
+        let second = batch.push_object(SpaceId::Namespace(0x123456), vec![3; 1000]);
         batch.put_record(Table::Blocks, 0u64.to_be_bytes().to_vec(), vec![7; 40]);
         assert!(matches!(store.commit(&batch), CommitOutcome::Committed));
         store
-            .read_object(SpaceId::Namespace(0xabcdef), &first)
+            .read_object(SpaceId::Namespace(0xabcdef), first)
             .unwrap();
         store
-            .read_object(SpaceId::Namespace(0x123456), &second)
+            .read_object(SpaceId::Namespace(0x123456), second)
             .unwrap();
         store
-            .read_object(SpaceId::Namespace(0x123456), &first)
+            .read_object(SpaceId::Namespace(0x123456), first)
             .unwrap();
         store
             .read_record(Table::Blocks, &0u64.to_be_bytes())

@@ -30,10 +30,9 @@ fn root_reachable_walk_preserves_inline_edges_and_complete_keys() {
     }
     let mut store = MemoryNodeStore::new();
     let mut staged = Staged::new();
-    map.stage(&mut staged);
+    let root = map.stage(&mut staged);
     store.commit(&staged);
-    let map: MerkleMap<[u8; 2], Vec<u8>> =
-        MerkleMap::from_root(map.root_hash(), model.len() as u64).unwrap();
+    let map: MerkleMap<[u8; 2], Vec<u8>> = map.to_stored(root);
     let mut pending = vec![(vec![], map.root_hash())];
     let mut found = BTreeMap::new();
     let mut inline = 0;

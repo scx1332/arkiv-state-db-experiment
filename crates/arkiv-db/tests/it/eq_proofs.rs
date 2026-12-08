@@ -2,7 +2,7 @@
 //! No expected answer is obtained from Engine::query or the proof producer.
 use crate::trie_support::reference;
 use arkiv_db::{
-    B256, Branch, Budget, Decode, Decoder, Effect, Encoder, Engine, Executed, Limits,
+    B256, Branch, Budget, Decode, Decoder, Effect, Encoder, Engine, Executed, Limits, MapKind,
     OperationClass as Op, PriceSchedule, Row, Snapshot, StateHeader, Value, decode_exact, encode,
     proof::{
         EqCursor, EqQuery, EqRequest, ProofError, ProofLimits, SnapshotRef, VerifiedContinuation,
@@ -633,29 +633,7 @@ fn chunked_ids() -> Vec<u64> {
     ids
 }
 
-/// The objects of a hand-built map, staged under `space`.
-fn staged(
-    space: arkiv_db_storage::versioned::SpaceId,
-    map: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Vec<arkiv_db::StagedObject> {
-    reference::object_bytes(map)
-        .into_iter()
-        .map(|(id, bytes)| arkiv_db::StagedObject {
-            space,
-            map: arkiv_db::MapKind::Terms,
-            id: id.0,
-            bytes,
-        })
-        .collect()
-}
-
-/// Independently encode all four map levels and the posting directory, for
-/// `posting` (ascending ordinals; rows exist for ids 1 and 2, the page the
-/// request selects). `mutation` commits an inconsistent state under a new
-/// trusted root, to exercise semantic checks beyond detecting a changed
-/// node hash. Returns the request, the hand-built response and every object
-/// of the state. This fixture has no Engine.
-fn independent(posting: &[u64], mutation: u8) -> (EqRequest, Wire, Vec<arkiv_db::StagedObject>) {
+fn independent(posting: &[u64], mutation: u8) -> (EqRequest, Wire, arkiv_db::StagedState) {
     use arkiv_db_storage::versioned::SpaceId;
     let mut rows = BTreeMap::new();
     let mut keys = BTreeMap::new();
@@ -837,12 +815,26 @@ fn independent(posting: &[u64], mutation: u8) -> (EqRequest, Wire, Vec<arkiv_db:
         rows: witnesses,
         next,
     };
+    // The same maps, stored: each map's nested roots before the value that
+    // names them.
     let space = SpaceId::Namespace(1);
-    let mut objects = staged(SpaceId::Catalog, &catalog);
-    for map in [&keys, &rows, &term_map, &directory] {
-        objects.extend(staged(space, map));
-    }
-    (req, wire, objects)
+    let mut located = crate::support::located::Located::default();
+    let none = |_: &[u8]| Vec::new();
+    let directory_at = located.map(space, MapKind::Postings, &directory, none);
+    let terms_at = located.map(space, MapKind::Terms, &term_map, |value| {
+        if value.len() == 40 && directory_at.is_some() {
+            directory_at.into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let keys_at = located.map(space, MapKind::Keys, &keys, none);
+    let rows_at = located.map(space, MapKind::Rows, &rows, none);
+    let nested: Vec<_> = [keys_at, rows_at, terms_at].into_iter().flatten().collect();
+    let catalog_at = located.map(SpaceId::Catalog, MapKind::Catalog, &catalog, |_| {
+        nested.clone()
+    });
+    (req, wire, located.state(catalog_at, None))
 }
 
 /// [`independent`] for a direct posting of ids 1 and 2.
@@ -1052,12 +1044,13 @@ fn a_chunked_posting_is_proven_by_its_whole_directory_and_nothing_else() {
 fn unavailable_storage_is_an_error_and_memory_and_stored_proof_bytes_match() {
     let (engine, _) = fixture(9);
     let original = engine.head_snapshot();
-    let (store, reopened) = reopen(&original.state_header(), original.staged_objects());
+    let staged = original.staged_state(1);
+    let (store, reopened) = reopen(&original.state_header(), staged.clone());
     let snapshot = reopened.head_snapshot();
     let req = request(&original, Value::str("book"), 3);
     assert_eq!(eq_proof(&snapshot, &req), eq_proof(&original, &req));
-    for object in original.staged_objects() {
-        store.override_object(object.space, object.id, None);
+    for object in &staged.objects {
+        store.override_object(object.space, object.locator, None);
     }
     assert_eq!(
         snapshot

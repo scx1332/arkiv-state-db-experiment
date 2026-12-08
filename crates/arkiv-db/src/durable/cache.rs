@@ -1,14 +1,16 @@
 //! The bounded decoded-node cache, gated together with recovery and store
 //! health.
 //!
-//! Entries are decoded trie nodes keyed by `(space, map kind, object id)`.
-//! Objects are content-addressed, so an entry is valid for every snapshot,
+//! Entries are decoded trie nodes and value objects keyed by `(space, map
+//! kind, locator, object id)`. A locator names one immutable object while
+//! the store's head moves forward, so an entry is valid for every snapshot,
 //! branch and historical state that reaches it, and commits never
-//! invalidate anything. A hit is an `Arc` clone: the bytes were verified
-//! against the id and decoded once, on the miss that inserted the node. A
-//! miss hashes the bytes once: the store does it if it checks every object
-//! it returns ([`ObjectReader::verifies_object_hashes`], the redb store),
-//! otherwise the decode here does.
+//! invalidate anything. The id is part of the key, so an entry answers
+//! only a reference that names both; and every [`Context::recover`] clears
+//! the cache, because a store whose undurable commits were lost hands
+//! their locators out again for other objects. A hit is an `Arc` clone:
+//! the bytes were verified against the id and decoded once, on the miss
+//! that inserted the node; a miss hashes the canonical part once.
 //!
 //! Concurrency: a lifecycle `RwLock` lets any number of loads run at once
 //! (each holds a read guard from its health check until its insert), while
@@ -33,11 +35,9 @@ use crate::state::MapKind;
 use alloy_primitives::map::HashMap;
 use arkiv_db_storage::{
     trace,
-    versioned::{
-        Health, ObjectId, ObjectReader, SpaceId, StorageError, StorageErrorKind, VersionedStore,
-    },
+    versioned::{Health, SpaceId, StorageError, StorageErrorKind, VersionedStore},
 };
-use arkiv_db_trie::{NodeBox, NodeKind, TrieError, TrieValue};
+use arkiv_db_trie::{NodeBox, NodeKind, StoredRef, TrieError, TrieValue};
 use std::{
     any::Any,
     collections::VecDeque,
@@ -48,7 +48,7 @@ use std::{
     time::Instant,
 };
 
-type Key = (SpaceId, MapKind, [u8; 32]);
+type Key = (SpaceId, MapKind, u64, [u8; 32]);
 type Erased = Arc<dyn Any + Send + Sync>;
 /// Index slot: the queue sequence number of the key's entry.
 type IndexEntry = (Key, u64);
@@ -285,12 +285,20 @@ struct Lifecycle {
     generation: u64,
 }
 
+/// The longest stored form of an object whose canonical part has at most
+/// `max_object_bytes` bytes: the canonical part and its locators. A
+/// locator stands for a hash reference of 33 canonical bytes or more, or a
+/// nested root inside a value of 40 bytes or more, so the locators of an
+/// object take at most a quarter of its canonical bytes.
+pub(crate) const fn stored_bound(max_object_bytes: usize) -> usize {
+    max_object_bytes
+        .saturating_add(max_object_bytes / 4)
+        .saturating_add(64)
+}
+
 pub(crate) struct Context {
     pub(crate) store: Arc<dyn VersionedStore>,
-    /// The store checks `keccak256(bytes) == id` on every object it returns
-    /// ([`ObjectReader::verifies_object_hashes`]), so a miss decodes without
-    /// hashing the bytes a second time.
-    store_verifies: bool,
+    /// The longest stored form a read accepts ([`stored_bound`]).
     max_object_bytes: usize,
     lifecycle: RwLock<Lifecycle>,
     shards: Box<[Mutex<Shard>]>,
@@ -345,9 +353,8 @@ impl Context {
             })
             .collect();
         Self {
-            store_verifies: store.verifies_object_hashes(),
             store,
-            max_object_bytes,
+            max_object_bytes: stored_bound(max_object_bytes),
             lifecycle: RwLock::new(Lifecycle {
                 available: true,
                 generation: 0,
@@ -431,18 +438,19 @@ impl Context {
         stats
     }
 
-    /// Loads the committed node `id` of map `map` in `space`: a retained
+    /// Loads the committed node `at` of map `map` in `space`: a retained
     /// node, or one read, verified and decoded now and then retained.
     /// `None` if the store has no such object.
     pub(crate) fn load<V: TrieValue + Send + Sync + 'static>(
         &self,
         space: SpaceId,
         map: MapKind,
-        id: &ObjectId,
+        at: &StoredRef,
     ) -> Result<Option<Arc<NodeBox<V>>>, LoadFailure> {
         let lifecycle = self.lifecycle()?;
         self.healthy(&lifecycle)?;
-        let key = (space, map, *id);
+        let id = &at.id.0;
+        let key = (space, map, at.locator, *id);
         let shard = self.shard(id);
         let counters = &self.counters;
         let retained = self.lock(shard)?.get(&key);
@@ -466,7 +474,7 @@ impl Context {
         let started = Instant::now();
         let bytes = self
             .store
-            .read_object_bounded(space, id, self.max_object_bytes);
+            .read_object_bounded(space, at.locator, self.max_object_bytes);
         counters
             .miss_read_ns
             .fetch_add(elapsed_ns(started), Relaxed);
@@ -482,15 +490,9 @@ impl Context {
             )
             .into());
         }
-        // Verifies the hash (here or in the store); corrupt bytes are never
-        // retained.
+        // Verifies the hash; corrupt bytes are never retained.
         let started = Instant::now();
-        let node = if self.store_verifies {
-            NodeBox::<V>::decode_verified(&(*id).into(), &bytes)
-        } else {
-            NodeBox::<V>::decode_stored(&(*id).into(), &bytes)
-        }
-        .map_err(LoadFailure::Decode)?;
+        let node = NodeBox::<V>::decode_stored(at, &bytes).map_err(LoadFailure::Decode)?;
         counters.decode_ns.fetch_add(elapsed_ns(started), Relaxed);
         // The read guard is still held, so no recovery ran since the health
         // check: the node belongs to the current generation.
@@ -515,20 +517,21 @@ impl Context {
         }
     }
 
-    /// Loads the committed value object `id` of map `map` in `space`: a
+    /// Loads the committed value object `at` of map `map` in `space`: a
     /// retained value, or one read, verified and decoded now and then
     /// retained, like [`load`](Self::load). A value object and a node never
-    /// share an id (an RLP string and an RLP list), so they share the cache.
-    /// `None` if the store has no such object.
+    /// share a locator, so they share the cache. `None` if the store has no
+    /// such object.
     pub(crate) fn load_value<V: TrieValue + Send + Sync + 'static>(
         &self,
         space: SpaceId,
         map: MapKind,
-        id: &ObjectId,
+        at: &StoredRef,
     ) -> Result<Option<V>, LoadFailure> {
         let lifecycle = self.lifecycle()?;
         self.healthy(&lifecycle)?;
-        let key = (space, map, *id);
+        let id = &at.id.0;
+        let key = (space, map, at.locator, *id);
         let shard = self.shard(id);
         let counters = &self.counters;
         let retained = self.lock(shard)?.get(&key);
@@ -550,7 +553,7 @@ impl Context {
         let started = Instant::now();
         let bytes = self
             .store
-            .read_object_bounded(space, id, self.max_object_bytes);
+            .read_object_bounded(space, at.locator, self.max_object_bytes);
         counters
             .miss_read_ns
             .fetch_add(elapsed_ns(started), Relaxed);
@@ -565,15 +568,10 @@ impl Context {
             )
             .into());
         }
-        // Verifies the hash (here or in the store); corrupt bytes are never
-        // retained.
+        // Verifies the hash; corrupt bytes are never retained.
         let started = Instant::now();
-        let value = if self.store_verifies {
-            arkiv_db_trie::decode_verified_value::<V>(&(*id).into(), &bytes)
-        } else {
-            arkiv_db_trie::decode_stored_value::<V>(&(*id).into(), &bytes)
-        }
-        .map_err(LoadFailure::Decode)?;
+        let value =
+            arkiv_db_trie::decode_stored_value::<V>(at, &bytes).map_err(LoadFailure::Decode)?;
         counters.decode_ns.fetch_add(elapsed_ns(started), Relaxed);
         let charge =
             2 * std::mem::size_of::<usize>() + std::mem::size_of::<V>() + value.heap_bytes();
@@ -595,23 +593,29 @@ impl Context {
         }
     }
 
-    /// Reads the bytes of object `id` of map `map` through the same health
-    /// gate, without the cache.
+    /// Reads the stored form of object `at` of map `map` through the same
+    /// health gate, without the cache.
     pub(crate) fn read_object(
         &self,
         space: SpaceId,
         map: MapKind,
-        id: &ObjectId,
+        at: &StoredRef,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let lifecycle = self.lifecycle()?;
         self.healthy(&lifecycle)?;
         let traced = trace::start();
         let bytes = self
             .store
-            .read_object_bounded(space, id, self.max_object_bytes);
+            .read_object_bounded(space, at.locator, self.max_object_bytes);
         self.healthy(&lifecycle)?;
         if let (Some(started), Ok(Some(found))) = (traced, &bytes) {
-            trace::object_read(started, map.traced(), trace::Object::Raw, id, found.len());
+            trace::object_read(
+                started,
+                map.traced(),
+                trace::Object::Raw,
+                &at.id.0,
+                found.len(),
+            );
         }
         bytes
     }
@@ -650,27 +654,30 @@ impl Context {
 mod tests {
     use super::*;
     use arkiv_db_memory::MemoryVersionedStore;
-    use arkiv_db_storage::versioned::{CommitBatch, CommitOutcome, Head};
+    use arkiv_db_storage::versioned::{CommitBatch, CommitOutcome, Head, ObjectReader};
     use arkiv_db_trie::{MemoryOnly, MerkleMap, Probe, Staged};
 
     const SPACE: SpaceId = SpaceId::Namespace(1);
     type Node = NodeBox<Vec<u8>>;
 
-    /// Object `i`: the single leaf of a one-entry map, stored by hash.
-    fn object(i: u8) -> (ObjectId, Vec<u8>) {
+    /// Object `i`: the single leaf of a one-entry map, stored at locator
+    /// `i + 1`.
+    fn object(i: u8) -> (StoredRef, Vec<u8>) {
         let map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new()
             .insert(&[i], vec![i; 40], &MemoryOnly, &mut Probe::new())
             .unwrap()
             .0;
-        let mut staged = Staged::new();
+        let mut staged = Staged::starting_at(u64::from(i) + 1);
         map.stage(&mut staged);
         let mut objects = staged.into_objects();
         assert_eq!(objects.len(), 1);
-        let (id, bytes) = objects.pop().unwrap();
-        (id.0, bytes)
+        let object = objects.pop().unwrap();
+        (StoredRef::new(object.id, object.locator), object.stored)
     }
 
-    fn store_with(count: u8, extra: &[(SpaceId, ObjectId, Vec<u8>)]) -> Arc<MemoryVersionedStore> {
+    /// A store holding objects `0..count` at locators `1..=count`, then
+    /// `extra` at the locators after them.
+    fn store_with(count: u8, extra: &[(SpaceId, Vec<u8>)]) -> Arc<MemoryVersionedStore> {
         let store = Arc::new(MemoryVersionedStore::new());
         let mut batch = CommitBatch::new(
             None,
@@ -678,13 +685,13 @@ mod tests {
                 height: 1,
                 hash: [1; 32],
             },
+            1,
         );
         for i in 0..count {
-            let (id, bytes) = object(i);
-            batch.put_object(SPACE, id, bytes);
+            batch.push_object(SPACE, object(i).1);
         }
-        for (space, id, bytes) in extra {
-            batch.put_object(*space, *id, bytes.clone());
+        for (space, bytes) in extra {
+            batch.push_object(*space, bytes.clone());
         }
         assert!(matches!(store.commit(&batch), CommitOutcome::Committed));
         store
@@ -708,25 +715,24 @@ mod tests {
     }
 
     fn load(context: &Context, i: u8) -> Arc<Node> {
-        let (id, _) = object(i);
+        let (at, _) = object(i);
         context
-            .load::<Vec<u8>>(SPACE, MapKind::Records, &id)
+            .load::<Vec<u8>>(SPACE, MapKind::Records, &at)
             .unwrap()
             .unwrap()
     }
 
     /// The bytes one retained node is charged.
     fn charge() -> usize {
-        let (id, bytes) = object(0);
-        Node::decode_stored(&id.into(), &bytes)
-            .unwrap()
-            .retained_bytes()
+        let (at, bytes) = object(0);
+        Node::decode_stored(&at, &bytes).unwrap().retained_bytes()
     }
 
     fn present(context: &Context, i: u8) -> bool {
-        let key = (SPACE, MapKind::Records, object(i).0);
+        let at = object(i).0;
+        let key = (SPACE, MapKind::Records, at.locator, at.id.0);
         context
-            .shard(&key.2)
+            .shard(&key.3)
             .lock()
             .unwrap()
             .position(&key)
@@ -777,20 +783,21 @@ mod tests {
 
     #[test]
     fn map_kinds_and_spaces_are_separate_entries() {
-        let (id, bytes) = object(9);
-        let store = store_with(0, &[(SPACE, id, bytes.clone()), (SpaceId::Host, id, bytes)]);
+        let (at, bytes) = object(0);
+        let store = store_with(0, &[(SPACE, bytes.clone()), (SpaceId::Host, bytes)]);
+        let host_at = StoredRef::new(at.id, 2);
         let context = Context::new(store, 1024, &options(64 * 1024, 64));
         let records = context
-            .load::<Vec<u8>>(SPACE, MapKind::Records, &id)
+            .load::<Vec<u8>>(SPACE, MapKind::Records, &at)
             .unwrap()
             .unwrap();
         // Same bytes, other map kind: a separate entry decoded as its own type.
         let rows = context
-            .load::<Vec<u8>>(SPACE, MapKind::Rows, &id)
+            .load::<Vec<u8>>(SPACE, MapKind::Rows, &at)
             .unwrap()
             .unwrap();
         let host = context
-            .load::<Vec<u8>>(SpaceId::Host, MapKind::Host, &id)
+            .load::<Vec<u8>>(SpaceId::Host, MapKind::Host, &host_at)
             .unwrap()
             .unwrap();
         assert!(!Arc::ptr_eq(&records, &rows) && !Arc::ptr_eq(&records, &host));
@@ -799,12 +806,12 @@ mod tests {
         // An object absent from one space is absent, whatever another holds.
         assert!(
             context
-                .load::<Vec<u8>>(SpaceId::Namespace(2), MapKind::Records, &id)
+                .load::<Vec<u8>>(SpaceId::Namespace(2), MapKind::Records, &at)
                 .unwrap()
                 .is_none()
         );
         let rows_again = context
-            .load::<Vec<u8>>(SPACE, MapKind::Rows, &id)
+            .load::<Vec<u8>>(SPACE, MapKind::Rows, &at)
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&rows, &rows_again));
@@ -814,13 +821,13 @@ mod tests {
     #[test]
     fn a_decode_failure_is_not_retained_and_repeats() {
         // Hash-valid bytes that are no trie node.
-        let bytes = vec![0x42; 40];
-        let id = alloy_primitives::keccak256(&bytes).0;
-        let store = store_with(0, &[(SPACE, id, bytes)]);
+        let bytes = vec![0xc2, 0x42, 0x42];
+        let at = StoredRef::new(alloy_primitives::keccak256(&bytes), 1);
+        let store = store_with(0, &[(SPACE, bytes)]);
         let context = Context::new(store, 1024, &options(64 * 1024, 64));
         for _ in 0..2 {
             assert!(matches!(
-                context.load::<Vec<u8>>(SPACE, MapKind::Records, &id),
+                context.load::<Vec<u8>>(SPACE, MapKind::Records, &at),
                 Err(LoadFailure::Decode(TrieError::Malformed { .. }))
             ));
         }
@@ -830,16 +837,16 @@ mod tests {
     }
 
     #[test]
-    fn a_store_that_does_not_verify_hashes_leaves_the_check_to_the_decode() {
-        // Another object's bytes under `id`: only a hash check notices.
-        let (id, _) = object(1);
-        let (_, other) = object(2);
-        let store = store_with(0, &[(SPACE, id, other)]);
-        assert!(!store.verifies_object_hashes());
+    fn a_locator_holding_another_object_fails_on_the_hash() {
+        // Another object's bytes at the locator a reference names (a
+        // locator handed out again after a lost commit): the hash check
+        // notices, and nothing is retained.
+        let (at, _) = object(0);
+        let (_, other) = object(1);
+        let store = store_with(0, &[(SPACE, other)]);
         let context = Context::new(store, 1024, &options(64 * 1024, 64));
-        assert!(!context.store_verifies);
         assert!(matches!(
-            context.load::<Vec<u8>>(SPACE, MapKind::Records, &id),
+            context.load::<Vec<u8>>(SPACE, MapKind::Records, &at),
             Err(LoadFailure::Decode(TrieError::HashMismatch { .. }))
         ));
         assert_eq!(context.stats().entries, 0);
@@ -991,10 +998,24 @@ mod tests {
     #[test]
     fn raw_reads_bypass_the_cache() {
         let context = context(1, 1024 * 1024, 8);
-        let (id, bytes) = object(0);
+        let (at, bytes) = object(0);
         assert_eq!(
-            context.read_object(SPACE, MapKind::Records, &id).unwrap(),
+            context.read_object(SPACE, MapKind::Records, &at).unwrap(),
             Some(bytes)
+        );
+        assert_eq!(
+            context
+                .store
+                .read_object(SPACE, at.locator)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(
+                context
+                    .read_object(SPACE, MapKind::Records, &at)
+                    .unwrap()
+                    .unwrap()
+                    .len()
+            )
         );
         assert_eq!(context.stats().entries, 0);
     }

@@ -29,11 +29,16 @@
 //!
 //! A nested map is written as its root hash and entry count; `(EMPTY_ROOT_HASH,
 //! 0)` is the empty map and every other pairing of the empty root or a zero
-//! count is corrupt. The catalog's nested maps belong to the namespace's
-//! object space, not the catalog's, so [`NamespaceState`] stages nothing
-//! itself: whoever stages the catalog stages them into the namespace's space
-//! (see the engine's staging walk). A chunked posting's directory shares the
-//! namespace's space and is staged through [`TrieValue::stage_nested`].
+//! count is corrupt. The value types say which values name nested roots
+//! ([`TrieValue::nested_count`]): a [`NamespaceState`] its four maps (one
+//! locator in its value object's stored form per non-empty map, in field
+//! order) and a chunked [`Posting`] its directory (one locator in the term
+//! bucket's stored form); no other value names any. The catalog's nested
+//! maps belong to the namespace's object space, not the catalog's, so
+//! [`NamespaceState`] stages nothing itself: whoever stages the catalog
+//! stages them into the namespace's space (see the engine's staging walk).
+//! A chunked posting's directory shares the namespace's space and is staged
+//! through [`TrieValue::stage_nested`].
 //!
 //! Decoding checks everything a leaf alone can check (codec rules, name
 //! grammar, sorted unique cells, attributes indexable and within the
@@ -46,7 +51,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::posting::Posting;
 use arkiv_db_trie::{
-    CodecError, EMPTY_ROOT_HASH, MerkleMap, TrieError, TrieKey, TrieValue,
+    CodecError, EMPTY_ROOT_HASH, Locator, MerkleMap, TrieError, TrieKey, TrieValue,
     order::{decode_bytes, decode_shifted, encode_bytes, encode_shifted, encoded_bytes_max},
 };
 
@@ -519,6 +524,46 @@ impl TrieValue for NamespaceState {
         put_handle(&mut encoder, &self.typed.rows);
         put_handle(&mut encoder, &self.typed.terms);
         encoder.into_bytes()
+    }
+
+    /// One root per non-empty map.
+    fn nested_count(&self) -> usize {
+        [
+            self.records.is_empty(),
+            self.typed.keys.is_empty(),
+            self.typed.rows.is_empty(),
+            self.typed.terms.is_empty(),
+        ]
+        .into_iter()
+        .filter(|empty| !empty)
+        .count()
+    }
+
+    /// The non-empty maps take the locators in field order: records, keys,
+    /// rows, terms.
+    fn locate(&mut self, locators: &[Locator]) -> Result<(), CodecError> {
+        if locators.len() != self.nested_count() {
+            return Err(CodecError::new(
+                "namespace leaf: the wrong number of map locators",
+            ));
+        }
+        let mut next = locators.iter().copied();
+        let located = |error: TrieError| CodecError::new(error.to_string());
+        fn locate<K: TrieKey, V: TrieValue>(
+            map: &mut MerkleMap<K, V>,
+            next: &mut impl Iterator<Item = Locator>,
+        ) -> Result<(), TrieError> {
+            if !map.is_empty() {
+                let locator = next.next().expect("counted");
+                *map = map.clone().with_locator(locator)?;
+            }
+            Ok(())
+        }
+        locate(&mut self.records, &mut next).map_err(located)?;
+        locate(&mut self.typed.keys, &mut next).map_err(located)?;
+        locate(&mut self.typed.rows, &mut next).map_err(located)?;
+        locate(&mut self.typed.terms, &mut next).map_err(located)?;
+        Ok(())
     }
 
     /// The descriptor, the allocator and four handles of 40 bytes.

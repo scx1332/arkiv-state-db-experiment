@@ -116,10 +116,14 @@ host or record table, are `Corrupt`. The full text is in the rustdoc of
 ### redb layout and settings
 
 One file. Tables: `meta` (`&str` → bytes: `store/format`, `store/database_id`,
-`store/head`, and caller metadata such as genesis identity and versions),
-`blocks` and `manifests` (`u64` → bytes), `inclusions` (bytes → bytes),
-`block_index` (`[u8; 32]` → `u64`), `objects_catalog`, `objects_host`, and
-one `objects_ns_<16 hex digits>` table per namespace (`[u8; 32]` → bytes).
+`store/head`, `store/next_locator`, `store/collector`, and caller metadata
+such as genesis identity and versions), `blocks` and `manifests` (`u64` →
+bytes), `inclusions` (bytes → bytes), `block_index` (`[u8; 32]` → `u64`),
+`objects_catalog`, `objects_host`, and one `objects_ns_<16 hex digits>`
+table per namespace (`u64` locator → stored form since store format 3;
+`[u8; 32]` hash → bytes before), and `dead` and `release` (collection,
+[pruning design](pruning-design.md#physical-deletion-phase-2-dead-lists)).
+The measurements on this page were made with objects keyed by hash.
 Every commit is one `WriteTransaction` with `Durability::Immediate` and
 `set_quick_repair(true)`, including the store's initialization commit. A
 new store file is built as `<file>.init` — redb's creation and the
@@ -132,10 +136,11 @@ backend) is not crash-safe. Every read opens a fresh `ReadTransaction`, except o
 [read session](#read-sessions), which share one. The `Database` lives in a
 `RwLock<Option<Database>>` slot with an epoch; `recover()` takes the writer
 lock and the slot exclusively (waiting for reads in flight), drops the
-handle, reopens and checks the database identity. Object reads verify
-`keccak256(bytes) == id` (`alloy-primitives`), and say so
-(`ObjectReader::verifies_object_hashes`), so the engine's decoded-node cache
-does not hash them again. The redb page cache is set
+handle, reopens and checks the database identity. Since store format 3
+object reads return the stored form as stored, and every load in the
+engine checks its canonical part against the id the parent names (until
+then the store verified `keccak256(bytes) == id` and said so with
+`ObjectReader::verifies_object_hashes`, now gone). The redb page cache is set
 explicitly: 8 MiB by default (`RedbConfig::cache_size`; redb's default is
 1 GiB). No savepoint is ever created.
 
@@ -664,7 +669,8 @@ read):
 
 ### What changed
 
-- **Hash once.** `ObjectReader::verifies_object_hashes` says that a store
+- **Hash once** (until store format 3, which moved the check to the
+  loader). `ObjectReader::verifies_object_hashes` said that a store
   checks `keccak256(bytes) == id` on every object it returns (`RedbStore`:
   yes; `MemoryVersionedStore` and `FaultyStore`: no). The decoded-node cache
   then decodes with `NodeBox::decode_verified` / `decode_verified_value`,
@@ -693,23 +699,18 @@ own maintenance) reads are as before.
 **A read in a session answers what a read in a transaction of its own
 answers during the call.**
 
-1. Objects never change. Ids are content hashes; a commit refuses other
-   bytes under a stored id (`object_conflict`, in `stage_removing` and in
-   `arkiv_db_storage::gc::plan` for a commit that collects garbage), and the
-   store checks every object it returns against its id
-   (`RedbStore::object_bounded`). Any transaction that holds an object
-   returns the same bytes.
+1. Objects never change. A locator is handed out once while the head moves
+   forward (a commit's objects must continue the store's counter), and the
+   engine checks every object it loads against the id its parent names.
+   Any transaction that holds an object returns the same bytes.
 2. An object the session's transaction does not hold is read in a new
    transaction, exactly as outside a session (`fresh_object`); the session
    keeps that transaction if it holds the object. So "absent" is only ever
    answered by a transaction begun during the call.
-3. Objects are removed only by commits: garbage collection's deletions in
-   `commit_gc` (`stage_gc`, `Plan::apply_collection`) and a plain commit's
-   `remove_objects` (`stage_removing`; the history store expires block bodies
-   this way, `signed::history`; a store that collects garbage refuses them).
-   Each commit that removes objects, or a garbage collection commit that
-   planned to delete some, increments `RedbStore::removals` before the
-   commit call returns, failed ones included. A session reuses its transaction only if
+3. Objects are removed only by commits that collect: the dead lists their
+   horizon passed are deleted, objects and all (`collect::apply`). Each
+   commit that deletes objects increments `RedbStore::removals` before the
+   commit call returns. A session reuses its transaction only if
    the counter is what it was before the transaction began; otherwise it
    begins a new one. So the session's transaction is used only while every
    object it holds is still stored, apart from a removal that is concurrent
@@ -738,10 +739,10 @@ every object a pinned snapshot needs**, for the state file (`node.redb`):
    transaction, on the same thread) comes after the pin; a staging walk
    stops at stored nodes, so everything the pinned root reaches was
    committed by then.
-2. Garbage collection deletes an object only once it died (became
-   unreachable from the head) at or before the epoch of the horizon,
+2. Collection deletes an object only once the dead list it is on (written
+   by the commit in which it left the head) is at or below the horizon,
    `min(durable floor, lowest pinned height)` (`DurableEngine::gc_horizon`,
-   `arkiv_db_storage::gc`, step 4 of `plan`). A read registers its pin
+   `arkiv_db_storage::collect::apply`). A read registers its pin
    before checking the floor (`snapshot_hooked`), and the floor only rises,
    so from the pin on the horizon is at most the pinned height, and an object
    that height reaches did not die at or before it. Nothing else removes

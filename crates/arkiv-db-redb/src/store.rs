@@ -12,18 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::keccak256;
 use arkiv_db_storage::{
-    gc::{
-        self as collect, GC_STATE_KEY, GC_STORE_FORMAT, GcCommit, GcError, GcReport, GcState,
-        ObjectGraph, Seeder, gc_key,
+    collect::{
+        self, COLLECTOR_KEY, CollectReport, CollectTables, CollectorState, NEXT_LOCATOR_KEY,
     },
     session, trace,
     versioned::{
-        BackendStats, CommitBatch, CommitOutcome, DatabaseId, GcDump, Head, Health, ObjectId,
+        BackendStats, CommitBatch, CommitOutcome, DatabaseId, FIRST_LOCATOR, Head, Health, Locator,
         ObjectReader, RESERVED_META_PREFIX, Relabel, SpaceId, StatsRecorder, StorageError,
-        StorageErrorKind, StoreStats, Table, VersionedStore, Written, copy_bounded,
-        gc_write_refused, head_mismatch, object_conflict, record_conflict, relabel_mismatch,
+        StorageErrorKind, StoreDump, StoreStats, Table, VersionedStore, Written, copy_bounded,
+        head_mismatch, locator_mismatch, object_conflict, record_conflict, relabel_mismatch,
         validate_objects,
     },
 };
@@ -36,13 +34,17 @@ use redb::{
 use crate::{
     counting::{CountingBackend, IoProbe},
     error::{Fault, latches},
-    gc::{self as tables, TxnGc},
     metrics::{OperationTiming, OperationTimingSnapshot},
-    write_order::{self, Mode, Pending, SeqGc, SeqTable, SeqTxn, WriteOrder},
 };
 
-/// The version of this store's table layout, kept under `store/format`.
-pub const STORE_FORMAT_VERSION: u32 = 1;
+/// The version of this store's table layout, kept under `store/format`:
+/// objects keyed by locator, dead lists and a release list (format 3).
+/// Files of earlier formats are refused ([`check_meta`]).
+pub const STORE_FORMAT_VERSION: u32 = 3;
+
+/// The marker the measurement prototype of write order (2026-12-08, never
+/// released) left in its files; refused like the earlier formats.
+const PROTOTYPE_MARK_KEY: &str = "store/write_order";
 
 /// redb page-cache size used unless configured otherwise: 8 MiB.
 ///
@@ -63,6 +65,11 @@ const BLOCKS: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const MANIFESTS: TableDefinition<u64, &[u8]> = TableDefinition::new("manifests");
 const INCLUSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("inclusions");
 const BLOCK_INDEX: TableDefinition<&[u8; 32], u64> = TableDefinition::new("block_index");
+/// Dead lists by the height of the commit that made them
+/// ([`collect::encode_dead_list`]).
+const DEAD: TableDefinition<u64, &[u8]> = TableDefinition::new("dead");
+/// The release list: dropped subtrees later commits walk, by sequence.
+const RELEASE: TableDefinition<u64, &[u8]> = TableDefinition::new("release");
 
 /// The redb table holding the objects of `space`: `objects_catalog`,
 /// `objects_host`, or `objects_ns_` followed by the namespace id as 16
@@ -122,12 +129,12 @@ impl std::fmt::Display for TableName {
     }
 }
 
-pub(crate) fn object_table(name: &str) -> TableDefinition<'_, &'static [u8; 32], &'static [u8]> {
+pub(crate) fn object_table(name: &str) -> TableDefinition<'_, u64, &'static [u8]> {
     TableDefinition::new(name)
 }
 
 /// An object table opened for reading.
-type ObjectTable = ReadOnlyTable<&'static [u8; 32], &'static [u8]>;
+type ObjectTable = ReadOnlyTable<u64, &'static [u8]>;
 
 /// Numbers stores apart in a thread's read session.
 static INSTANCES: AtomicU64 = AtomicU64::new(0);
@@ -161,8 +168,6 @@ struct SessionTxn {
     txn: ReadTransaction,
     /// By space; `None` where the transaction has no such table.
     tables: Vec<(SpaceId, Option<ObjectTable>)>,
-    /// The same for a store in write order ([`write_order`]).
-    seq_tables: Vec<(SpaceId, Option<SeqTable>)>,
 }
 
 impl SessionTxn {
@@ -177,23 +182,6 @@ impl SessionTxn {
             }
         };
         Ok(self.tables[index].1.as_ref())
-    }
-
-    /// [`Self::table`] for a store in write order.
-    fn seq_table(&mut self, space: SpaceId) -> Result<Option<&SeqTable>, Fault> {
-        let index = match self
-            .seq_tables
-            .iter()
-            .position(|(opened, _)| *opened == space)
-        {
-            Some(index) => index,
-            None => {
-                let table = write_order::open_read(&self.txn, space)?;
-                self.seq_tables.push((space, table));
-                self.seq_tables.len() - 1
-            }
-        };
-        Ok(self.seq_tables[index].1.as_ref())
     }
 }
 
@@ -212,21 +200,31 @@ fn open_object_table(txn: &ReadTransaction, space: SpaceId) -> Result<Option<Obj
     }
 }
 
-/// Object `id` of `space` read the way a read outside a session does: in a
-/// transaction of its own.
+/// The object at `locator` in `space`, read the way a read outside a
+/// session does: in a transaction of its own.
 fn fresh_object(
     db: &Database,
     space: SpaceId,
-    id: &ObjectId,
+    locator: Locator,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, Fault> {
     trace::object_transaction();
     let txn = db.begin_read()?;
-    let Some(table) = open_object_table(&txn, space)? else {
+    object_in(&txn, space, locator, max_bytes)
+}
+
+/// The object at `locator` in `space` as `txn` holds it.
+fn object_in(
+    txn: &ReadTransaction,
+    space: SpaceId,
+    locator: Locator,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Fault> {
+    let Some(table) = open_object_table(txn, space)? else {
         return Ok(None);
     };
     Ok(table
-        .get(id)?
+        .get(locator)?
         .map(|value| copy_bounded(value.value(), max_bytes))
         .transpose()?)
 }
@@ -357,8 +355,6 @@ struct Prepared {
     /// Metadata entries read.
     meta_reads: u32,
     initialized: bool,
-    /// The GC state of a store that collects garbage.
-    gc: Option<GcState>,
 }
 
 /// Checks or creates the store metadata of an opened database ([`prepare`]).
@@ -404,26 +400,26 @@ pub struct RedbStore {
     probe: Arc<IoProbe>,
     repairs: Arc<AtomicU64>,
     last_open: Mutex<OpenReport>,
-    /// The GC state as of the last commit, open or recovery; `None` for a
-    /// store that keeps every object.
-    gc: Mutex<Option<GcState>>,
-    gc_report: Mutex<Option<GcReport>>,
-    /// Wall time of the garbage collection work inside commits (see
-    /// [`Self::gc_seconds`]).
-    gc_nanos: AtomicU64,
+    /// The figures of this handle's last collecting commit (statistics
+    /// only; nothing reads them back into a commit).
+    collect_report: Mutex<Option<CollectReport>>,
+    /// Wall time of the collection work inside commits (see
+    /// [`Self::collect_seconds`]).
+    collect_nanos: AtomicU64,
     /// This store among the stores a read session reads.
     instance: u64,
-    /// Commits that removed objects (garbage collection, history expiry),
-    /// counted when each returns, failed ones included. A read session
-    /// reuses its transaction only while this is what it was before the
-    /// transaction began ([`Self::session_object`]).
+    /// Commits that deleted objects (collection), counted when each
+    /// returns, failed ones included. A read session reuses its
+    /// transaction only while this is what it was before the transaction
+    /// began ([`Self::session_object`]).
     removals: AtomicU64,
     /// The transactions of the read sessions that read this store
     /// ([`Self::session_object`]), so that [`Self::end_sessions`] reaches
     /// them. Dead entries are pruned when a session joins.
     sessions: Mutex<Vec<Weak<Mutex<Option<SessionTxn>>>>>,
-    /// The write-order prototype ([`write_order`]), when switched on.
-    order: Option<Arc<WriteOrder>>,
+    /// Records the stored and deleted objects of every commit when
+    /// [`TRACE_ENV`] names a file (a measurement aid).
+    trace: Option<Mutex<std::io::BufWriter<File>>>,
 }
 
 impl Drop for RedbStore {
@@ -485,7 +481,6 @@ impl RedbStore {
             OpenMode::Create,
             config,
             file_name(path.as_ref()),
-            write_order::requested(),
         )
     }
 
@@ -497,30 +492,6 @@ impl RedbStore {
             OpenMode::Existing,
             config,
             file_name(path.as_ref()),
-            write_order::requested(),
-        )
-    }
-
-    /// [`Self::create`] and [`Self::open`] with the write-order prototype
-    /// ([`write_order`]) on or off, whatever `ARKIV_STATE_WRITE_ORDER` says:
-    /// for tests and measurements.
-    #[doc(hidden)]
-    pub fn open_write_order(
-        path: impl AsRef<Path>,
-        config: RedbConfig,
-        create: bool,
-        write_order: Option<Mode>,
-    ) -> Result<Self, StorageError> {
-        Self::open_with(
-            path_opener(path.as_ref().to_path_buf()),
-            if create {
-                OpenMode::Create
-            } else {
-                OpenMode::Existing
-            },
-            config,
-            file_name(path.as_ref()),
-            write_order,
         )
     }
 
@@ -551,7 +522,7 @@ impl RedbStore {
             let prepared = prepare(&db)?;
             Ok((db, prepared))
         });
-        Self::open_with(opener, OpenMode::Create, config, "backend", None)
+        Self::open_with(opener, OpenMode::Create, config, "backend")
     }
 
     /// `name` is the file name read traces give the store's backend reads.
@@ -560,15 +531,24 @@ impl RedbStore {
         mode: OpenMode,
         config: RedbConfig,
         name: &str,
-        write_order: Option<Mode>,
     ) -> Result<Self, StorageError> {
         let probe = IoProbe::named(name);
         let repairs = Arc::new(AtomicU64::new(0));
-        let (db, database_id, report, gc) =
-            open_database(&opener, mode, &config, &probe, &repairs, write_order)?;
-        let order = match write_order {
-            Some(mode) => Some(Arc::new(WriteOrder::load(&db, mode).map_err(|f| f.0)?)),
-            None => None,
+        let (db, database_id, report) = open_database(&opener, mode, &config, &probe, &repairs)?;
+        let trace = match std::env::var_os(TRACE_ENV) {
+            Some(path) if !path.is_empty() => Some(Mutex::new(std::io::BufWriter::new(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|error| {
+                        StorageError::new(
+                            StorageErrorKind::Io,
+                            format!("{TRACE_ENV}={}: {error}", path.to_string_lossy()),
+                        )
+                    })?,
+            ))),
+            _ => None,
         };
         Ok(Self {
             opener,
@@ -588,13 +568,12 @@ impl RedbStore {
             probe,
             repairs,
             last_open: Mutex::new(report),
-            gc: Mutex::new(gc),
-            gc_report: Mutex::new(None),
-            gc_nanos: AtomicU64::new(0),
+            collect_report: Mutex::new(None),
+            collect_nanos: AtomicU64::new(0),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             removals: AtomicU64::new(0),
             sessions: Mutex::new(Vec::new()),
-            order,
+            trace,
         })
     }
 
@@ -639,25 +618,43 @@ impl RedbStore {
         })
     }
 
-    /// Whether the store collects garbage.
-    fn collects(&self) -> bool {
-        lock(&self.gc).is_some()
+    /// What the object tables, the dead lists and the release list hold,
+    /// counted from table lengths and the dead lists (no object is read):
+    /// what the collector's counters must agree with. One read transaction;
+    /// cost grows with the number of tables and dead lists, not objects.
+    pub fn census(&self) -> Result<Census, StorageError> {
+        self.with_db(|db| {
+            use redb::TableHandle as _;
+            let read = db.begin_read()?;
+            let mut census = Census::default();
+            for handle in read.list_tables()? {
+                if handle.name().starts_with("objects_") {
+                    census.objects += read.open_table(object_table(handle.name()))?.len()?;
+                }
+            }
+            for entry in read.open_table(DEAD)?.iter()? {
+                let (_, list) = entry?;
+                census.dead_lists += 1;
+                census.dead_objects += collect::decode_dead_list(list.value())?.len() as u64;
+            }
+            census.release_entries = read.open_table(RELEASE)?.len()?;
+            Ok(census)
+        })
     }
 
-    /// Wall time of the garbage collection work inside commits, since the
-    /// store was opened: reading the GC state, planning (counting the new
-    /// head's references, releasing the old head's, the release cascade and
-    /// choosing what to delete) and applying the plan's deletions and GC
-    /// table changes. Failed and retried attempts count.
+    /// Wall time of the collection work inside commits, since the store was
+    /// opened: writing the dead list, the release list and deleting the
+    /// lists the horizon passed, objects and all. Failed and retried
+    /// attempts count.
     ///
-    /// It excludes what a store without garbage collection does too:
-    /// checking and storing the batch's own objects and records. It also
-    /// excludes redb's commit (writing the dirty pages and the durability
-    /// barriers), where the pages the collection dirtied are written
-    /// together with the batch's and cannot be told apart. Compare it with
-    /// the `commit` operation timing, which is the whole call.
-    pub fn gc_seconds(&self) -> f64 {
-        self.gc_nanos.load(Ordering::Relaxed) as f64 / 1e9
+    /// It excludes what a commit without collection does too: checking and
+    /// storing the batch's own objects and records. It also excludes redb's
+    /// commit (writing the dirty pages and the durability barriers), where
+    /// the pages the collection dirtied are written together with the
+    /// batch's and cannot be told apart. Compare it with the `commit`
+    /// operation timing, which is the whole call.
+    pub fn collect_seconds(&self) -> f64 {
+        self.collect_nanos.load(Ordering::Relaxed) as f64 / 1e9
     }
 
     /// Per user table: name, entries, stored key and value bytes, and the
@@ -838,7 +835,7 @@ impl RedbStore {
     fn transact(
         &self,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
     ) -> CommitOutcome {
         let _writer = lock(&self.writer);
         self.stats
@@ -846,15 +843,18 @@ impl RedbStore {
     }
 
     /// [`Self::transact`] for the per-block commits, which may share a
-    /// durable commit ([`RedbConfig::durable_every`]).
+    /// durable commit ([`RedbConfig::durable_every`]) when `shared`. The
+    /// first commit of a head (a batch without an expected head: a genesis)
+    /// is not shared: nothing before it could redo it.
     fn transact_block(
         &self,
+        shared: bool,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
     ) -> CommitOutcome {
         let _writer = lock(&self.writer);
         self.stats
-            .write(self.transact_locked(validate, apply, true))
+            .write(self.transact_locked(validate, apply, shared))
     }
 
     /// Whether this database ever made a commit that was not durable by
@@ -945,7 +945,7 @@ impl RedbStore {
         if self.undurable.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        match self.transact_locked(|| Ok(()), |_, _| Ok(Written::default()), false) {
+        match self.transact_locked(|| Ok(()), |_| Ok(Written::default()), false) {
             Ok(_) => Ok(()),
             Err(CommitOutcome::NotCommitted(error) | CommitOutcome::Indeterminate(error)) => {
                 Err(error)
@@ -974,7 +974,7 @@ impl RedbStore {
     fn transact_locked(
         &self,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
         block: bool,
     ) -> Result<Written, CommitOutcome> {
         // A latched failure answers every call, even a malformed batch.
@@ -990,7 +990,6 @@ impl RedbStore {
         let durable = !block
             || self.undurable.load(Ordering::Relaxed).saturating_add(1)
                 >= self.config.durable_every;
-        let mut pending = Pending::default();
         let staged = (|| -> Result<_, Fault> {
             if !durable {
                 self.mark_shared_durability(db)?;
@@ -1003,15 +1002,7 @@ impl RedbStore {
             })?;
             txn.set_two_phase_commit(self.config.two_phase_commit);
             txn.set_quick_repair(self.config.quick_repair);
-            let written = match &self.order {
-                Some(order) => {
-                    let mut seq = SeqTxn::new(order, &mut pending, &txn);
-                    let written = apply(&txn, Some(&mut seq))?;
-                    seq.finish()?;
-                    written
-                }
-                None => apply(&txn, None)?,
-            };
+            let written = apply(&txn)?;
             Ok((txn, written))
         })();
         let (txn, written) = match staged {
@@ -1028,9 +1019,6 @@ impl RedbStore {
                     self.undurable.store(0, Ordering::Relaxed);
                 } else {
                     self.undurable.fetch_add(1, Ordering::Relaxed);
-                }
-                if let Some(order) = &self.order {
-                    order.committed(pending);
                 }
                 Ok(written)
             }
@@ -1054,72 +1042,86 @@ impl RedbStore {
     }
 }
 
-/// Stages a write in `txn`: head check, objects, records, and the new head
-/// if there is one.
-fn stage(
-    txn: &WriteTransaction,
-    expected_head: Option<Head>,
-    objects: &[(SpaceId, ObjectId, Vec<u8>)],
-    records: &[(Table, Vec<u8>, Vec<u8>)],
-    new_head: Option<Head>,
-    seq: Option<&mut SeqTxn<'_, '_>>,
-) -> Result<Written, Fault> {
-    stage_removing(
-        txn,
-        expected_head,
-        &[],
-        &[],
-        objects,
-        records,
-        new_head,
-        seq,
-    )
-}
-
-/// [`stage`] after removing `remove_objects` and `remove_records` (history
-/// expiry), in the same transaction.
-#[allow(clippy::too_many_arguments)]
-fn stage_removing(
-    txn: &WriteTransaction,
-    expected_head: Option<Head>,
-    remove_objects: &[(SpaceId, ObjectId)],
-    remove_records: &[(Table, Vec<u8>)],
-    objects: &[(SpaceId, ObjectId, Vec<u8>)],
-    records: &[(Table, Vec<u8>, Vec<u8>)],
-    new_head: Option<Head>,
-    mut seq: Option<&mut SeqTxn<'_, '_>>,
-) -> Result<Written, Fault> {
-    if let (Some(seq), Some(head)) = (seq.as_deref_mut(), new_head) {
-        seq.set_height(head.height);
-    }
-    let mut meta = txn.open_table(META)?;
-    let current = match meta.get(HEAD_KEY)? {
+/// The head the store holds in `meta`.
+fn read_head(meta: &redb::Table<'_, &str, &[u8]>) -> Result<Option<Head>, Fault> {
+    Ok(match meta.get(HEAD_KEY)? {
         Some(guard) => Some(Head::decode(guard.value())?),
         None => None,
-    };
-    if current != expected_head {
-        return Err(head_mismatch(expected_head, current).into());
+    })
+}
+
+/// The locator counter the store holds in `meta`.
+fn read_counter<T: ReadableTable<&'static str, &'static [u8]>>(meta: &T) -> Result<Locator, Fault> {
+    let value = meta
+        .get(NEXT_LOCATOR_KEY)?
+        .ok_or_else(|| Fault::new(StorageErrorKind::Corrupt, "the locator counter is missing"))?;
+    let bytes: [u8; 8] = value
+        .value()
+        .try_into()
+        .map_err(|_| Fault::new(StorageErrorKind::Corrupt, "malformed locator counter"))?;
+    Ok(Locator::from_be_bytes(bytes))
+}
+
+/// The collector's counters the store holds in `meta`.
+fn read_collector<T: ReadableTable<&'static str, &'static [u8]>>(
+    meta: &T,
+) -> Result<CollectorState, Fault> {
+    let value = meta.get(COLLECTOR_KEY)?.ok_or_else(|| {
+        Fault::new(
+            StorageErrorKind::Corrupt,
+            "the collector's counters are missing",
+        )
+    })?;
+    Ok(CollectorState::decode(value.value())?)
+}
+
+/// Inserts `objects` at their locators, which continue the counter
+/// `first`, and advances the counter; counts them into `collector`. A
+/// locator already holding an object is damage (the counter was behind).
+fn insert_objects(
+    txn: &WriteTransaction,
+    meta: &mut redb::Table<'_, &str, &[u8]>,
+    first: Locator,
+    objects: &[(SpaceId, Locator, Vec<u8>)],
+    collector: &mut CollectorState,
+    written: &mut Written,
+) -> Result<(), Fault> {
+    let counter = read_counter(meta)?;
+    if first != counter {
+        return Err(locator_mismatch(first, counter).into());
     }
-    let mut removed = 0u64;
-    if !remove_objects.is_empty() {
-        let mut by_space: BTreeMap<SpaceId, Vec<&ObjectId>> = BTreeMap::new();
-        for (space, id) in remove_objects {
-            by_space.entry(*space).or_default().push(id);
-        }
-        for (space, ids) in by_space {
-            if let Some(seq) = seq.as_deref_mut() {
-                for id in ids {
-                    removed += u64::from(seq.remove(space, id)?);
-                }
-                continue;
+    let mut by_space: BTreeMap<SpaceId, Vec<(Locator, &[u8])>> = BTreeMap::new();
+    for (space, locator, bytes) in objects {
+        by_space
+            .entry(*space)
+            .or_default()
+            .push((*locator, bytes.as_slice()));
+    }
+    for (space, objects) in by_space {
+        let name = object_table_name(space);
+        let mut table = txn.open_table(object_table(&name))?;
+        for (locator, bytes) in objects {
+            if table.insert(locator, bytes)?.is_some() {
+                return Err(object_conflict(space, locator).into());
             }
-            let name = object_table_name(space);
-            let mut table = txn.open_table(object_table(&name))?;
-            for id in ids {
-                removed += u64::from(table.remove(id)?.is_some());
-            }
+            written.objects.push((space, bytes.len()));
+            collector.stored_objects += 1;
+            collector.stored_bytes += bytes.len() as u64;
+            collector.born_total += 1;
         }
     }
+    let next = first + objects.len() as u64;
+    meta.insert(NEXT_LOCATOR_KEY, next.to_be_bytes().as_slice())?;
+    Ok(())
+}
+
+/// Removes `remove_records`; returns how many were present.
+fn remove_records(
+    txn: &WriteTransaction,
+    meta: &mut redb::Table<'_, &str, &[u8]>,
+    remove_records: &[(Table, Vec<u8>)],
+) -> Result<u64, Fault> {
+    let mut removed = 0;
     for (table, key) in remove_records {
         // A key that cannot have the table's shape is absent by
         // construction.
@@ -1149,36 +1151,16 @@ fn stage_removing(
             },
         });
     }
+    Ok(removed)
+}
 
-    let mut by_space: BTreeMap<SpaceId, Vec<(&ObjectId, &[u8])>> = BTreeMap::new();
-    for (space, id, bytes) in objects {
-        by_space.entry(*space).or_default().push((id, bytes));
-    }
-    let mut written = Written::default();
-    for (space, objects) in by_space {
-        if let Some(seq) = seq.as_deref_mut() {
-            for (id, bytes) in objects {
-                if let Some(len) = seq.put(space, id, bytes)? {
-                    written.objects.push((space, len));
-                }
-            }
-            continue;
-        }
-        let name = object_table_name(space);
-        let mut table = txn.open_table(object_table(&name))?;
-        for (id, bytes) in objects {
-            let existing = table.get(id)?.map(|stored| stored.value() == bytes);
-            match existing {
-                Some(true) => {}
-                Some(false) => return Err(object_conflict(space, id).into()),
-                None => {
-                    table.insert(id, bytes)?;
-                    written.objects.push((space, bytes.len()));
-                }
-            }
-        }
-    }
-
+/// Inserts `records` under the insert-only rule; returns how many were new.
+fn insert_records(
+    txn: &WriteTransaction,
+    meta: &mut redb::Table<'_, &str, &[u8]>,
+    records: &[(Table, Vec<u8>, Vec<u8>)],
+) -> Result<u64, Fault> {
+    let mut written = 0;
     for table in Table::ALL {
         let mut entries = records
             .iter()
@@ -1194,7 +1176,7 @@ fn stage_removing(
                 for (key, value) in entries {
                     let name = std::str::from_utf8(key).map_err(|_| shape(table))?;
                     let existing = meta.get(name)?.map(|stored| stored.value() == value);
-                    written.records +=
+                    written +=
                         insert_only(existing, table, key, || meta.insert(name, value).map(drop))?;
                 }
             }
@@ -1207,7 +1189,7 @@ fn stage_removing(
                 for (key, value) in entries {
                     let height = u64::from_be_bytes(key.try_into().map_err(|_| shape(table))?);
                     let existing = records.get(height)?.map(|stored| stored.value() == value);
-                    written.records += insert_only(existing, table, key, || {
+                    written += insert_only(existing, table, key, || {
                         records.insert(height, value).map(drop)
                     })?;
                 }
@@ -1216,7 +1198,7 @@ fn stage_removing(
                 let mut records = txn.open_table(INCLUSIONS)?;
                 for (key, value) in entries {
                     let existing = records.get(key)?.map(|stored| stored.value() == value);
-                    written.records += insert_only(existing, table, key, || {
+                    written += insert_only(existing, table, key, || {
                         records.insert(key, value).map(drop)
                     })?;
                 }
@@ -1227,28 +1209,164 @@ fn stage_removing(
                     let hash: &[u8; 32] = key.try_into().map_err(|_| shape(table))?;
                     let height = u64::from_be_bytes(value.try_into().map_err(|_| shape(table))?);
                     let existing = records.get(hash)?.map(|stored| stored.value() == height);
-                    written.records += insert_only(existing, table, key, || {
+                    written += insert_only(existing, table, key, || {
                         records.insert(hash, height).map(drop)
                     })?;
                 }
             }
         }
     }
+    Ok(written)
+}
 
-    if let Some(head) = new_head {
-        meta.insert(HEAD_KEY, head.encode().as_slice())?;
+/// The collection tables of one write transaction ([`collect::apply`]).
+struct TxnTables<'t> {
+    txn: &'t WriteTransaction,
+    dead: redb::Table<'t, u64, &'static [u8]>,
+    release: redb::Table<'t, u64, &'static [u8]>,
+    /// The locators deleted, when the object trace records them.
+    deleted: Option<Vec<Locator>>,
+}
+
+/// A redb error as the collection's storage error.
+fn faulted(error: impl Into<Fault>) -> StorageError {
+    error.into().0
+}
+
+impl CollectTables for TxnTables<'_> {
+    fn remove_object(
+        &mut self,
+        space: SpaceId,
+        locator: Locator,
+    ) -> Result<Option<u64>, StorageError> {
+        let name = object_table_name(space);
+        let mut table = self.txn.open_table(object_table(&name)).map_err(faulted)?;
+        let removed = table
+            .remove(locator)
+            .map_err(faulted)?
+            .map(|bytes| bytes.value().len() as u64);
+        if removed.is_some()
+            && let Some(deleted) = self.deleted.as_mut()
+        {
+            deleted.push(locator);
+        }
+        Ok(removed)
     }
-    written.removed = removed;
+
+    fn first_dead_list(&mut self) -> Result<Option<(u64, Vec<u8>)>, StorageError> {
+        Ok(self
+            .dead
+            .first()
+            .map_err(faulted)?
+            .map(|(height, list)| (height.value(), list.value().to_vec())))
+    }
+
+    fn insert_dead_list(&mut self, height: u64, list: &[u8]) -> Result<(), StorageError> {
+        if self.dead.insert(height, list).map_err(faulted)?.is_some() {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                format!("a dead list of height {height} exists already"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_dead_list(&mut self, height: u64) -> Result<(), StorageError> {
+        self.dead.remove(height).map_err(faulted)?;
+        Ok(())
+    }
+
+    fn insert_release(&mut self, sequence: u64, entry: &[u8]) -> Result<(), StorageError> {
+        self.release.insert(sequence, entry).map_err(faulted)?;
+        Ok(())
+    }
+
+    fn remove_release(&mut self, sequence: u64) -> Result<bool, StorageError> {
+        Ok(self.release.remove(sequence).map_err(faulted)?.is_some())
+    }
+}
+
+/// Stages a batch in `txn`: the head check, the counter check, record
+/// removals, objects, records, collection and the new head. Returns what
+/// it wrote, for a collecting batch the collection's figures, and with
+/// `trace` the locators it deleted.
+fn stage_batch(
+    txn: &WriteTransaction,
+    batch: &CommitBatch,
+    trace: bool,
+) -> Result<(Written, Option<CollectReport>, Vec<Locator>), Fault> {
+    let mut meta = txn.open_table(META)?;
+    let current = read_head(&meta)?;
+    if current != batch.expected_head {
+        return Err(head_mismatch(batch.expected_head, current).into());
+    }
+    let mut collector = read_collector(&meta)?;
+    let mut written = Written {
+        removed: remove_records(txn, &mut meta, &batch.remove_records)?,
+        ..Written::default()
+    };
+    insert_objects(
+        txn,
+        &mut meta,
+        batch.first_locator,
+        &batch.objects,
+        &mut collector,
+        &mut written,
+    )?;
+    written.records = insert_records(txn, &mut meta, &batch.records)?;
+    let mut deleted = Vec::new();
+    let report = match &batch.collect {
+        None => None,
+        Some(collect) => {
+            let mut tables = TxnTables {
+                txn,
+                dead: txn.open_table(DEAD)?,
+                release: txn.open_table(RELEASE)?,
+                deleted: trace.then(Vec::new),
+            };
+            let report = collect::apply(
+                &mut tables,
+                &mut collector,
+                collect,
+                batch.new_head.height,
+                batch.objects.len() as u64,
+            )?;
+            deleted = tables.deleted.take().unwrap_or_default();
+            written.removed += report.deleted;
+            Some(report)
+        }
+    };
+    meta.insert(COLLECTOR_KEY, collector.encode().as_slice())?;
+    meta.insert(HEAD_KEY, batch.new_head.encode().as_slice())?;
+    Ok((written, report, deleted))
+}
+
+/// Stages headless objects: the store must have no head.
+fn stage_headless(
+    txn: &WriteTransaction,
+    first: Locator,
+    objects: &[(SpaceId, Locator, Vec<u8>)],
+) -> Result<Written, Fault> {
+    let mut meta = txn.open_table(META)?;
+    if let Some(head) = read_head(&meta)? {
+        return Err(Fault::new(
+            StorageErrorKind::Incompatible,
+            format!(
+                "object staging refused: the store is published at {}",
+                head.height
+            ),
+        ));
+    }
+    let mut collector = read_collector(&meta)?;
+    let mut written = Written::default();
+    insert_objects(txn, &mut meta, first, objects, &mut collector, &mut written)?;
+    meta.insert(COLLECTOR_KEY, collector.encode().as_slice())?;
     Ok(written)
 }
 
 /// Checks that the store holds exactly `relabel`'s head and retired records,
 /// removes them all, then stages its batch as a first commit, in `txn`.
-fn stage_relabel(
-    txn: &WriteTransaction,
-    relabel: &Relabel,
-    seq: Option<&mut SeqTxn<'_, '_>>,
-) -> Result<Written, Fault> {
+fn stage_relabel(txn: &WriteTransaction, relabel: &Relabel) -> Result<Written, Fault> {
     {
         let mut meta = txn.open_table(META)?;
         let current = match meta.get(HEAD_KEY)? {
@@ -1330,24 +1448,7 @@ fn stage_relabel(
     }
     // Every table is empty of caller records and the head is gone, so the
     // replacement stages exactly like an initial commit.
-    stage_batch(txn, &relabel.batch, seq)
-}
-
-fn stage_batch(
-    txn: &WriteTransaction,
-    batch: &CommitBatch,
-    seq: Option<&mut SeqTxn<'_, '_>>,
-) -> Result<Written, Fault> {
-    stage_removing(
-        txn,
-        batch.expected_head,
-        &batch.remove_objects,
-        &batch.remove_records,
-        &batch.objects,
-        &batch.records,
-        Some(batch.new_head),
-        seq,
-    )
+    stage_batch(txn, &relabel.batch, false).map(|(written, _, _)| written)
 }
 
 fn shape(table: Table) -> Fault {
@@ -1536,8 +1637,7 @@ fn open_database(
     config: &RedbConfig,
     probe: &Arc<IoProbe>,
     repairs: &Arc<AtomicU64>,
-    write_order: Option<Mode>,
-) -> Result<(Database, DatabaseId, OpenReport, Option<GcState>), StorageError> {
+) -> Result<(Database, DatabaseId, OpenReport), StorageError> {
     let started = Instant::now();
     let before = probe.stats();
     let repairs_before = repairs.load(Ordering::SeqCst);
@@ -1547,7 +1647,7 @@ fn open_database(
     builder.set_repair_callback(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     });
-    let check = |db: &Database| prepare(db, mode, config, write_order);
+    let check = |db: &Database| prepare(db, mode, config);
     let (db, prepared) = opener(mode, &builder, probe, &check)?;
     let report = OpenReport {
         full_repair: repairs.load(Ordering::SeqCst) > repairs_before,
@@ -1556,61 +1656,21 @@ fn open_database(
         backend: probe.stats().since(&before),
         meta_reads: prepared.meta_reads,
     };
-    Ok((db, prepared.id, report, prepared.gc))
+    Ok((db, prepared.id, report))
 }
 
 /// Reads and checks the store metadata, or initializes an empty database in
 /// one durable, quick-repair transaction.
-fn prepare(
-    db: &Database,
-    mode: OpenMode,
-    config: &RedbConfig,
-    write_order: Option<Mode>,
-) -> Result<Prepared, Fault> {
+fn prepare(db: &Database, mode: OpenMode, config: &RedbConfig) -> Result<Prepared, Fault> {
     {
         let read = db.begin_read()?;
         match read.open_table(META) {
             Ok(meta) => {
-                // These fixed-size adapter records are checked directly
-                // from guards; malformed lengths never allocate a copy.
-                let format = meta.get(FORMAT_KEY)?;
-                let id = meta.get(DATABASE_ID_KEY)?;
-                let (id, collects) = check_meta(
-                    format.as_ref().map(|value| value.value()),
-                    id.as_ref().map(|value| value.value()),
-                )?;
-                let mark = meta.get(write_order::MARK_KEY)?;
-                let found = mark
-                    .as_ref()
-                    .and_then(|value| Mode::from_mark(value.value()));
-                if found != write_order {
-                    return Err(Fault::new(
-                        StorageErrorKind::Incompatible,
-                        format!(
-                            "the store was made with {}={} and is opened with {} \
-                             (a measurement prototype)",
-                            write_order::ENV,
-                            found.map_or("<unset>", Mode::name),
-                            write_order.map_or("<unset>", Mode::name),
-                        ),
-                    ));
-                }
-                let gc = if collects {
-                    let state = meta.get(GC_STATE_KEY)?.ok_or_else(|| {
-                        Fault::new(
-                            StorageErrorKind::Corrupt,
-                            "a garbage-collecting store without its GC state",
-                        )
-                    })?;
-                    Some(GcState::decode(state.value())?)
-                } else {
-                    None
-                };
+                let id = check_store(&meta)?;
                 return Ok(Prepared {
                     id,
-                    meta_reads: 2 + u32::from(collects),
+                    meta_reads: 2,
                     initialized: false,
-                    gc,
                 });
             }
             Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -1631,40 +1691,83 @@ fn prepare(
         let mut meta = txn.open_table(META)?;
         meta.insert(FORMAT_KEY, STORE_FORMAT_VERSION.to_be_bytes().as_slice())?;
         meta.insert(DATABASE_ID_KEY, id.0.as_slice())?;
+        meta.insert(NEXT_LOCATOR_KEY, FIRST_LOCATOR.to_be_bytes().as_slice())?;
+        meta.insert(COLLECTOR_KEY, CollectorState::new().encode().as_slice())?;
         txn.open_table(BLOCKS)?;
         txn.open_table(MANIFESTS)?;
         txn.open_table(INCLUSIONS)?;
         txn.open_table(BLOCK_INDEX)?;
-        if let Some(mode) = write_order {
-            meta.insert(write_order::MARK_KEY, [mode.mark()].as_slice())?;
-        }
-        if write_order != Some(Mode::Sequence) {
-            txn.open_table(object_table(&object_table_name(SpaceId::Catalog)))?;
-            txn.open_table(object_table(&object_table_name(SpaceId::Host)))?;
-        }
+        txn.open_table(DEAD)?;
+        txn.open_table(RELEASE)?;
+        txn.open_table(object_table(&object_table_name(SpaceId::Catalog)))?;
+        txn.open_table(object_table(&object_table_name(SpaceId::Host)))?;
     }
     txn.commit()?;
     Ok(Prepared {
         id,
         meta_reads: 0,
         initialized: true,
-        gc: None,
     })
 }
 
-/// The database id, and whether the store collects garbage (format
-/// [`GC_STORE_FORMAT`]).
-fn check_meta(format: Option<&[u8]>, id: Option<&[u8]>) -> Result<(DatabaseId, bool), Fault> {
+/// Checks a store's metadata (format and identity; for a refused format,
+/// the prototype's marker, to name it) and returns its database id: two
+/// reads for a file of this format.
+fn check_store<T: ReadableTable<&'static str, &'static [u8]>>(
+    meta: &T,
+) -> Result<DatabaseId, Fault> {
+    let format = meta.get(FORMAT_KEY)?;
+    let id = meta.get(DATABASE_ID_KEY)?;
+    let current = format
+        .as_ref()
+        .is_some_and(|value| value.value() == STORE_FORMAT_VERSION.to_be_bytes());
+    let prototype = !current && meta.get(PROTOTYPE_MARK_KEY)?.is_some();
+    check_meta(
+        format.as_ref().map(|value| value.value()),
+        id.as_ref().map(|value| value.value()),
+        prototype,
+    )
+}
+
+/// The database id of a store of format [`STORE_FORMAT_VERSION`]. Every
+/// other format is refused by name, with what to do: no earlier format is
+/// read or converted (objects were keyed by hash and shared, which this
+/// format cannot express), so a chain restarts from genesis.
+fn check_meta(
+    format: Option<&[u8]>,
+    id: Option<&[u8]>,
+    prototype: bool,
+) -> Result<DatabaseId, Fault> {
     let format = format
         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
         .map(u32::from_be_bytes);
-    if format != Some(STORE_FORMAT_VERSION) && format != Some(GC_STORE_FORMAT) {
-        return Err(Fault::new(
+    let refused = |what: &str| {
+        Err(Fault::new(
             StorageErrorKind::Incompatible,
             format!(
-                "store format {format:?}, expected {STORE_FORMAT_VERSION} or {GC_STORE_FORMAT}"
+                "{what}; this build reads only store format {STORE_FORMAT_VERSION} \
+                 (objects in write order, collected by dead lists). Earlier state \
+                 files are not converted: remove the state directory and start the \
+                 node from genesis (sync again, or rebuild a prebuilt state with \
+                 this build)"
             ),
-        ));
+        ))
+    };
+    if prototype {
+        return refused("the file was made by the write-order measurement prototype");
+    }
+    match format {
+        Some(STORE_FORMAT_VERSION) => {}
+        Some(1) => return refused("the file is store format 1 (objects by hash, no collection)"),
+        Some(2) => {
+            return refused("the file is store format 2 (objects by hash, reference counts)");
+        }
+        other => {
+            return Err(Fault::new(
+                StorageErrorKind::Incompatible,
+                format!("unknown store format {other:?}, expected {STORE_FORMAT_VERSION}"),
+            ));
+        }
     }
     let id = id
         .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
@@ -1674,7 +1777,7 @@ fn check_meta(format: Option<&[u8]>, id: Option<&[u8]>) -> Result<(DatabaseId, b
                 "database id missing or malformed",
             )
         })?;
-    Ok((DatabaseId(id), format == Some(GC_STORE_FORMAT)))
+    Ok(DatabaseId(id))
 }
 
 /// The head of the store in the file at `path`, read through a read-only
@@ -1692,12 +1795,7 @@ pub fn read_only_head(path: impl AsRef<Path>) -> Result<Option<Head>, StorageErr
         let db = builder.open_read_only(path.as_ref())?;
         let txn = db.begin_read()?;
         let meta = txn.open_table(META)?;
-        let format = meta.get(FORMAT_KEY)?;
-        let id = meta.get(DATABASE_ID_KEY)?;
-        check_meta(
-            format.as_ref().map(|value| value.value()),
-            id.as_ref().map(|value| value.value()),
-        )?;
+        check_store(&meta)?;
         Ok(match meta.get(HEAD_KEY)? {
             Some(value) => Some(Head::decode(value.value())?),
             None => None,
@@ -1723,19 +1821,8 @@ impl ReadOnlyStore {
             let db = builder.open_read_only(path.as_ref())?;
             let txn = db.begin_read()?;
             let meta = txn.open_table(META)?;
-            let format = meta.get(FORMAT_KEY)?;
-            let id = meta.get(DATABASE_ID_KEY)?;
-            let (database_id, _) = check_meta(
-                format.as_ref().map(|value| value.value()),
-                id.as_ref().map(|value| value.value()),
-            )?;
-            if meta.get(write_order::MARK_KEY)?.is_some() {
-                return Err(Fault::new(
-                    StorageErrorKind::Incompatible,
-                    "a store made with the write-order prototype opens writable only",
-                ));
-            }
-            drop((format, id, meta, txn));
+            let database_id = check_store(&meta)?;
+            drop((meta, txn));
             Ok(Self { db, database_id })
         };
         Ok(open()?)
@@ -1746,34 +1833,11 @@ impl ObjectReader for ReadOnlyStore {
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        let read = || -> Result<Option<Vec<u8>>, Fault> {
-            let txn = self.db.begin_read()?;
-            let Some(table) = open_object_table(&txn, space)? else {
-                return Ok(None);
-            };
-            Ok(table
-                .get(id)?
-                .map(|value| copy_bounded(value.value(), max_bytes))
-                .transpose()?)
-        };
-        let found = read()?;
-        if found
-            .as_ref()
-            .is_some_and(|bytes| keccak256(bytes).0 != *id)
-        {
-            return Err(StorageError::new(
-                StorageErrorKind::Corrupt,
-                format!("object in {space:?} does not hash to its id"),
-            ));
-        }
-        Ok(found)
-    }
-
-    fn verifies_object_hashes(&self) -> bool {
-        true
+        let read = || object_in(&self.db.begin_read()?, space, locator, max_bytes);
+        Ok(read()?)
     }
 }
 
@@ -1822,44 +1886,112 @@ impl VersionedStore for ReadOnlyStore {
     fn stats(&self) -> StoreStats {
         StoreStats::default()
     }
+
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        let read = || read_counter(&self.db.begin_read()?.open_table(META)?);
+        Ok(read()?)
+    }
+
+    fn collector(&self) -> Result<CollectorState, StorageError> {
+        let read = || read_collector(&self.db.begin_read()?.open_table(META)?);
+        Ok(read()?)
+    }
+
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        let read = || release_in(&self.db.begin_read()?, limit);
+        Ok(read()?)
+    }
+
+    fn dump(&self) -> Result<StoreDump, StorageError> {
+        let read = || dump_in(&self.db.begin_read()?);
+        Ok(read()?)
+    }
+}
+
+/// Up to `limit` release-list entries in `txn`, lowest sequence first.
+fn release_in(txn: &ReadTransaction, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, Fault> {
+    let table = txn.open_table(RELEASE)?;
+    let mut out = Vec::new();
+    for entry in table.iter()?.take(limit) {
+        let (sequence, value) = entry?;
+        out.push((sequence.value(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
+/// Every object, dead list and release entry in `txn`.
+fn dump_in(txn: &ReadTransaction) -> Result<StoreDump, Fault> {
+    let meta = txn.open_table(META)?;
+    let mut dump = StoreDump {
+        next_locator: read_counter(&meta)?,
+        collector: read_collector(&meta)?,
+        release: release_in(txn, usize::MAX)?.into_iter().collect(),
+        ..StoreDump::default()
+    };
+    for space in object_spaces(txn)? {
+        let name = object_table_name(space);
+        let table = txn.open_table(object_table(&name))?;
+        for entry in table.iter()? {
+            let (locator, bytes) = entry?;
+            dump.objects
+                .insert((space, locator.value()), bytes.value().to_vec());
+        }
+    }
+    for entry in txn.open_table(DEAD)?.iter()? {
+        let (height, list) = entry?;
+        dump.dead
+            .insert(height.value(), collect::decode_dead_list(list.value())?);
+    }
+    Ok(dump)
+}
+
+/// The spaces whose object tables exist in `txn`.
+pub(crate) fn object_spaces(txn: &ReadTransaction) -> Result<Vec<SpaceId>, Fault> {
+    use redb::TableHandle as _;
+    let mut spaces = Vec::new();
+    for handle in txn.list_tables()? {
+        let name = handle.name();
+        let space = match name {
+            "objects_catalog" => SpaceId::Catalog,
+            "objects_host" => SpaceId::Host,
+            _ => match name.strip_prefix("objects_ns_") {
+                Some(hex) => SpaceId::Namespace(u64::from_str_radix(hex, 16).map_err(|_| {
+                    Fault::new(
+                        StorageErrorKind::Corrupt,
+                        format!("object table {name} has no namespace id"),
+                    )
+                })?),
+                None => continue,
+            },
+        };
+        spaces.push(space);
+    }
+    Ok(spaces)
 }
 
 impl RedbStore {
     /// [`ObjectReader::read_object_bounded`] without the read trace's
     /// store-read hook, which wraps it: in this thread's read session if
     /// one is open ([`Self::session_object`]), else in a transaction of its
-    /// own. Either way the bytes are checked against the id here, once.
+    /// own. The bytes are not checked here: the reader checks the canonical
+    /// part against the hash the reference names.
     #[inline(never)]
     fn object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let mut timing = self.timings[0].start();
         let in_session = session::with_state(
             |reads: &SessionReads| reads.store == self.instance,
             || self.join_session(),
-            |reads| self.session_object(&reads.slot, space, id, max_bytes),
+            |reads| self.session_object(&reads.slot, space, locator, max_bytes),
         );
         let found = match in_session {
             Some(found) => found,
-            None => match self.order.as_ref().filter(|order| order.by_sequence()) {
-                Some(order) => self.with_db(|db| {
-                    trace::object_transaction();
-                    order.read_in(&db.begin_read()?, space, id, max_bytes)
-                }),
-                None => self.with_db(|db| fresh_object(db, space, id, max_bytes)),
-            },
+            None => self.with_db(|db| fresh_object(db, space, locator, max_bytes)),
         }?;
-        if let Some(bytes) = &found
-            && keccak256(bytes).0 != *id
-        {
-            return Err(StorageError::new(
-                StorageErrorKind::Corrupt,
-                format!("object in {space:?} does not hash to its id"),
-            ));
-        }
         self.stats.object_read(space, found.as_ref().map(Vec::len));
         timing.success();
         Ok(found)
@@ -1868,19 +2000,18 @@ impl RedbStore {
     /// An object read inside a read session of this thread: from the
     /// session's transaction, begun by its first object read here.
     ///
-    /// It answers what [`fresh_object`] would answer during the call.
-    /// Objects are content-addressed and never change (a commit refuses
-    /// other bytes under a stored id), so an object the session's
-    /// transaction holds has the bytes any transaction holding it finds,
-    /// and the caller checks them against the id either way. The session's
-    /// transaction is reused only while no commit that removed objects has
-    /// returned since it began ([`Self::removals`]), so what it holds is
-    /// still stored, short of a removal concurrent with this read. An
-    /// object it does not hold (committed after it began, or absent) is
-    /// read in a new transaction exactly as outside a session; if that one
-    /// holds it, it replaces the session's. `docs/redb-experiment.md` has
-    /// the argument, and why the transaction would also hold every object
-    /// a pinned snapshot reaches without the removal check.
+    /// It answers what [`fresh_object`] would answer during the call. A
+    /// locator names one object for as long as this handle is open (the
+    /// counter only moves forward; only a lost commit, which takes a
+    /// `recover` and so ends every session first, can hand a locator out
+    /// again), so an object the session's transaction holds has the bytes
+    /// any transaction holding it finds. The session's transaction is
+    /// reused only while no commit that deleted objects has returned since
+    /// it began ([`Self::removals`]), so what it holds is still stored,
+    /// short of a deletion concurrent with this read. An object it does not
+    /// hold (committed after it began, or absent) is read in a new
+    /// transaction exactly as outside a session; if that one holds it, it
+    /// replaces the session's. `docs/redb-experiment.md` has the argument.
     ///
     /// A failure ends the session's transaction (the next read begins a new
     /// one), and the read runs under the shared slot like any other, so a
@@ -1889,12 +2020,12 @@ impl RedbStore {
         &self,
         slot: &SessionSlot,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         self.with_slot(|db, epoch| {
             let mut state = lock(slot);
-            // Read before any transaction this read begins: a removal that
+            // Read before any transaction this read begins: a deletion that
             // returns later makes the next read begin a new one.
             let removals = self.removals.load(Ordering::SeqCst);
             let read = (|| {
@@ -1908,39 +2039,11 @@ impl RedbStore {
                             removals,
                             txn: db.begin_read()?,
                             tables: Vec::new(),
-                            seq_tables: Vec::new(),
                         })
                     }
                 };
-                if let Some(order) = self.order.as_ref().filter(|order| order.by_sequence()) {
-                    let Some(seq) = order.lookup(space, id) else {
-                        return Ok(None);
-                    };
-                    if let Some(table) = open.seq_table(space)?
-                        && let Some(found) = write_order::read_table(table, seq, max_bytes)?
-                    {
-                        return Ok(Some(found));
-                    }
-                    trace::object_transaction();
-                    let txn = db.begin_read()?;
-                    let table = write_order::open_read(&txn, space)?;
-                    let found = match &table {
-                        Some(table) => write_order::read_table(table, seq, max_bytes)?,
-                        None => None,
-                    };
-                    if found.is_some() {
-                        *open = SessionTxn {
-                            epoch,
-                            removals,
-                            txn,
-                            tables: Vec::new(),
-                            seq_tables: vec![(space, table)],
-                        };
-                    }
-                    return Ok(found);
-                }
                 if let Some(table) = open.table(space)?
-                    && let Some(value) = table.get(id)?
+                    && let Some(value) = table.get(locator)?
                 {
                     return Ok(Some(copy_bounded(value.value(), max_bytes)?));
                 }
@@ -1949,7 +2052,7 @@ impl RedbStore {
                 let table = open_object_table(&txn, space)?;
                 let found = match &table {
                     Some(table) => table
-                        .get(id)?
+                        .get(locator)?
                         .map(|value| copy_bounded(value.value(), max_bytes))
                         .transpose()?,
                     None => None,
@@ -1960,7 +2063,6 @@ impl RedbStore {
                         removals,
                         txn,
                         tables: vec![(space, table)],
-                        seq_tables: Vec::new(),
                     };
                 }
                 Ok::<_, Fault>(found)
@@ -2036,21 +2138,16 @@ impl ObjectReader for RedbStore {
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let Some(started) = trace::start() else {
-            return self.object_bounded(space, id, max_bytes);
+            return self.object_bounded(space, locator, max_bytes);
         };
-        let found = self.object_bounded(space, id, max_bytes)?;
+        let found = self.object_bounded(space, locator, max_bytes)?;
         let bytes = found.as_ref().map_or(0, Vec::len);
         trace::store_read(started, trace::StoreRead::Object, bytes);
         Ok(found)
-    }
-
-    /// Every object read checks `keccak256(bytes) == id` before it answers.
-    fn verifies_object_hashes(&self) -> bool {
-        true
     }
 }
 
@@ -2092,41 +2189,55 @@ impl VersionedStore for RedbStore {
 
     fn commit(&self, batch: &CommitBatch) -> CommitOutcome {
         let mut timing = self.timings[3].start();
+        let mut report = None;
+        let mut deleted = Vec::new();
+        let tracing = self.trace.is_some();
         let outcome = self.transact_block(
-            || match self.collects() {
-                true => Err(gc_write_refused("a plain commit")),
-                false => batch.validate(),
+            batch.expected_head.is_some(),
+            || batch.validate(),
+            |txn| {
+                let started = Instant::now();
+                let staged = stage_batch(txn, batch, tracing)?;
+                if staged.1.is_some() {
+                    self.collect_nanos
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                report = staged.1;
+                deleted = staged.2;
+                Ok(staged.0)
             },
-            |txn, seq| stage_batch(txn, batch, seq),
         );
-        if !batch.remove_objects.is_empty() {
+        if report.is_some_and(|report| report.deleted > 0) {
             self.removals.fetch_add(1, Ordering::SeqCst);
         }
         if matches!(outcome, CommitOutcome::Committed) {
+            if let Some(report) = report {
+                *lock(&self.collect_report) = Some(report);
+            }
+            self.trace_commit(batch, &deleted);
             timing.success();
         }
         outcome
     }
 
-    fn stage_objects(&self, objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        self.with_db(|db| read_counter(&db.begin_read()?.open_table(META)?))
+    }
+
+    fn stage_objects(
+        &self,
+        first_locator: Locator,
+        objects: &[(SpaceId, Locator, Vec<u8>)],
+    ) -> CommitOutcome {
         self.transact(
-            || match self.collects() {
-                true => Err(gc_write_refused("object staging")),
-                false => validate_objects(objects),
-            },
-            |txn, seq| stage(txn, None, objects, &[], None, seq),
+            || validate_objects(first_locator, objects),
+            |txn| stage_headless(txn, first_locator, objects),
         )
     }
 
     fn relabel(&self, relabel: &Relabel) -> CommitOutcome {
         let mut timing = self.timings[3].start();
-        let outcome = self.transact(
-            || match self.collects() {
-                true => Err(gc_write_refused("relabelling")),
-                false => relabel.validate(),
-            },
-            |txn, seq| stage_relabel(txn, relabel, seq),
-        );
+        let outcome = self.transact(|| relabel.validate(), |txn| stage_relabel(txn, relabel));
         if matches!(outcome, CommitOutcome::Committed) {
             timing.success();
         }
@@ -2157,11 +2268,10 @@ impl VersionedStore for RedbStore {
             &self.config,
             &self.probe,
             &self.repairs,
-            self.order.as_ref().map(|order| order.mode()),
         )
-        .and_then(|(db, id, report, gc)| {
+        .and_then(|(db, id, report)| {
             if id == self.database_id {
-                Ok((db, report, gc))
+                Ok((db, report))
             } else {
                 Err(StorageError::new(
                     StorageErrorKind::Incompatible,
@@ -2173,25 +2283,14 @@ impl VersionedStore for RedbStore {
             }
         });
         match reopened {
-            Ok((db, report, gc)) => {
-                let gc = match &self.order {
-                    Some(order) => {
-                        if let Err(fault) = order.rebuild(&db) {
-                            self.set_failure(Some(fault.0.clone()));
-                            return Err(fault.0);
-                        }
-                        // The counts in memory survive a reopen of the file;
-                        // without them the next commit rebuilds them.
-                        gc
-                    }
-                    None => gc,
-                };
+            Ok((db, report)) => {
                 slot.db = Some(db);
                 slot.epoch += 1;
-                // The reopened file holds durable commits only.
+                // The reopened file holds durable commits only: its counter
+                // may be behind what this handle handed out.
                 self.undurable.store(0, Ordering::Relaxed);
                 *lock(&self.last_open) = report;
-                *lock(&self.gc) = gc;
+                *lock(&self.collect_report) = None;
                 self.set_failure(None);
             }
             Err(error) => {
@@ -2210,422 +2309,103 @@ impl VersionedStore for RedbStore {
         self.stats.snapshot(Some(self.probe.stats()))
     }
 
-    fn gc_state(&self) -> Result<Option<GcState>, StorageError> {
-        Ok(*lock(&self.gc))
+    fn collector(&self) -> Result<CollectorState, StorageError> {
+        self.with_db(|db| read_collector(&db.begin_read()?.open_table(META)?))
     }
 
-    fn commit_gc(
+    fn collect_report(&self) -> Option<CollectReport> {
+        *lock(&self.collect_report)
+    }
+
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        self.with_db(|db| release_in(&db.begin_read()?, limit))
+    }
+
+    fn dump(&self) -> Result<StoreDump, StorageError> {
+        self.with_db(|db| dump_in(&db.begin_read()?))
+    }
+}
+
+impl RedbStore {
+    /// Copies this store into a new file at `target` (which must not exist):
+    /// every record, and the objects `walk` reads from this store and hands
+    /// to the sink, head first (see [`crate::migrate`]). Offline: nothing
+    /// may commit to this store meanwhile (the copy holds its writer lock,
+    /// so `walk` must only read). A crash leaves a partial `target` and this
+    /// store untouched.
+    pub fn copy_retained(
         &self,
-        batch: &CommitBatch,
-        gc: &GcCommit,
-        graph: &dyn ObjectGraph,
-    ) -> CommitOutcome {
-        let mut timing = self.timings[3].start();
+        target: &Path,
+        head: u64,
+        meta_overrides: &[(String, Vec<u8>)],
+        walk: &mut dyn FnMut(&mut crate::CopySink<'_>) -> Result<(), StorageError>,
+    ) -> Result<crate::CopyReport, StorageError> {
+        crate::migrate::fresh_target(target)?;
         let _writer = lock(&self.writer);
-        if let Some(order) = &self.order
-            && lock(&order.gc).is_none()
-            && lock(&self.gc).is_some_and(|state| !state.suspended)
-        {
-            // A reopened store in write order: its counts were in memory.
-            // Rebuild them from the head this commit replaces, as enabling
-            // garbage collection does; what that head does not reach dies
-            // now and is deleted once the horizon passes.
-            let quick_repair = self.config.quick_repair;
-            match self.with_db(|db| {
-                enable_in_write_order(db, order, &gc.release, graph, None, quick_repair)
-            }) {
-                Ok(state) => *lock(&self.gc) = Some(state),
-                Err(error) => return self.stats.write(Err(CommitOutcome::NotCommitted(error))),
-            }
-        }
-        let invariant = std::cell::Cell::new(None::<String>);
-        let planned = std::cell::Cell::new(None::<(GcState, GcReport)>);
-        let collecting = std::cell::Cell::new(Duration::ZERO);
-        let validate = || match batch.remove_objects.is_empty() {
-            true => batch.validate(),
-            false => Err(gc_write_refused("an object removal")),
-        };
-        let mut outcome = self.transact_locked(
-            validate,
-            |txn, seq| {
-                stage_gc(
-                    txn,
-                    batch,
-                    gc,
-                    graph,
-                    &invariant,
-                    &planned,
-                    &collecting,
-                    seq,
-                )
-            },
-            true,
-        );
-        if let Some(reason) = invariant.take() {
-            // The counts are wrong: commit without collection, suspended,
-            // so production continues and an operator rebuilds them.
-            eprintln!("garbage collection suspended: {reason}");
-            outcome = self.transact_locked(
-                validate,
-                |txn, seq| {
-                    let written = stage_batch(txn, batch, seq)?;
-                    let mut state = tables::read_state(txn)?.ok_or_else(|| {
-                        Fault::new(
-                            StorageErrorKind::Incompatible,
-                            "the store does not collect garbage",
-                        )
-                    })?;
-                    state.suspended = true;
-                    tables::write_state(txn, &state)?;
-                    planned.set(Some((state, GcReport::default())));
-                    Ok(written)
-                },
-                true,
-            );
-        }
-        self.gc_nanos.fetch_add(
-            collecting.get().as_nanos().min(u128::from(u64::MAX)) as u64,
-            Ordering::Relaxed,
-        );
-        // Planned deletions, committed or not.
-        if planned.get().is_some_and(|(_, report)| report.deleted > 0) {
-            self.removals.fetch_add(1, Ordering::SeqCst);
-        }
-        if outcome.is_ok() {
-            if let Some((state, report)) = planned.take() {
-                *lock(&self.gc) = Some(state);
-                *lock(&self.gc_report) = Some(report);
-            }
-            timing.success();
-        }
-        self.stats.write(outcome)
-    }
-
-    fn gc_report(&self) -> Option<GcReport> {
-        *lock(&self.gc_report)
-    }
-
-    fn gc_enable(
-        &self,
-        roots: &[(SpaceId, ObjectId)],
-        graph: &dyn ObjectGraph,
-        spill: Option<&Path>,
-    ) -> Result<GcState, StorageError> {
-        let _writer = lock(&self.writer);
-        if let Some(order) = &self.order {
-            let state = self.with_db(|db| {
-                enable_in_write_order(db, order, roots, graph, spill, self.config.quick_repair)
-            })?;
-            *lock(&self.gc) = Some(state);
-            return Ok(state);
-        }
-        let state = self.with_db(|db| {
-            let quick_repair = self.config.quick_repair;
-            // A rebuild starts from a plain store, so an interrupted one
-            // leaves a plain store, never stale counts.
-            let previous = {
-                let mut txn = db.begin_write()?;
-                txn.set_durability(Durability::Immediate)?;
-                txn.set_quick_repair(quick_repair);
-                let previous = tables::read_state(&txn)?;
-                tables::clear(&txn)?;
-                txn.commit()?;
-                previous
-            };
-            *lock(&self.gc) = None;
-            let read = db.begin_read()?;
-            let head = {
-                let meta = read.open_table(META)?;
-                let head = meta.get(HEAD_KEY)?;
-                head.map(|value| Head::decode(value.value())).transpose()?
-            }
-            .ok_or_else(|| {
-                Fault::new(
-                    StorageErrorKind::Incompatible,
-                    "garbage collection needs a head",
-                )
-            })?;
-            let mut seeder = Seeder::new(graph, roots, spill)?;
-            for space in tables::object_spaces(&read)? {
-                let name = object_table_name(space);
-                let table = read.open_table(object_table(&name))?;
-                for entry in table.iter()? {
-                    let (id, bytes) = entry?;
-                    seeder
-                        .object(space, id.value(), bytes.value())
-                        .map_err(seed_fault)?;
-                }
-            }
-            drop(read);
-            let epoch = previous.map_or(1, |state| state.epoch + 1);
-            let mut writer = tables::SeedWriter::new(db, quick_repair);
-            let state = seeder.finish(&mut writer, epoch).map_err(seed_fault)?;
-            writer.flush()?;
-            let mut txn = db.begin_write()?;
-            txn.set_durability(Durability::Immediate)?;
-            txn.set_quick_repair(quick_repair);
-            {
-                let mut epochs = txn.open_table(tables::GC_EPOCHS)?;
-                epochs.insert(head.height, epoch)?;
-                // The other tables exist from here on even when empty.
-                txn.open_table(tables::GC_SHARED)?;
-                txn.open_table(tables::GC_DEAD)?;
-                txn.open_table(tables::GC_PHANTOM)?;
-                txn.open_table(tables::GC_QUEUE)?;
-                txn.open_table(tables::GC_RELEASE)?;
-                txn.open_table(tables::GC_EPOCH_COUNTS)?;
-            }
-            tables::write_state(&txn, &state)?;
-            txn.commit()?;
-            Ok(state)
-        })?;
-        *lock(&self.gc) = Some(state);
-        Ok(state)
-    }
-
-    fn gc_dump(&self) -> Result<Option<GcDump>, StorageError> {
-        let Some(state) = *lock(&self.gc) else {
-            return Ok(None);
-        };
-        if let Some(order) = &self.order {
-            return self.with_db(|db| {
-                let read = db.begin_read()?;
-                let mut objects = std::collections::BTreeMap::new();
-                order.for_each_object(&read, |space, id, bytes| {
-                    objects.insert(gc_key(space, id), bytes.to_vec());
-                    Ok(())
-                })?;
-                let tables = lock(&order.gc).clone().unwrap_or_default();
-                Ok(Some(GcDump {
-                    objects,
-                    tables,
-                    state,
-                }))
-            });
-        }
         self.with_db(|db| {
-            let read = db.begin_read()?;
-            let mut objects = std::collections::BTreeMap::new();
-            for space in tables::object_spaces(&read)? {
-                let name = object_table_name(space);
-                let table = read.open_table(object_table(&name))?;
-                for entry in table.iter()? {
-                    let (id, bytes) = entry?;
-                    objects.insert(gc_key(space, id.value()), bytes.value().to_vec());
-                }
-            }
-            let tables = tables::dump_tables(&read)?;
-            let state = {
-                let meta = read.open_table(META)?;
-                let found = meta.get(GC_STATE_KEY)?;
-                match found {
-                    Some(bytes) => GcState::decode(bytes.value())?,
-                    None => state,
-                }
-            };
-            Ok(Some(GcDump {
-                objects,
-                tables,
-                state,
-            }))
+            let dst = Database::create(target)?;
+            Ok(crate::migrate::copy_into(
+                db,
+                &dst,
+                head,
+                meta_overrides,
+                &mut *walk,
+            )?)
         })
     }
 }
 
-/// [`VersionedStore::gc_enable`] for a store in write order: the counts
-/// are built in memory from every object; the file records the GC state.
-fn enable_in_write_order(
-    db: &Database,
-    order: &WriteOrder,
-    roots: &[(SpaceId, ObjectId)],
-    graph: &dyn ObjectGraph,
-    spill: Option<&Path>,
-    quick_repair: bool,
-) -> Result<GcState, Fault> {
-    let read = db.begin_read()?;
-    let (head, previous) = {
-        let meta = read.open_table(META)?;
-        let head = meta.get(HEAD_KEY)?;
-        let head = head.map(|value| Head::decode(value.value())).transpose()?;
-        let previous = meta.get(GC_STATE_KEY)?;
-        let previous = previous
-            .map(|value| GcState::decode(value.value()))
-            .transpose()?;
-        (head, previous)
-    };
-    let head = head.ok_or_else(|| {
-        Fault::new(
-            StorageErrorKind::Incompatible,
-            "garbage collection needs a head",
-        )
-    })?;
-    let mut seeder = Seeder::new(graph, roots, spill)?;
-    order.for_each_object(&read, |space, id, bytes| {
-        seeder
-            .object(space, id, bytes)
-            .map_err(|error| seed_fault(error).0)
-    })?;
-    drop(read);
-    let epoch = previous.map_or(1, |state| state.epoch + 1);
-    let mut gc_tables = collect::GcTables::default();
-    let state = seeder.finish(&mut gc_tables, epoch).map_err(seed_fault)?;
-    gc_tables.epochs.insert(head.height, epoch);
-    let mut txn = db.begin_write()?;
-    txn.set_durability(Durability::Immediate)?;
-    txn.set_quick_repair(quick_repair);
-    tables::write_state(&txn, &state)?;
-    txn.commit()?;
-    *lock(&order.gc) = Some(gc_tables);
-    Ok(state)
+/// A store's object and collection tables, counted ([`RedbStore::census`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Census {
+    pub objects: u64,
+    pub dead_lists: u64,
+    pub dead_objects: u64,
+    pub release_entries: u64,
 }
 
-/// An invariant failure while seeding means the store's objects do not
-/// form the graph: damage.
-fn seed_fault(error: GcError) -> Fault {
-    match error {
-        GcError::Storage(error) => Fault(error),
-        GcError::Invariant(detail) => {
-            Fault::new(StorageErrorKind::Corrupt, format!("gc seeding: {detail}"))
-        }
+impl Census {
+    /// Whether `state`'s counters agree with what is stored.
+    pub fn agrees(&self, state: &CollectorState) -> bool {
+        (
+            self.objects,
+            self.dead_lists,
+            self.dead_objects,
+            self.release_entries,
+        ) == (
+            state.stored_objects,
+            state.dead_lists,
+            state.dead_objects,
+            state.release_entries,
+        )
     }
 }
 
-/// Stages a garbage-collecting commit in `txn`: the head check, records and
-/// head as [`stage`] does, then the planned GC changes and the new state.
-/// An invariant failure is reported through `invariant` and aborts.
-#[allow(clippy::too_many_arguments)]
-fn stage_gc(
-    txn: &WriteTransaction,
-    batch: &CommitBatch,
-    gc: &GcCommit,
-    graph: &dyn ObjectGraph,
-    invariant: &std::cell::Cell<Option<String>>,
-    planned: &std::cell::Cell<Option<(GcState, GcReport)>>,
-    collecting: &std::cell::Cell<Duration>,
-    seq: Option<&mut SeqTxn<'_, '_>>,
-) -> Result<Written, Fault> {
-    // `collecting` accumulates the time of the garbage collection work
-    // only ([`RedbStore::gc_seconds`]): the spans below that a store
-    // without collection would not run.
-    let spent = |time: Duration| collecting.set(collecting.get() + time);
-    let started = Instant::now();
-    let state = tables::read_state(txn)?.ok_or_else(|| {
-        Fault::new(
-            StorageErrorKind::Incompatible,
-            "this store does not collect garbage",
-        )
-    })?;
-    spent(started.elapsed());
-    if state.suspended {
-        let written = stage_batch(txn, batch, seq)?;
-        planned.set(Some((state, GcReport::default())));
-        return Ok(written);
-    }
-    let mut seq = seq;
-    let mut written = stage_removing(
-        txn,
-        batch.expected_head,
-        &[],
-        &batch.remove_records,
-        &[],
-        &batch.records,
-        Some(batch.new_head),
-        seq.as_deref_mut(),
-    )?;
-    if let Some(seq) = seq {
-        return stage_gc_in_write_order(
-            txn, batch, gc, graph, invariant, planned, collecting, seq, state, written,
-        );
-    }
-    let started = Instant::now();
-    let mut view = TxnGc::open(txn)?;
-    let plan = collect::plan(
-        &mut view,
-        graph,
-        &state,
-        &batch.objects,
-        gc,
-        batch.new_head.height,
-    );
-    // The planner also checks whether each of the batch's objects is
-    // already stored, as every commit must.
-    spent(started.elapsed().saturating_sub(view.matching));
-    let plan = match plan {
-        Ok(plan) => plan,
-        Err(GcError::Storage(error)) => return Err(error.into()),
-        Err(GcError::Invariant(reason)) => {
-            invariant.set(Some(reason.clone()));
-            return Err(Fault::new(StorageErrorKind::Corrupt, reason));
-        }
-    };
-    plan.apply_inserts(&mut view)?;
-    let started = Instant::now();
-    plan.apply_collection(&mut view)?;
-    drop(view);
-    tables::write_state(txn, &plan.state)?;
-    spent(started.elapsed());
-    for (space, _, bytes) in &plan.inserts {
-        written.objects.push((*space, bytes.len()));
-    }
-    planned.set(Some((plan.state, plan.report)));
-    Ok(written)
-}
+/// The environment variable naming a file the store appends its object
+/// lifetimes to, a measurement aid read by the tools in
+/// `scripts/write-order`: `I locator bytes height` for every object a
+/// commit stores and `D locator height` for every object it deletes.
+/// Unset or empty: nothing is recorded.
+pub const TRACE_ENV: &str = "ARKIV_STATE_OBJECT_TRACE";
 
-/// [`stage_gc`] for a store in write order ([`write_order`]): the plan is
-/// made against the counts in memory, its object changes go to the
-/// sequence tables, and its other changes are kept for after the commit.
-#[allow(clippy::too_many_arguments)]
-fn stage_gc_in_write_order(
-    txn: &WriteTransaction,
-    batch: &CommitBatch,
-    gc: &GcCommit,
-    graph: &dyn ObjectGraph,
-    invariant: &std::cell::Cell<Option<String>>,
-    planned: &std::cell::Cell<Option<(GcState, GcReport)>>,
-    collecting: &std::cell::Cell<Duration>,
-    seq: &mut SeqTxn<'_, '_>,
-    state: GcState,
-    mut written: Written,
-) -> Result<Written, Fault> {
-    let started = Instant::now();
-    let order = seq.order();
-    let guard = lock(&order.gc);
-    let tables = guard.as_ref().ok_or_else(|| {
-        Fault::new(
-            StorageErrorKind::Incompatible,
-            "write order: garbage collection was not enabled in this process",
-        )
-    })?;
-    let plan = {
-        let mut view = SeqGc::new(seq, tables, state.epoch + 1);
-        let plan = match collect::plan(
-            &mut view,
-            graph,
-            &state,
-            &batch.objects,
-            gc,
-            batch.new_head.height,
-        ) {
-            Ok(plan) => plan,
-            Err(GcError::Storage(error)) => return Err(error.into()),
-            Err(GcError::Invariant(reason)) => {
-                invariant.set(Some(reason.clone()));
-                return Err(Fault::new(StorageErrorKind::Corrupt, reason));
-            }
+impl RedbStore {
+    /// Appends a committed batch's stored and deleted objects to the object
+    /// trace, when one is open ([`TRACE_ENV`]).
+    fn trace_commit(&self, batch: &CommitBatch, deleted: &[Locator]) {
+        let Some(trace) = &self.trace else {
+            return;
         };
-        plan.apply_inserts(&mut view)?;
-        plan.apply_collection(&mut view)?;
-        plan
-    };
-    drop(guard);
-    seq.dead_lists(gc.horizon)?;
-    tables::write_state(txn, &plan.state)?;
-    collecting.set(collecting.get() + started.elapsed());
-    for (space, _, bytes) in &plan.inserts {
-        written.objects.push((*space, bytes.len()));
+        use std::io::Write as _;
+        let height = batch.new_head.height;
+        let mut out = lock(trace);
+        for (_, locator, bytes) in &batch.objects {
+            let _ = writeln!(out, "I {locator} {} {height}", bytes.len());
+        }
+        for locator in deleted {
+            let _ = writeln!(out, "D {locator} {height}");
+        }
+        let _ = out.flush();
     }
-    planned.set(Some((plan.state, plan.report)));
-    Ok(written)
 }
 
 #[cfg(test)]
@@ -2645,16 +2425,15 @@ mod metrics_tests {
             hash: [1; 32],
         };
         let bytes = vec![42; 1024];
-        let id = keccak256(&bytes).0;
-        let mut batch = CommitBatch::new(None, head);
-        batch.put_object(SpaceId::Host, id, bytes.clone());
+        let mut batch = CommitBatch::new(None, head, FIRST_LOCATOR);
+        let at = batch.push_object(SpaceId::Host, bytes.clone());
         assert!(matches!(store.commit(&batch), CommitOutcome::Committed));
         assert!(matches!(
             store.commit(&batch),
             CommitOutcome::NotCommitted(_)
         ));
-        assert!(store.read_object_bounded(SpaceId::Host, &id, 1).is_err());
-        assert_eq!(store.read_object(SpaceId::Host, &id).unwrap(), Some(bytes));
+        assert!(store.read_object_bounded(SpaceId::Host, at, 1).is_err());
+        assert_eq!(store.read_object(SpaceId::Host, at).unwrap(), Some(bytes));
         assert!(
             store
                 .read_record_bounded(Table::Meta, FORMAT_KEY.as_bytes(), 0)
@@ -2685,11 +2464,21 @@ mod metrics_tests {
         let before = store.probe().stats();
         let stats = store.data_stats().unwrap();
         let after = store.probe().stats();
-        assert_eq!(stats.tables, 7);
-        assert_eq!(stats.entries, 2);
+        // meta, blocks, manifests, inclusions, block_index, dead, release
+        // and the catalog's and host map's object tables.
+        assert_eq!(stats.tables, 9);
+        // Format, database id, locator counter, collector record.
+        assert_eq!(stats.entries, 4);
         assert_eq!(
             stats.stored_bytes,
-            (FORMAT_KEY.len() + 4 + DATABASE_ID_KEY.len() + 16) as u64
+            (FORMAT_KEY.len()
+                + 4
+                + DATABASE_ID_KEY.len()
+                + 16
+                + NEXT_LOCATOR_KEY.len()
+                + 8
+                + COLLECTOR_KEY.len()
+                + CollectorState::new().encode().len()) as u64
         );
         assert!(stats.metadata_bytes > 0);
         assert!(stats.leaf_pages > 0);
@@ -2729,25 +2518,25 @@ mod trace_tests {
         let store =
             RedbStore::create(dir.join("node.redb"), RedbConfig::with_cache_size(0)).unwrap();
         let bytes = vec![7; 3000];
-        let id = keccak256(&bytes).0;
         let mut batch = CommitBatch::new(
             None,
             Head {
                 height: 0,
                 hash: [1; 32],
             },
+            FIRST_LOCATOR,
         );
-        batch.put_object(SpaceId::Host, id, bytes.clone());
+        let id = batch.push_object(SpaceId::Host, bytes.clone());
         assert!(matches!(store.commit(&batch), CommitOutcome::Committed));
         let armed = trace::arm(64);
         let before = store.probe().stats().reads;
-        assert_eq!(store.read_object(SpaceId::Host, &id).unwrap(), Some(bytes));
+        assert_eq!(store.read_object(SpaceId::Host, id).unwrap(), Some(bytes));
         let format = store.read_record(Table::Meta, FORMAT_KEY.as_bytes());
         assert_eq!(format.unwrap().map(|value| value.len()), Some(4));
         let reads = store.probe().stats().reads - before;
         // Another thread's reads are not this trace's.
         std::thread::scope(|scope| {
-            scope.spawn(|| store.read_object(SpaceId::Host, &id).unwrap());
+            scope.spawn(|| store.read_object(SpaceId::Host, id).unwrap());
         });
         let traced = armed.finish();
         let counts = traced.store();

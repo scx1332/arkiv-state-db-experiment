@@ -7,7 +7,8 @@ use arkiv_db_storage::versioned::{
 };
 
 use super::{
-    assert_absent, assert_applied, block, commit, crash_store, durable_image, small_cache_config,
+    assert_absent, assert_applied, block, block_after, commit, crash_store, durable_image,
+    small_cache_config,
 };
 
 /// Whether `outcome` failed with `Full`.
@@ -64,8 +65,8 @@ pub struct Sweep {
 /// quota is lifted.
 pub fn sweep(space: Space) -> Sweep {
     let genesis = block(None, 0, 1, &[(SpaceId::Namespace(1), 50, 300)]);
-    let candidate = block(
-        Some(genesis.new_head),
+    let candidate = block_after(
+        &genesis,
         1,
         1,
         &[

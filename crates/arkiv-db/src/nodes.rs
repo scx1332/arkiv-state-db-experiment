@@ -11,8 +11,9 @@
 //! gated store context with its bounded decoded-node cache, which also
 //! retains decoded value objects. A [`Loader`] is
 //! one map's view of it: the object space the map's nodes live in and the
-//! kind of map, which together with the object id key the cache, since the
-//! maps of a namespace share its space and decode to different node types.
+//! kind of map, which together with the object's locator and id key the
+//! cache, since the maps of a namespace share its space and decode to
+//! different node types.
 //!
 //! [`Fault`] is how internal operations stop: a deterministic
 //! [`Rejection`], which is metered and recorded in a receipt, or a
@@ -23,7 +24,7 @@
 use std::{fmt, sync::Arc};
 
 use arkiv_db_storage::versioned::{ObjectReader, SpaceId, StorageError, StorageErrorKind};
-use arkiv_db_trie::{MemoryOnly, NodeBox, NodeLoader, ObjectId, TrieError, TrieValue};
+use arkiv_db_trie::{MemoryOnly, NodeBox, NodeLoader, StoredRef, TrieError, TrieValue};
 
 use crate::{
     durable::cache::{Context, LoadFailure},
@@ -106,6 +107,15 @@ impl Nodes {
         }
     }
 
+    /// The loader of map `map` in `space`.
+    pub(crate) const fn loader(&self, space: SpaceId, map: MapKind) -> Loader<'_> {
+        Loader {
+            nodes: self,
+            space,
+            map,
+        }
+    }
+
     /// The loaders of one namespace's maps, which share its object space.
     pub(crate) fn namespace(&self, namespace: NamespaceId) -> NamespaceLoaders<'_> {
         let space = SpaceId::Namespace(namespace.ordinal());
@@ -134,10 +144,13 @@ pub(crate) struct Loader<'n> {
 }
 
 impl Loader<'_> {
-    fn failure(&self, kind: StorageErrorKind, id: &ObjectId, what: &str) -> LoadError {
+    fn failure(&self, kind: StorageErrorKind, at: &StoredRef, what: &str) -> LoadError {
         LoadError(StorageError::new(
             kind,
-            format!("{:?} node {id} in {:?}: {what}", self.map, self.space),
+            format!(
+                "{:?} node {} at locator {} in {:?}: {what}",
+                self.map, at.id, at.locator, self.space
+            ),
         ))
     }
 }
@@ -145,60 +158,62 @@ impl Loader<'_> {
 impl<V: TrieValue + Send + Sync + 'static> NodeLoader<V> for Loader<'_> {
     type Error = LoadError;
 
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, LoadError> {
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, LoadError> {
         match &self.nodes.source {
-            Source::Memory => NodeLoader::<V>::read(&MemoryOnly, id).map_err(LoadError::from),
-            Source::Reader(reader) => reader.read_object(self.space, &id.0).map_err(LoadError),
+            Source::Memory => NodeLoader::<V>::read(&MemoryOnly, at).map_err(LoadError::from),
+            Source::Reader(reader) => reader
+                .read_object(self.space, at.locator)
+                .map_err(LoadError),
             Source::Durable(context) => context
-                .read_object(self.space, self.map, &id.0)
+                .read_object(self.space, self.map, at)
                 .map_err(LoadError),
         }
     }
 
     /// Reads, verifies and decodes a node (or takes it from the durable
     /// cache), naming the map and space in any failure: an absent node is
-    /// `Missing`, bytes that do not hash to the id or do not decode are
-    /// `Corrupt`.
-    fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<V>>, LoadError> {
+    /// `Missing`, bytes whose canonical part does not hash to the id or
+    /// that do not decode are `Corrupt`.
+    fn load(&self, at: &StoredRef) -> Result<Arc<NodeBox<V>>, LoadError> {
         let corrupt =
-            |error: TrieError| self.failure(StorageErrorKind::Corrupt, id, &error.to_string());
+            |error: TrieError| self.failure(StorageErrorKind::Corrupt, at, &error.to_string());
         let node =
             match &self.nodes.source {
-                Source::Durable(context) => context
-                    .load::<V>(self.space, self.map, &id.0)
-                    .map_err(|failure| match failure {
+                Source::Durable(context) => context.load::<V>(self.space, self.map, at).map_err(
+                    |failure| match failure {
                         LoadFailure::Storage(error) => LoadError(error),
                         LoadFailure::Decode(error) => corrupt(error),
-                    })?,
-                Source::Memory | Source::Reader(_) => match NodeLoader::<V>::read(self, id)? {
-                    Some(bytes) => Some(NodeBox::decode_stored(id, &bytes).map_err(corrupt)?),
+                    },
+                )?,
+                Source::Memory | Source::Reader(_) => match NodeLoader::<V>::read(self, at)? {
+                    Some(bytes) => Some(NodeBox::decode_stored(at, &bytes).map_err(corrupt)?),
                     None => None,
                 },
             };
-        node.ok_or_else(|| self.failure(StorageErrorKind::Missing, id, "referenced but absent"))
+        node.ok_or_else(|| self.failure(StorageErrorKind::Missing, at, "referenced but absent"))
     }
 
     /// Reads, verifies and decodes a value object (or takes it from the
     /// durable cache), naming the map and space in any failure, as
     /// [`load`](Self::load) does for nodes.
-    fn load_value(&self, id: &ObjectId) -> Result<V, LoadError> {
+    fn load_value(&self, at: &StoredRef) -> Result<V, LoadError> {
         let corrupt =
-            |error: TrieError| self.failure(StorageErrorKind::Corrupt, id, &error.to_string());
+            |error: TrieError| self.failure(StorageErrorKind::Corrupt, at, &error.to_string());
         let value = match &self.nodes.source {
-            Source::Durable(context) => context
-                .load_value::<V>(self.space, self.map, &id.0)
-                .map_err(|failure| match failure {
+            Source::Durable(context) => context.load_value::<V>(self.space, self.map, at).map_err(
+                |failure| match failure {
                     LoadFailure::Storage(error) => LoadError(error),
                     LoadFailure::Decode(error) => corrupt(error),
-                })?,
-            Source::Memory | Source::Reader(_) => match NodeLoader::<V>::read(self, id)? {
+                },
+            )?,
+            Source::Memory | Source::Reader(_) => match NodeLoader::<V>::read(self, at)? {
                 Some(bytes) => {
-                    Some(arkiv_db_trie::decode_stored_value(id, &bytes).map_err(corrupt)?)
+                    Some(arkiv_db_trie::decode_stored_value(at, &bytes).map_err(corrupt)?)
                 }
                 None => None,
             },
         };
-        value.ok_or_else(|| self.failure(StorageErrorKind::Missing, id, "referenced but absent"))
+        value.ok_or_else(|| self.failure(StorageErrorKind::Missing, at, "referenced but absent"))
     }
 }
 

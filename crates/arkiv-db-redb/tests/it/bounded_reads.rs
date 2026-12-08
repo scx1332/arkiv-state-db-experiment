@@ -22,7 +22,7 @@ fn bounded_reads_obey_real_backend_failure_and_recovery() {
 
     disk.fail(DiskOp::Read, 0, io::ErrorKind::Other);
     let error = store
-        .read_object_bounded(space, &id, bytes.len())
+        .read_object_bounded(space, id, bytes.len())
         .unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Io);
     assert_eq!(store.health(), Health::Failed(error.clone()));
@@ -34,20 +34,22 @@ fn bounded_reads_obey_real_backend_failure_and_recovery() {
     );
     assert_eq!(
         store
-            .read_object_bounded(SpaceId::Namespace(99), &id, 0)
+            .read_object_bounded(SpaceId::Namespace(99), id, 0)
             .unwrap_err(),
         error
     );
     assert_eq!(store.recover().unwrap(), Some(batch.new_head));
     assert_eq!(
-        store.load_object_bounded(space, &id, bytes.len()).unwrap(),
+        store.load_object_bounded(space, id, bytes.len()).unwrap(),
         bytes
     );
     assert_eq!(store.health(), Health::Available);
 }
 
+/// The store returns a damaged object as stored (it does not know ids; the
+/// reader's hash check refuses it), within the bound, without latching.
 #[test]
-fn bounded_object_read_still_checks_integrity() {
+fn bounded_object_read_returns_damaged_bytes_as_stored() {
     let disk = CrashDisk::new();
     let store = crash_store(&disk, RedbConfig::with_cache_size(0));
     let batch = block(None, 0, 1, &[(SpaceId::Namespace(1), 2, 1024)]);
@@ -61,9 +63,12 @@ fn bounded_object_read_still_checks_integrity() {
     image[at + 500] ^= 0x40;
     let disk = CrashDisk::from_image(image);
     let store = crash_store(&disk, RedbConfig::with_cache_size(0));
+    let read = store.load_object_bounded(space, id, bytes.len()).unwrap();
+    assert_eq!(read.len(), bytes.len());
+    assert_eq!(read[500], bytes[500] ^ 0x40);
     assert_eq!(
         store
-            .load_object_bounded(space, &id, bytes.len())
+            .load_object_bounded(space, id, bytes.len() - 1)
             .unwrap_err()
             .kind,
         StorageErrorKind::Corrupt

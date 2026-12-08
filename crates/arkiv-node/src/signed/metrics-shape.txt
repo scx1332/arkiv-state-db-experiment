@@ -27,7 +27,7 @@ rogue_one_db_disk_overhead_bytes{database="state"} _
 # HELP rogue_one_db_entries Entries in all redb user tables, including historical objects and indexes.
 # TYPE rogue_one_db_entries gauge
 rogue_one_db_entries{database="state"} _
-# HELP rogue_one_db_entries_removed_total Records and objects removed by committed batches (expiry); objects deleted by garbage collection are in state_gc_deleted_total.
+# HELP rogue_one_db_entries_removed_total Records and objects removed by committed batches: expired records, and objects collection deleted (also in state_gc_deleted_total).
 # TYPE rogue_one_db_entries_removed_total counter
 rogue_one_db_entries_removed_total{database="state"} _
 rogue_one_db_entries_removed_total{database="history"} _
@@ -660,9 +660,57 @@ rogue_one_state_durable_floor _
 # HELP rogue_one_state_floor Lowest height whose state is served.
 # TYPE rogue_one_state_floor gauge
 rogue_one_state_floor _
+# HELP rogue_one_state_gc_absent_deletes_total Listed objects already absent when their list was deleted: zero unless an object was listed twice.
+# TYPE rogue_one_state_gc_absent_deletes_total counter
+rogue_one_state_gc_absent_deletes_total{database="state"} _
+# HELP rogue_one_state_gc_born_total Objects stored since the store was created.
+# TYPE rogue_one_state_gc_born_total counter
+rogue_one_state_gc_born_total{database="state"} _
+# HELP rogue_one_state_gc_dead_lists Dead lists not yet deleted: one per commit that listed objects.
+# TYPE rogue_one_state_gc_dead_lists gauge
+rogue_one_state_gc_dead_lists{database="state"} _
+# HELP rogue_one_state_gc_dead_objects Objects on dead lists, waiting for the horizon to pass their list.
+# TYPE rogue_one_state_gc_dead_objects gauge
+rogue_one_state_gc_dead_objects{database="state"} _
+# HELP rogue_one_state_gc_deleted_bytes_total Bytes of the objects deleted.
+# TYPE rogue_one_state_gc_deleted_bytes_total counter
+rogue_one_state_gc_deleted_bytes_total{database="state"} _
+# HELP rogue_one_state_gc_deleted_total Objects deleted.
+# TYPE rogue_one_state_gc_deleted_total counter
+rogue_one_state_gc_deleted_total{database="state"} _
+# HELP rogue_one_state_gc_died_total Objects listed dead.
+# TYPE rogue_one_state_gc_died_total counter
+rogue_one_state_gc_died_total{database="state"} _
 # HELP rogue_one_state_gc_horizon_height Lowest height a reader may still open: min(durable floor, lowest pin). Objects that died before it are deleted.
 # TYPE rogue_one_state_gc_horizon_height gauge
 rogue_one_state_gc_horizon_height _
+# HELP rogue_one_state_gc_last_walk_released Objects of dropped subtrees (the release list) the last commit's walk listed dead.
+# TYPE rogue_one_state_gc_last_walk_released gauge
+rogue_one_state_gc_last_walk_released _
+# HELP rogue_one_state_gc_last_walk_replaced Objects of the paths the last commit replaced that its release walk listed dead.
+# TYPE rogue_one_state_gc_last_walk_replaced gauge
+rogue_one_state_gc_last_walk_replaced _
+# HELP rogue_one_state_gc_live_objects Stored objects not on a dead list (subtrees waiting on the release list included).
+# TYPE rogue_one_state_gc_live_objects gauge
+rogue_one_state_gc_live_objects{database="state"} _
+# HELP rogue_one_state_gc_over_budget_total Commits that deleted past their floor to finish a dead list.
+# TYPE rogue_one_state_gc_over_budget_total counter
+rogue_one_state_gc_over_budget_total{database="state"} _
+# HELP rogue_one_state_gc_release_entries Dropped subtrees waiting for their release walk (backlog).
+# TYPE rogue_one_state_gc_release_entries gauge
+rogue_one_state_gc_release_entries{database="state"} _
+# HELP rogue_one_state_gc_seconds_total Wall time of the store's collection work inside commits in this process: the dead list, the release list and deleting what the horizon passed; excludes storing the block's own objects and records, the durable commit (page writes, fsync) and the engine's release walk (state_gc_walk_seconds_total).
+# TYPE rogue_one_state_gc_seconds_total counter
+rogue_one_state_gc_seconds_total{database="state"} _
+# HELP rogue_one_state_gc_stored_bytes Stored bytes of those objects (values only).
+# TYPE rogue_one_state_gc_stored_bytes gauge
+rogue_one_state_gc_stored_bytes{database="state"} _
+# HELP rogue_one_state_gc_stored_objects Objects in the object tables, live or listed dead.
+# TYPE rogue_one_state_gc_stored_objects gauge
+rogue_one_state_gc_stored_objects{database="state"} _
+# HELP rogue_one_state_gc_walk_seconds_total Wall time of the engine's release walks in this process: finding what each commit makes unreachable from the head.
+# TYPE rogue_one_state_gc_walk_seconds_total counter
+rogue_one_state_gc_walk_seconds_total _
 # HELP rogue_one_state_lowest_pin_height Lowest snapshot height an open handle reads; a stuck one holds deletion.
 # TYPE rogue_one_state_lowest_pin_height gauge
 rogue_one_state_lowest_pin_height _

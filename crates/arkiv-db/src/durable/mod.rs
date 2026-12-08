@@ -14,19 +14,25 @@
 mod adopt;
 mod bulk;
 pub(crate) mod cache;
+pub mod collect;
 mod format;
-pub mod gc;
 mod prepare;
 pub mod reachability;
 pub mod records;
+mod release;
 pub mod retention;
 pub mod simulator;
 mod streaming;
+pub(crate) mod walk;
 pub use bulk::{BulkBuild, BulkGenesisBuilder};
 
-use crate::{B256, Branch, Cost, EngineError, SealedCandidate, Snapshot, SnapshotId, nodes::Nodes};
+use crate::{
+    B256, Branch, Cost, EngineError, SealedCandidate, Snapshot, SnapshotId, nodes::Nodes,
+    state::RootLocators,
+};
 use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, Head, Health, StorageError, StorageErrorKind, Table, VersionedStore,
+    CommitBatch, CommitOutcome, Head, Health, Locator, StorageError, StorageErrorKind, Table,
+    VersionedStore,
 };
 pub use cache::CacheStats;
 use cache::Context;
@@ -48,8 +54,8 @@ use std::{
 /// (at most sixteen, one per slot), and only buckets are inline, since a
 /// branch outweighs whatever fits in 31 bytes and an extension's child is a
 /// branch, referenced by hash. So a node and its inline children are at
-/// most 17 visits. (A walk that records one object twice, as separate maps
-/// building the same node do, spends its visits twice and stages it once.)
+/// most 17 visits. (Nothing is shared: a node held in two places is staged,
+/// and visited, once per place.)
 pub const PREPARE_VISITS_PER_OBJECT: u64 = 17;
 
 /// Runtime policy; none of these options changes logical state.
@@ -66,16 +72,20 @@ pub struct Options {
     /// the visit budget never refuses a candidate the object cap admits.
     pub prepare_visits: u64,
     pub retention: Retention,
-    /// On a store with garbage collection: dead objects whose references
-    /// each commit releases at least, on top of `gc_release_per_object`
-    /// per staged object.
+    /// With a retention window: objects of dropped subtrees (the store's
+    /// release list) each commit walks and lists dead at most.
     pub gc_release_budget: u64,
-    pub gc_release_per_object: u64,
-    /// Dead objects each commit deletes at least once the horizon allows,
-    /// on top of twice the objects that died in it.
+    /// With a retention window: dead objects each commit deletes at least
+    /// once the horizon allows, on top of twice the objects that died in
+    /// it (whole dead lists, so a commit may delete more).
     pub gc_delete_budget: u64,
-    /// Keep counting but delete nothing (measurement only).
+    /// List what leaves the head but delete nothing (measurement only).
     pub gc_count_only: bool,
+    /// After every committed collecting commit, check the whole store
+    /// against its retained states ([`collect::verify`]) and fail the
+    /// commit's caller on a violation. Reads the whole store: tests only.
+    #[doc(hidden)]
+    pub verify_collection: bool,
     /// Simulator profile with a retention window: expire per-height
     /// records (blocks, manifests, index entries, inclusions, floor
     /// records) below the record floor, inside block commits (see
@@ -105,9 +115,9 @@ impl Default for Options {
             prepare_visits: PREPARE_VISITS_PER_OBJECT * 100_000,
             retention: Retention::Archive,
             gc_release_budget: 4096,
-            gc_release_per_object: 4,
             gc_delete_budget: 4096,
             gc_count_only: false,
+            verify_collection: false,
             prune_records: false,
             inclusion_window: None,
             record_delete_budget: 64,
@@ -220,6 +230,8 @@ impl std::error::Error for PrepareFailure {}
 struct Prepared {
     batch: CommitBatch,
     manifest: EngineManifest,
+    /// Where the new head's roots are stored.
+    roots: RootLocators,
     snapshot: Snapshot,
     info: CommitInfo,
     generation: u64,
@@ -253,12 +265,16 @@ struct ManifestCache {
 
 struct CachedManifest {
     generation: u64,
-    manifest: Arc<EngineManifest>,
+    manifest: Arc<(EngineManifest, RootLocators)>,
     used: u64,
 }
 
 impl ManifestCache {
-    fn get(&mut self, sequence: u64, generation: u64) -> Option<Arc<EngineManifest>> {
+    fn get(
+        &mut self,
+        sequence: u64,
+        generation: u64,
+    ) -> Option<Arc<(EngineManifest, RootLocators)>> {
         let entry = self
             .entries
             .get_mut(&sequence)
@@ -268,14 +284,19 @@ impl ManifestCache {
         Some(entry.manifest.clone())
     }
 
-    fn insert(&mut self, generation: u64, manifest: Arc<EngineManifest>, floor: u64) {
+    fn insert(
+        &mut self,
+        generation: u64,
+        manifest: Arc<(EngineManifest, RootLocators)>,
+        floor: u64,
+    ) {
         self.clock += 1;
         let entry = CachedManifest {
             generation,
             manifest,
             used: self.clock,
         };
-        self.entries.insert(entry.manifest.sequence, entry);
+        self.entries.insert(entry.manifest.0.sequence, entry);
         self.entries = self.entries.split_off(&floor);
         while self.entries.len() > MANIFEST_CACHE {
             let oldest = self
@@ -289,6 +310,19 @@ impl ManifestCache {
     }
 }
 
+/// The release walks of an engine's prepared commits (what each commit
+/// makes unreachable from the head): what the last one listed, and how
+/// many ran and how long they took in this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReleaseWalks {
+    /// Objects of the paths the last commit replaced, and of the release
+    /// list's subtrees, that its walk listed dead.
+    pub last_replaced: u64,
+    pub last_released: u64,
+    pub walks: u64,
+    pub seconds: f64,
+}
+
 /// Noncanonical resident-state and preparation counters; backend/caller
 /// transient ownership is reported separately, not hidden in cache bytes.
 #[derive(Clone, Debug)]
@@ -299,10 +333,15 @@ pub struct DurableStats {
     pub resident_manifests: usize,
     pub pending_payload_bytes: u64,
     pub retention: RetentionStatus,
-    /// The store's garbage collection, if it collects garbage.
-    pub gc: Option<arkiv_db_storage::gc::GcState>,
-    /// The figures of the last garbage-collecting commit of this process.
-    pub gc_report: Option<arkiv_db_storage::gc::GcReport>,
+    /// The store's object and collection counters.
+    pub collector: Option<arkiv_db_storage::collect::CollectorState>,
+    /// Whether commits collect, and from which height the store does.
+    pub collects: bool,
+    pub collects_from: Option<u64>,
+    /// The figures of the last collecting commit of this process.
+    pub collect_report: Option<arkiv_db_storage::collect::CollectReport>,
+    /// The release walks of this engine's commits.
+    pub release: ReleaseWalks,
     /// The record floor and deletion cursor of the durable head.
     pub records: records::RecordFloor,
 }
@@ -314,13 +353,20 @@ pub struct DurableEngine {
     instance: u64,
     head: Snapshot,
     manifest: EngineManifest,
+    /// Where the head's roots are stored.
+    roots: RootLocators,
     pending: Option<Prepared>,
     state: WriterState,
     last_preparation: PreparationStats,
     simulator: Option<simulator::SimulatorIdentity>,
     retention: Arc<RetentionState>,
-    /// The store collects garbage: commits go through `commit_gc`.
-    gc: bool,
+    /// Commits list what leaves the head and delete what the horizon
+    /// passed (a retention window).
+    collects: bool,
+    /// The store's collection record ([`collect::COLLECTS_FROM_KEY`]).
+    collects_from: Option<u64>,
+    /// The last commit's release walk figures.
+    release: ReleaseWalks,
     /// The record floor of the durable head.
     records: records::RecordFloor,
     /// Validated manifests of recent heights below the head.
@@ -489,9 +535,38 @@ fn read_floor(store: &dyn VersionedStore, sequence: u64) -> Result<u64, DurableE
     Ok(floor)
 }
 
-fn manifest_batch(parent: Option<Head>, manifest: &EngineManifest) -> CommitBatch {
-    let mut batch = CommitBatch::new(parent, head_of(manifest));
+/// Metadata name of the root locators of height `sequence`.
+pub(crate) fn roots_key(sequence: u64) -> String {
+    format!("engine/state-roots/{sequence:016x}")
+}
+
+/// The root locators recorded with the commit of `sequence`.
+pub(crate) fn read_roots(
+    store: &dyn VersionedStore,
+    sequence: u64,
+) -> Result<RootLocators, DurableError> {
+    let bytes = required(
+        store,
+        Table::Meta,
+        roots_key(sequence).as_bytes(),
+        RootLocators::ENCODED_LEN,
+    )?;
+    RootLocators::decode(&bytes).ok_or_else(|| corrupt("malformed state roots record"))
+}
+
+fn manifest_batch(
+    parent: Option<Head>,
+    manifest: &EngineManifest,
+    roots: RootLocators,
+    first_locator: Locator,
+) -> CommitBatch {
+    let mut batch = CommitBatch::new(parent, head_of(manifest), first_locator);
     batch
+        .put_record(
+            Table::Meta,
+            roots_key(manifest.sequence),
+            roots.encode().to_vec(),
+        )
         .put_record(
             Table::Manifests,
             manifest.sequence.to_be_bytes(),
@@ -509,11 +584,13 @@ fn manifest_batch(parent: Option<Head>, manifest: &EngineManifest) -> CommitBatc
 /// initialization path writes them.
 fn genesis_batch(
     manifest: &EngineManifest,
+    roots: RootLocators,
+    first_locator: Locator,
     genesis: &EngineGenesis,
     identity: Option<&simulator::SimulatorIdentity>,
     packet: Option<&simulator::SimulatorPacket>,
 ) -> Result<CommitBatch, DurableError> {
-    let mut batch = manifest_batch(None, manifest);
+    let mut batch = manifest_batch(None, manifest, roots, first_locator);
     let profile = identity.map_or_else(profile_bytes, |_| simulator::profile_bytes());
     batch
         .put_record(Table::Meta, PROFILE_KEY, profile)
@@ -547,14 +624,15 @@ fn verify_genesis_objects(
     candidate: &SealedCandidate,
     genesis: &EngineGenesis,
     options: &Options,
-    objects: &[(arkiv_db_storage::versioned::SpaceId, [u8; 32], Vec<u8>)],
+    objects: &[(arkiv_db_storage::versioned::SpaceId, Locator, Vec<u8>)],
+    roots: RootLocators,
 ) -> Result<(), DurableError> {
     use arkiv_db_storage::versioned::SpaceId;
-    use arkiv_db_trie::{MerkleMap, NodeLoader, TrieKey, TrieValue};
+    use arkiv_db_trie::{MerkleMap, NodeLoader, StoredRef, TrieKey, TrieValue};
     use std::{cell::Cell, collections::BTreeMap};
 
     struct Loader<'a> {
-        objects: &'a BTreeMap<(SpaceId, [u8; 32]), &'a [u8]>,
+        objects: &'a BTreeMap<(SpaceId, Locator), &'a [u8]>,
         space: SpaceId,
         remaining: &'a Cell<u64>,
     }
@@ -577,20 +655,22 @@ fn verify_genesis_objects(
     }
     impl<V: TrieValue> NodeLoader<V> for Loader<'_> {
         type Error = VerificationError;
-        fn read(&self, id: &B256) -> Result<Option<Vec<u8>>, Self::Error> {
+        fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, Self::Error> {
             self.spend().map_err(VerificationError)?;
             Ok(self
                 .objects
-                .get(&(self.space, id.0))
+                .get(&(self.space, at.locator))
                 .map(|bytes| bytes.to_vec()))
         }
     }
+    /// Reads the map back from the staged objects alone: the root, then
+    /// every object by the locators the stored forms name.
     fn check_map<K: TrieKey, V: TrieValue>(
-        map: &MerkleMap<K, V>,
+        stored: &MerkleMap<K, V>,
         loader: &Loader<'_>,
         mut visit: impl FnMut(K, V) -> Result<(), DurableError>,
     ) -> Result<(), DurableError> {
-        let stored = map.to_stored();
+        let map = stored;
         let mut count = 0u64;
         for entry in stored.iter(loader) {
             loader.spend()?;
@@ -606,47 +686,44 @@ fn verify_genesis_objects(
 
     let objects: BTreeMap<_, _> = objects
         .iter()
-        .map(|(space, id, bytes)| ((*space, *id), bytes.as_slice()))
+        .map(|(space, locator, bytes)| ((*space, *locator), bytes.as_slice()))
         .collect();
+    let stored = crate::engine::WorkingState::stored(&candidate.state_header(), roots)
+        .map_err(|error| incompatible(format!("genesis roots: {error}")))?;
     let remaining = Cell::new(options.prepare_visits);
     let loader = |space| Loader {
         objects: &objects,
         space,
         remaining: &remaining,
     };
-    check_map(
-        &candidate.state.catalog,
-        &loader(SpaceId::Catalog),
-        |id, leaf| {
-            if leaf.descriptor.id != id || id.ordinal() >= candidate.state.next_namespace {
-                return Err(incompatible("genesis namespace association/allocator"));
-            }
-            let loader = loader(SpaceId::Namespace(id.ordinal()));
-            // Raw keys have a fixed codec bound; raw values intentionally have
-            // no Limits value-length admission rule. Preflight has checked their
-            // codec width and the genesis object-byte ceiling.
-            check_map(&leaf.records, &loader, |_, _| Ok(()))?;
-            check_map(&leaf.typed.keys, &loader, |_, _| Ok(()))?;
-            check_map(&leaf.typed.rows, &loader, |_, row| {
-                crate::typed::validate_create(&genesis.limits, &row.cells).map_err(|fault| {
-                    incompatible(format!("genesis row fails admission: {fault:?}"))
-                })
-            })?;
-            check_map(&leaf.typed.terms, &loader, |_, posting| {
-                // Decoded from a stored term map, a chunked posting's
-                // directory is a stored root: every read is a staged object.
-                let ids = crate::posting::walk_directory(&posting, &loader, |_, _| {
-                    loader.spend().map_err(VerificationError)
-                })
-                .map_err(|error: VerificationError| error.0)?;
-                if ids != posting.len() {
-                    return Err(incompatible("genesis map entry count mismatch"));
-                }
-                Ok(())
+    check_map(&stored.catalog, &loader(SpaceId::Catalog), |id, leaf| {
+        if leaf.descriptor.id != id || id.ordinal() >= candidate.state.next_namespace {
+            return Err(incompatible("genesis namespace association/allocator"));
+        }
+        let loader = loader(SpaceId::Namespace(id.ordinal()));
+        // Raw keys have a fixed codec bound; raw values intentionally have
+        // no Limits value-length admission rule. Preflight has checked their
+        // codec width and the genesis object-byte ceiling.
+        check_map(&leaf.records, &loader, |_, _| Ok(()))?;
+        check_map(&leaf.typed.keys, &loader, |_, _| Ok(()))?;
+        check_map(&leaf.typed.rows, &loader, |_, row| {
+            crate::typed::validate_create(&genesis.limits, &row.cells)
+                .map_err(|fault| incompatible(format!("genesis row fails admission: {fault:?}")))
+        })?;
+        check_map(&leaf.typed.terms, &loader, |_, posting| {
+            // Decoded from a stored term map, a chunked posting's
+            // directory is a stored root: every read is a staged object.
+            let ids = crate::posting::walk_directory(&posting, &loader, |_, _| {
+                loader.spend().map_err(VerificationError)
             })
-        },
-    )?;
-    check_map(&candidate.state.host, &loader(SpaceId::Host), |_, blob| {
+            .map_err(|error: VerificationError| error.0)?;
+            if ids != posting.len() {
+                return Err(incompatible("genesis map entry count mismatch"));
+            }
+            Ok(())
+        })
+    })?;
+    check_map(&stored.host, &loader(SpaceId::Host), |_, blob| {
         if blob.0.len() > crate::HOST_VALUE_MAX {
             return Err(incompatible("genesis host value exceeds engine limit"));
         }
@@ -735,29 +812,64 @@ impl DurableEngine {
             0
         };
         let manifest = EngineManifest::genesis(&genesis, genesis.initial_header());
-        let mut batch = genesis_batch(&manifest, &genesis, simulator.as_ref(), packet.as_ref())?;
-        if batch.logical_bytes() > options.prepare_bytes as u64 {
+        let first = store.next_locator()?;
+        let roots_only = genesis_batch(
+            &manifest,
+            RootLocators::default(),
+            first,
+            &genesis,
+            simulator.as_ref(),
+            packet.as_ref(),
+        )?;
+        if roots_only.logical_bytes() > options.prepare_bytes as u64 {
             return Err(DurableError::ResourceLimit(
                 "genesis preparation bytes".into(),
             ));
         }
-        let preparation = if let Some(candidate) = &candidate {
+        let (objects, roots, preparation) = if let Some(candidate) = &candidate {
             let staging = prepare::Staging::collect(
                 &candidate.state,
                 &options,
-                batch.logical_bytes() as usize,
+                roots_only.logical_bytes() as usize,
                 visits,
+                first,
             )?;
             // A genesis has no earlier objects to inherit. Verify every root
             // and nested map using only this bounded batch before publishing.
-            verify_genesis_objects(candidate, &genesis, &options, &staging.objects)?;
-            batch.objects = staging.objects;
-            staging.stats
+            verify_genesis_objects(
+                candidate,
+                &genesis,
+                &options,
+                &staging.objects,
+                staging.roots,
+            )?;
+            (staging.objects, staging.roots, staging.stats)
         } else {
-            PreparationStats::default()
+            (
+                Vec::new(),
+                RootLocators::default(),
+                PreparationStats::default(),
+            )
         };
-        let mut engine = Self::from_manifest(store, genesis, options, manifest, simulator)?;
+        let mut batch = genesis_batch(
+            &manifest,
+            roots,
+            first,
+            &genesis,
+            simulator.as_ref(),
+            packet.as_ref(),
+        )?;
+        batch.objects = objects;
+        if options.retention.window().is_some() {
+            batch.put_record(
+                Table::Meta,
+                collect::COLLECTS_FROM_KEY,
+                0u64.to_be_bytes().to_vec(),
+            );
+        }
+        let mut engine = Self::from_manifest(store, genesis, options, manifest, roots, simulator)?;
         engine.last_preparation = preparation;
+        engine.collects_from = engine.collects.then_some(0);
         InitializationPending::first_commit(engine, batch)
     }
 
@@ -771,7 +883,8 @@ impl DurableEngine {
         genesis.validate()?;
         options.validate()?;
         let manifest = read_open(store.as_ref(), &genesis, None)?;
-        Self::from_manifest(store, genesis, options, manifest, None)
+        let roots = read_roots(store.as_ref(), manifest.sequence)?;
+        Self::from_manifest(store, genesis, options, manifest, roots, None)
     }
 
     fn from_manifest(
@@ -779,6 +892,7 @@ impl DurableEngine {
         genesis: EngineGenesis,
         options: Options,
         manifest: EngineManifest,
+        roots: RootLocators,
         simulator: Option<simulator::SimulatorIdentity>,
     ) -> Result<Self, DurableError> {
         let durable = read_floor(store.as_ref(), manifest.sequence)?;
@@ -789,13 +903,14 @@ impl DurableEngine {
             )));
         }
         let records = records::read_record_floor(store.as_ref(), manifest.sequence)?;
-        let collects = store.gc_state()?.is_some();
-        if collects && options.retention == Retention::Archive {
+        let collects_from = collect::collects_from(store.as_ref())?;
+        if collects_from.is_some() && options.retention == Retention::Archive {
             return Err(incompatible(
-                "the store deletes state history (garbage collection); \
+                "the store deletes state history (collection); \
                  archive retention cannot be restored, configure a window",
             ));
         }
+        let collects = options.retention.window().is_some();
         let retention = RetentionState::new(
             durable,
             durable.max(options.retention.floor_at(manifest.sequence)),
@@ -812,6 +927,7 @@ impl DurableEngine {
             instance,
             genesis.limits,
             &manifest.state,
+            roots,
             Nodes::durable(context.clone()),
             Some(retention.pin(manifest.sequence)),
         )?;
@@ -822,12 +938,15 @@ impl DurableEngine {
             instance,
             head,
             manifest,
+            roots,
             pending: None,
             state: WriterState::Ready,
             last_preparation: PreparationStats::default(),
             simulator,
             retention,
-            gc: collects,
+            collects,
+            collects_from,
+            release: ReleaseWalks::default(),
             records,
             manifests: Mutex::default(),
         })
@@ -841,6 +960,10 @@ impl DurableEngine {
     }
     pub fn head_info(&self) -> CommitInfo {
         info_of(&self.manifest)
+    }
+    /// Where the head's roots are stored.
+    pub fn head_roots(&self) -> RootLocators {
+        self.roots
     }
     pub fn writer_state(&self) -> WriterState {
         self.state
@@ -924,29 +1047,30 @@ impl DurableEngine {
         // On refusal the pin is dropped with the error return.
         self.check_retained(id)?;
         if id == self.head() {
-            return self.open_at(id, &self.manifest, pin);
+            return self.open_at(id, &self.manifest, self.roots, pin);
         }
         let cached = self.manifest_cache().get(id.sequence(), generation);
         let manifest = match cached {
             Some(manifest) => manifest,
             None => {
-                let manifest = Arc::new(read_manifest(
-                    self.context.store.as_ref(),
-                    &self.genesis,
-                    id.sequence(),
-                )?);
+                let store = self.context.store.as_ref();
+                let manifest = read_manifest(store, &self.genesis, id.sequence())?;
+                let roots = read_roots(store, id.sequence())?;
+                let manifest = Arc::new((manifest, roots));
                 self.cache_manifest(generation, manifest.clone());
                 manifest
             }
         };
-        self.open_at(id, &manifest, pin)
+        self.open_at(id, &manifest.0, manifest.1, pin)
     }
 
-    /// Snapshot `id` from its validated `manifest`, holding `pin`.
+    /// Snapshot `id` from its validated `manifest` and its root locators,
+    /// holding `pin`.
     fn open_at(
         &self,
         id: SnapshotId,
         manifest: &EngineManifest,
+        roots: RootLocators,
         pin: retention::Pin,
     ) -> Result<Snapshot, DurableError> {
         Snapshot::from_header(
@@ -955,6 +1079,7 @@ impl DurableEngine {
             self.instance,
             self.genesis.limits,
             &manifest.state,
+            roots,
             Nodes::durable(self.context.clone()),
             Some(pin),
         )
@@ -967,9 +1092,9 @@ impl DurableEngine {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Caches the validated `manifest` of a retained height below the head,
-    /// read or held under context `generation`.
-    fn cache_manifest(&self, generation: u64, manifest: Arc<EngineManifest>) {
+    /// Caches the validated `manifest` of a retained height below the head
+    /// with its root locators, read or held under context `generation`.
+    fn cache_manifest(&self, generation: u64, manifest: Arc<(EngineManifest, RootLocators)>) {
         let floor = self.retention.floor();
         self.manifest_cache().insert(generation, manifest, floor);
     }
@@ -1070,7 +1195,16 @@ impl DurableEngine {
             state_root: header.root(),
             state: header,
         };
-        let mut batch = manifest_batch(Some(head_of(&self.manifest)), &manifest);
+        let store = self.context.store.as_ref();
+        let first = store.next_locator()?;
+        // The root locators are known once staging ran; the record has the
+        // same size either way.
+        let mut batch = manifest_batch(
+            Some(head_of(&self.manifest)),
+            &manifest,
+            RootLocators::default(),
+            first,
+        );
         let floor = self
             .retention
             .floor()
@@ -1091,7 +1225,38 @@ impl DurableEngine {
             &self.options,
             batch.logical_bytes() as usize,
             visits,
+            first,
         )?;
+        let roots = staging.roots;
+        let key = roots_key(sequence).into_bytes();
+        for (table, record, value) in &mut batch.records {
+            if *table == Table::Meta && *record == key {
+                *value = roots.encode().to_vec();
+            }
+        }
+        if self.collects {
+            let started = std::time::Instant::now();
+            let released = release::release(
+                self.head.working(),
+                &candidate.state,
+                self.head.nodes(),
+                &staging.kept,
+                store,
+                self.options.gc_release_budget,
+            )?;
+            self.release.last_replaced = released.replaced;
+            self.release.last_released = released.released;
+            self.release.walks += 1;
+            self.release.seconds += started.elapsed().as_secs_f64();
+            batch.collect = Some(released.collect);
+            if self.collects_from.is_none() {
+                batch.put_record(
+                    Table::Meta,
+                    collect::COLLECTS_FROM_KEY,
+                    sequence.to_be_bytes().to_vec(),
+                );
+            }
+        }
         batch.objects = staging.objects;
         let info = info_of(&manifest);
         let snapshot = Snapshot::from_header(
@@ -1100,6 +1265,7 @@ impl DurableEngine {
             self.instance,
             self.genesis.limits,
             &manifest.state,
+            roots,
             Nodes::durable(self.context.clone()),
             Some(self.retention.pin(sequence)),
         )?;
@@ -1107,6 +1273,7 @@ impl DurableEngine {
         Ok(Prepared {
             batch,
             manifest,
+            roots,
             snapshot,
             info,
             generation,
@@ -1122,39 +1289,45 @@ impl DurableEngine {
             return Err(DurableError::WriterUnavailable);
         }
         let generation = self.context.generation()?;
-        let pending = self.pending.as_ref().ok_or(DurableError::NoPrepared)?;
+        // The horizon of this attempt: pins taken since the preparation
+        // count.
+        let horizon = if self.options.gc_count_only {
+            0
+        } else {
+            self.gc_horizon()
+        };
+        let delete_budget = self.options.gc_delete_budget;
+        let pending = self.pending.as_mut().ok_or(DurableError::NoPrepared)?;
         if pending.generation != generation {
             return Err(DurableError::StaleGeneration);
         }
-        let outcome = if self.gc {
-            let staged = pending.batch.objects.len() as u64;
-            let commit = arkiv_db_storage::gc::GcCommit {
-                acquire: gc::state_roots(&pending.manifest.state),
-                release: gc::state_roots(&self.manifest.state),
-                horizon: self.gc_horizon(),
-                release_budget: self
-                    .options
-                    .gc_release_budget
-                    .saturating_add(staged.saturating_mul(self.options.gc_release_per_object)),
-                delete_budget: self.options.gc_delete_budget,
-                count_only: self.options.gc_count_only,
-            };
-            self.context
-                .store
-                .commit_gc(&pending.batch, &commit, &gc::EngineGraph)
-        } else {
-            self.context.store.commit(&pending.batch)
-        };
+        if let Some(collect) = pending.batch.collect.as_mut() {
+            collect.horizon = horizon;
+            collect.delete_budget = delete_budget;
+        }
+        let outcome = self.context.store.commit(&pending.batch);
         match outcome {
             CommitOutcome::Committed => {
                 let p = self.pending.take().expect("prepared checked");
+                if p.batch.collect.is_some() && self.collects_from.is_none() {
+                    self.collects_from = Some(p.manifest.sequence);
+                }
                 self.head = p.snapshot;
                 let parent = std::mem::replace(&mut self.manifest, p.manifest);
+                let parent_roots = std::mem::replace(&mut self.roots, p.roots);
                 self.retention.committed(p.floor);
                 self.records = p.records;
                 self.state = WriterState::Ready;
                 // The old head's manifest is the stored one of its height.
-                self.cache_manifest(generation, Arc::new(parent));
+                self.cache_manifest(generation, Arc::new((parent, parent_roots)));
+                if self.options.verify_collection && p.batch.collect.is_some() {
+                    collect::verify(self.context.store.clone()).map_err(|detail| {
+                        corrupt(format!(
+                            "collection check after {}: {detail}",
+                            p.info.snapshot.sequence()
+                        ))
+                    })?;
+                }
                 Ok(Publication::Committed(p.info))
             }
             CommitOutcome::NotCommitted(e) => {
@@ -1270,8 +1443,11 @@ impl DurableEngine {
             resident_manifests: 1 + usize::from(self.pending.is_some()),
             pending_payload_bytes: self.pending.as_ref().map_or(0, |p| p.batch.logical_bytes()),
             retention: self.retention_status(),
-            gc: self.context.store.gc_state().ok().flatten(),
-            gc_report: self.context.store.gc_report(),
+            collector: self.context.store.collector().ok(),
+            collects: self.collects,
+            collects_from: self.collects_from,
+            collect_report: self.context.store.collect_report(),
+            release: self.release,
             records: self.records,
         }
     }
@@ -1342,46 +1518,46 @@ impl InitializationPending {
     /// returned. A fresh open requires an operational medium/recovery decision.
     pub fn recover(&mut self) -> Result<bool, DurableError> {
         self.retry_allowed = false;
-        let absent =
-            self.engine
-                .context
-                .recover(|| match self.engine.context.store.head()? {
-                    None => {
-                        records_absent(
-                            self.engine.context.store.as_ref(),
-                            &self.batch,
-                            "partial initialization metadata",
-                        )?;
-                        Ok(true)
+        let absent = self
+            .engine
+            .context
+            .recover(|| match self.engine.context.store.head()? {
+                None => {
+                    records_absent(
+                        self.engine.context.store.as_ref(),
+                        &self.batch,
+                        "partial initialization metadata",
+                    )?;
+                    Ok(true)
+                }
+                Some(head) if head == self.batch.new_head => {
+                    if read_open(
+                        self.engine.context.store.as_ref(),
+                        &self.engine.genesis,
+                        self.engine.simulator.as_ref(),
+                    )? != self.engine.manifest
+                    {
+                        return Err(corrupt("initialization identity mismatch"));
                     }
-                    Some(head) if head == self.batch.new_head => {
-                        if read_open(
-                            self.engine.context.store.as_ref(),
-                            &self.engine.genesis,
-                            self.engine.simulator.as_ref(),
-                        )? != self.engine.manifest
+                    records_present(
+                        self.engine.context.store.as_ref(),
+                        &self.batch,
+                        "initialization host packet mismatch",
+                    )?;
+                    for (space, locator, bytes) in &self.batch.objects {
+                        if self.engine.context.store.load_object_bounded(
+                            *space,
+                            *locator,
+                            bytes.len(),
+                        )? != *bytes
                         {
-                            return Err(corrupt("initialization identity mismatch"));
+                            return Err(corrupt("initialization object mismatch"));
                         }
-                        records_present(
-                            self.engine.context.store.as_ref(),
-                            &self.batch,
-                            "initialization host packet mismatch",
-                        )?;
-                        for (space, id, bytes) in &self.batch.objects {
-                            if self.engine.context.store.load_object_bounded(
-                                *space,
-                                id,
-                                bytes.len(),
-                            )? != *bytes
-                            {
-                                return Err(corrupt("initialization object mismatch"));
-                            }
-                        }
-                        Ok(false)
                     }
-                    Some(_) => Err(corrupt("unexpected initialization head")),
-                })?;
+                    Ok(false)
+                }
+                Some(_) => Err(corrupt("unexpected initialization head")),
+            })?;
         self.retry_allowed = absent;
         Ok(absent)
     }
@@ -1495,7 +1671,11 @@ mod ownership_tests {
         for _ in 0..3 {
             let branch = engine.begin(engine.head(), None).unwrap();
             engine.prepare(branch.seal()).unwrap();
-            engine.commit().unwrap();
+            let publication = engine.commit().unwrap();
+            assert!(
+                matches!(publication, Publication::Committed(_)),
+                "{publication:?}"
+            );
         }
         assert_eq!(engine.state_floor(), SnapshotId::from_sequence(2));
         for (sequence, accepted) in [(2, true), (1, false)] {

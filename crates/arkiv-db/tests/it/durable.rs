@@ -173,7 +173,7 @@ fn ten_thousand_publications_retain_no_resident_history_or_dirty_committed_nodes
         assert_eq!(engine.head().sequence(), sequence);
         assert!(engine.head_snapshot().staged_objects().is_empty());
         assert!(engine.stats().cache.retained_bytes <= 64 * 1024);
-        assert_eq!(engine.stats().last_preparation.unique_objects, 1);
+        assert_eq!(engine.stats().last_preparation.objects, 1);
     }
     assert_eq!(engine.snapshot_count().unwrap(), 10_001);
     let handles: Vec<_> = (1..=1000)
@@ -223,9 +223,9 @@ fn preparation_spends_at_most_seventeen_visits_per_staged_object() {
     }
     commit(&mut engine, branch.seal());
     let stats = engine.stats().last_preparation;
-    assert!(stats.unique_objects > 1_000, "{stats:?}");
+    assert!(stats.objects > 1_000, "{stats:?}");
     assert!(
-        stats.staging_visits <= PREPARE_VISITS_PER_OBJECT * stats.unique_objects as u64,
+        stats.staging_visits <= PREPARE_VISITS_PER_OBJECT * stats.objects as u64,
         "{stats:?}"
     );
 }

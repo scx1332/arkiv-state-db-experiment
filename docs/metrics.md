@@ -23,7 +23,7 @@ keys, payloads, namespace IDs, wallet addresses, or peer credentials.
 `history` and `headers` are append-only logs, not redb databases, since the
 version after 0.2.0-alpha.2; they export the same families with the
 meanings in [History and headers](#history-and-headers), and none of the
-redb-only ones (table walk, garbage collection).
+redb-only ones (table walk, collection).
 
 By default nothing walks the database. Each scrape reads:
 
@@ -32,9 +32,10 @@ By default nothing walks the database. Each scrape reads:
   Unix only). This is absent on platforms without that measurement.
 - the operation timings, commit counters and object and record counters
   below, which the store keeps in memory;
-- on a state file with garbage collection, the `state_gc_*` counters (see
+- on the state file, the `state_gc_*` object and collection counters (see
   [state pruning](#state-pruning)), which every block commit keeps up to date
-  in the file itself.
+  in one metadata record of the file (a scrape reads that record, no
+  table).
 
 ### Opt-in table walk
 
@@ -111,8 +112,8 @@ walk. It is used only by the offline `RedbStore::layout` diagnostic.
 
 Without the walk, `db_file_allocated_bytes{database="state"}` minus
 `state_gc_stored_bytes` is an upper bound of the overhead of `node.redb`:
-parts 1 to 4 plus the object keys and the tables that hold no objects
-(records, GC tables).
+parts 1 to 4 plus the object keys (8 bytes each) and the tables that hold
+no objects (records, dead lists, release list).
 
 ## State pruning
 
@@ -121,8 +122,8 @@ engine, without the node lock if it is busy):
 
 - `state_floor`, `state_durable_floor`: the lowest height served, and the one
   recorded with the durable head.
-- `state_gc_horizon_height`: `min(durable floor, lowest pin)`. Objects that
-  died before the epoch this height was committed in are deleted.
+- `state_gc_horizon_height`: `min(durable floor, lowest pin)`. The dead
+  lists of heights at or below it are deleted, objects and all.
 - `state_lowest_pin_height`, `state_pinned_handles`: open snapshot handles. A
   pin that stays low holds deletion back.
 - `state_record_floor`: the lowest height (above 0) whose per-height records
@@ -130,39 +131,57 @@ engine, without the node lock if it is busy):
   expired heights whose records commits have not deleted yet (it drains by
   at least a sixteenth per block when an archive is given a window).
 
-A `node.redb` with garbage collection (`database="state"`) also exports, from
-the GC state the store keeps in each commit:
+On a node whose commits collect (a window), the engine's release walk
+(what each commit makes unreachable from the head, [pruning
+design](pruning-design.md#physical-deletion-phase-2-dead-lists)) adds the
+gauges `state_gc_last_walk_replaced` and `state_gc_last_walk_released`
+(objects the last commit listed dead from the paths it replaced and from
+the release list) and the counter `state_gc_walk_seconds_total` (wall time
+of the walks in this process; it runs while the block is prepared, before
+the store's commit).
 
-- gauges `state_gc_stored_objects` and `state_gc_stored_bytes` (all objects in
-  the object tables), `state_gc_live_objects`, `state_gc_live_bytes`,
-  `state_gc_dead_objects`, `state_gc_pending_release` (dead objects whose
-  references are not released yet), `state_gc_queued_objects` and
-  `state_gc_queued_bytes` (released, waiting for the horizon),
-  `state_gc_shared_entries` (objects referenced twice or more),
-  `state_gc_phantom_entries`, `state_gc_epoch`, `state_gc_suspended`;
-- gauges of the last commit: `state_gc_last_released`,
-  `state_gc_last_deleted`, `state_gc_last_eligible` (deletable objects when
-  it started: the deletion backlog);
-- counters since the counts were built: `state_gc_born_total`,
-  `state_gc_died_total`, `state_gc_released_total`, `state_gc_deleted_total`,
-  `state_gc_deleted_bytes_total`, `state_gc_resurrected_total`,
-  `state_gc_over_budget_total` (commits that worked past their budget to
-  shrink a backlog), and `state_gc_seconds_total` (wall time of the
-  collection work inside commits in this process, below).
+`node.redb` (`database="state"`) also exports, from the collector record
+the store rewrites in each commit (an archive's lists and deletions stay
+zero):
 
-`state_gc_seconds_total` times what garbage collection adds to a commit
-before redb commits it: reading the GC state, counting the new head's
-references and releasing the old head's, the release cascade, choosing what
-to delete, and applying the deletions and the GC table changes. It excludes
-what a store without garbage collection does too (checking and storing the
-block's own objects and records), and it excludes redb's commit itself: the
-pages the collection dirtied are written and synced together with the
-block's, and that share cannot be told apart. It is therefore a lower bound
-of the cost, always below the commit time
+- gauges `state_gc_stored_objects` and `state_gc_stored_bytes` (all objects
+  in the object tables), `state_gc_live_objects` (not on a dead list),
+  `state_gc_dead_objects` and `state_gc_dead_lists` (listed, waiting for
+  the horizon), `state_gc_release_entries` (dropped subtrees waiting for
+  their release walk);
+- gauges of the last commit of this process: `state_gc_last_born`,
+  `state_gc_last_died`, `state_gc_last_deleted`;
+- counters since the file was created: `state_gc_born_total`,
+  `state_gc_died_total`, `state_gc_deleted_total`,
+  `state_gc_deleted_bytes_total`, `state_gc_absent_deletes_total` (listed
+  objects already gone when their list was deleted: zero unless an object
+  was listed twice, which would be a bug), `state_gc_over_budget_total`
+  (commits that deleted past their floor to finish a dead list), and
+  `state_gc_seconds_total` (wall time of the store's collection work inside
+  commits in this process, below).
+
+`state_gc_seconds_total` times what collection adds to a commit before redb
+commits it: writing the dead list, changing the release list, and deleting
+the dead lists the horizon passed with their objects. It excludes what a
+commit without collection does too (checking and storing the block's own
+objects and records), the engine's release walk
+(`state_gc_walk_seconds_total`), and redb's commit itself: the pages the
+collection dirtied are written and synced together with the block's, and
+that share cannot be told apart. It is therefore a lower bound of the
+cost, always below the commit time
 (`db_operation_duration_seconds_sum{database="state",layer="store",operation="commit"}`).
-Through 0.1.0-alpha.8 this counter was the wall time of the whole commit.
+Through 0.1.0-alpha.8 this counter was the wall time of the whole commit;
+until store format 3 it timed reference counting.
 
-`state_gc_stored_bytes` counts encoded object values; with
+Store format 3 removed `state_gc_suspended`, `state_gc_epoch`,
+`state_gc_live_bytes`, `state_gc_pending_release`,
+`state_gc_queued_objects`, `state_gc_queued_bytes`,
+`state_gc_shared_entries`, `state_gc_phantom_entries`,
+`state_gc_last_released`, `state_gc_last_eligible`,
+`state_gc_released_total` and `state_gc_resurrected_total`: there are no
+reference counts, queues or shared objects any more.
+
+`state_gc_stored_bytes` counts stored object values; with
 `db_file_allocated_bytes` it shows how much of the file is B-tree slack and
 free pages without a table walk.
 
@@ -236,19 +255,20 @@ file.
 
 - `db_objects_written_total` and `db_objects_written_bytes_total`, labels
   `database`, `space`: objects newly stored by committed batches, and their
-  encoded bytes (values only, the unit of `state_gc_stored_bytes`). An
-  object that was already stored is not counted again.
+  stored bytes (values only, the unit of `state_gc_stored_bytes`). Every
+  reference stores its own object, so equal objects count each time.
 - `db_object_reads_total` and `db_object_read_bytes_total`, labels
   `database`, `space`: answered object reads (found or absent) and the bytes
   returned. These are reads that reached the store: a trie node the engine
-  cache holds is never read. Reads inside a commit (garbage collection
-  planning) use the write transaction and are not counted.
+  cache holds is never read. The release walk reads through the cache like
+  any read; deletions inside a commit use the write transaction and are
+  not counted.
 - `db_record_reads_total`, `db_record_read_bytes_total`,
   `db_records_written_total`, label `database`: the same for records
   (blocks, manifests, inclusions, block index, metadata).
 - `db_entries_removed_total`, label `database`: records and objects removed
-  by committed batches (record expiry). Objects deleted by garbage
-  collection are counted in `state_gc_deleted_total` instead.
+  by committed batches: expired records, and the objects collection
+  deleted (also in `state_gc_deleted_total`).
 
 `space` is `catalog`, `host` or `namespace`. `namespace` is the sum over
 every namespace: namespace ids are never labels. In `node.redb` the objects
@@ -360,7 +380,7 @@ rate(rogue_one_state_cache_hits_total[5m])
 sum by (job) (rate(rogue_one_state_cache_miss_read_seconds_total[5m]))
 / sum by (job) (rate(rogue_one_state_cache_misses_total[5m]))
 
-# Share of the state commit time spent on garbage collection work.
+# Share of the state commit time spent on the store's collection work.
 sum by (job) (rate(rogue_one_state_gc_seconds_total[5m]))
 / sum by (job) (rate(rogue_one_db_operation_duration_seconds_sum{database="state",layer="store",operation="commit"}[5m]))
 ```

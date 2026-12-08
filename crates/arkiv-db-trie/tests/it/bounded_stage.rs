@@ -8,8 +8,8 @@ use std::sync::{
 };
 
 use arkiv_db_trie::{
-    CodecError, MemoryNodeStore, MemoryOnly, MerkleMap, ObjectId, ObjectSink, Probe, StageBudget,
-    StageError, Staged, TrieValue, TryObjectSink,
+    CodecError, Locator, MemoryNodeStore, MemoryOnly, MerkleMap, ObjectId, ObjectSink, Probe,
+    StageBudget, StageError, Staged, TrieValue, TryObjectSink,
 };
 
 #[derive(Clone)]
@@ -94,13 +94,12 @@ impl Sink {
 
 impl TryObjectSink for Sink {
     type Error = Error;
-    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<(), Error> {
+    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<Locator, Error> {
         self.calls += 1;
         if self.calls > self.allowed_calls {
             return Err(Error::Full);
         }
-        self.objects.record(id, bytes);
-        Ok(())
+        Ok(self.objects.record(id, bytes))
     }
 }
 
@@ -131,7 +130,11 @@ fn oversize_overflow_and_zero_visit_budget_never_encode() {
         );
         let mut sink = Sink::new(usize::MAX);
         assert_eq!(
-            map.try_stage_with(&mut sink, &mut StageBudget::new(0), &mut |_, _, _| Ok(())),
+            map.try_stage_with(
+                &mut sink,
+                &mut StageBudget::new(0),
+                &mut |_, _, _, _| Ok(())
+            ),
             Err(Error::Stage(StageError::VisitLimit))
         );
         assert_eq!(sink.calls, 0);
@@ -170,7 +173,7 @@ fn bucket_boundaries<const N: usize>() {
         let size = reference
             .objects()
             .iter()
-            .map(|(_, bytes)| bytes.len())
+            .map(|object| object.canonical().len())
             .max()
             .unwrap();
         let visits = reference.len() as u64;
@@ -196,7 +199,7 @@ fn full_bucket_rlp_and_path_overhead_is_counted_at_boundaries() {
     let map = one(vec![1]);
     let mut actual = Staged::new();
     map.stage(&mut actual);
-    let size = actual.objects()[0].1.len();
+    let size = actual.objects()[0].canonical().len();
     assert!(matches!(
         map.preflight_with(size, &mut StageBudget::new(1), &mut byte_size),
         Err(StageError::ObjectTooLarge { .. })
@@ -247,8 +250,11 @@ impl<V: TrieValue> TrieValue for Nested<V> {
     fn decode(_: &[u8]) -> Result<Self, CodecError> {
         Err(CodecError::new("test-only nested value"))
     }
-    fn stage_nested(&self, sink: &mut dyn ObjectSink) {
-        self.0.stage(sink);
+    fn nested_count(&self) -> usize {
+        usize::from(!self.0.is_empty())
+    }
+    fn stage_nested(&self, sink: &mut dyn ObjectSink, locators: &mut Vec<Locator>) {
+        locators.extend(self.0.stage(sink));
     }
 }
 
@@ -282,9 +288,10 @@ fn nested_preflight_shares_the_budget_and_precedes_indirect_hashing() {
 
 #[test]
 fn sink_and_nested_errors_stop_at_the_first_failure() {
-    // One bucket holding three values of 100 bytes: the walk records the
-    // bucket, then for each entry its value object and then its nested
-    // callback.
+    // One bucket holding three values of 100 bytes: the walk visits the
+    // bucket, then for each entry visits its value object, calls its nested
+    // callback and records it, and records the bucket last (children
+    // before parents).
     let mut map: MerkleMap<[u8; 1], Vec<u8>> = MerkleMap::new();
     for key in [0x10, 0x20, 0x30] {
         map = map
@@ -298,7 +305,7 @@ fn sink_and_nested_errors_stop_at_the_first_failure() {
     let mut callbacks = 0;
     let mut budget = StageBudget::new(4);
     assert_eq!(
-        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _| {
+        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _, _| {
             callbacks += 1;
             Ok(())
         }),
@@ -306,29 +313,29 @@ fn sink_and_nested_errors_stop_at_the_first_failure() {
     );
     assert_eq!(sink.calls, 2);
     assert_eq!(sink.objects.len(), 1);
-    assert_eq!(budget.visited(), 2);
-    assert_eq!(callbacks, 0);
+    assert_eq!(budget.visited(), 3);
+    assert_eq!(callbacks, 2);
 
     let mut sink = Sink::new(usize::MAX);
     let mut budget = StageBudget::new(4);
     assert_eq!(
-        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _| Err(Error::Nested)),
+        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _, _| Err(Error::Nested)),
         Err(Error::Nested)
     );
-    assert_eq!(sink.calls, 2);
+    assert_eq!(sink.calls, 0);
     assert_eq!(budget.visited(), 2);
 
     let mut sink = Sink::new(usize::MAX);
     let mut budget = StageBudget::new(2);
     let mut callbacks = 0;
     assert_eq!(
-        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _| {
+        map.try_stage_with(&mut sink, &mut budget, &mut |_, _, _, _| {
             callbacks += 1;
             Ok(())
         }),
         Err(Error::Stage(StageError::VisitLimit))
     );
-    assert_eq!(sink.calls, 2);
+    assert_eq!(sink.calls, 1);
     assert_eq!(callbacks, 1);
     assert_eq!(budget.visited(), 2);
 }
@@ -349,7 +356,7 @@ fn extension_and_branch_framing_are_checked_against_the_object_ceiling() {
     let largest = objects
         .objects()
         .iter()
-        .map(|(_, bytes)| bytes.len())
+        .map(|object| object.canonical().len())
         .max()
         .unwrap();
     // The branch: sixteen hash references and the weight (82 18 00) under
@@ -386,18 +393,18 @@ fn committed_inline_children_are_not_preflighted_or_reencoded() {
             .0;
     }
     let mut objects = Staged::new();
-    map.stage(&mut objects);
+    let root = map.stage(&mut objects);
     assert_eq!(objects.len(), 1);
     let mut store = MemoryNodeStore::new();
     store.commit(&objects);
     let updated = map
-        .to_stored()
+        .to_stored(root)
         .insert(&key(0x70), vec![0x82], &store, &mut Probe::new())
         .unwrap()
         .0;
-    let mut updated_objects = Staged::new();
+    let mut updated_objects = store.staging();
     updated.stage(&mut updated_objects);
-    let ceiling = updated_objects.objects()[0].1.len();
+    let ceiling = updated_objects.objects()[0].canonical().len();
     let reads = store.reads();
     // New: the extension, the branch and the updated bucket; the other
     // bucket is the committed inline child and neither visited nor encoded.
@@ -413,8 +420,11 @@ fn committed_inline_children_are_not_preflighted_or_reencoded() {
     assert_eq!(values, 1);
     assert_eq!(budget.visited(), 3);
     let mut actual = Sink::new(1);
+    actual.objects = store.staging();
     updated
-        .try_stage_with(&mut actual, &mut StageBudget::new(3), &mut |_, _, _| Ok(()))
+        .try_stage_with(&mut actual, &mut StageBudget::new(3), &mut |_, _, _, _| {
+            Ok(())
+        })
         .unwrap();
     assert_eq!(actual.objects.objects(), updated_objects.objects());
     assert_eq!(store.reads(), reads);
@@ -434,11 +444,8 @@ fn staging_spends_the_preflight_visits_and_skips_committed_subtrees() {
             .unwrap()
             .0;
     }
-    let mut initial = Staged::new();
-    map.stage(&mut initial);
     let mut store = MemoryNodeStore::new();
-    store.commit(&initial);
-    let stored = map.to_stored();
+    let stored = store.commit_map(&map);
     let updated = stored
         .insert(&[0, 3], vec![0x81; 60], &store, &mut Probe::new())
         .unwrap()
@@ -452,9 +459,11 @@ fn staging_spends_the_preflight_visits_and_skips_committed_subtrees() {
     let preflight_visits = budget.visited();
     let mut budget = StageBudget::new(preflight_visits);
     updated
-        .try_stage_with(&mut Sink::new(usize::MAX), &mut budget, &mut |_, _, _| {
-            Ok(())
-        })
+        .try_stage_with(
+            &mut Sink::new(usize::MAX),
+            &mut budget,
+            &mut |_, _, _, _| Ok(()),
+        )
         .unwrap();
     assert_eq!(budget.visited(), preflight_visits);
     assert_eq!(store.reads(), before);
@@ -472,13 +481,16 @@ fn staging_spends_the_preflight_visits_and_skips_committed_subtrees() {
         .try_stage_with(
             &mut Sink::new(0),
             &mut StageBudget::new(0),
-            &mut |_, _, _| panic!("stored nested callback"),
+            &mut |_, _, _, _| panic!("stored nested callback"),
         )
         .unwrap();
 }
 
+/// The same canonical bucket is two stored forms: as a plain value it holds
+/// no locator, as a value naming a nested map it holds the nested root's.
+/// The value type decides, never the bytes, and nothing is shared.
 #[test]
-fn nested_maps_stage_even_when_the_outer_object_was_already_recorded() {
+fn equal_canonical_bytes_get_the_locators_their_value_type_names() {
     let nested = Nested(one(vec![0x81; 64]));
     let outer = one(nested.clone());
     outer
@@ -491,20 +503,35 @@ fn nested_maps_stage_even_when_the_outer_object_was_already_recorded() {
     assert_eq!(outer.root_hash(), plain.root_hash());
     let mut actual = Sink::new(usize::MAX);
     let mut budget = StageBudget::new(3);
-    plain
-        .try_stage_with(&mut actual, &mut budget, &mut |_, _, _| Ok(()))
+    let plain_root = plain
+        .try_stage_with(&mut actual, &mut budget, &mut |_, _, _, _| Ok(()))
         .unwrap();
-    outer
-        .try_stage_with(&mut actual, &mut budget, &mut |nested, sink, budget| {
-            nested.0.try_stage_with(sink, budget, &mut |_, _, _| Ok(()))
-        })
+    let outer_root = outer
+        .try_stage_with(
+            &mut actual,
+            &mut budget,
+            &mut |nested, sink, budget, locators| {
+                locators.extend(
+                    nested
+                        .0
+                        .try_stage_with(sink, budget, &mut |_, _, _, _| Ok(()))?,
+                );
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(actual.calls, 3);
-    assert_eq!(actual.objects.len(), 2);
+    assert_eq!(actual.objects.len(), 3, "nothing is shared");
     assert_eq!(budget.visited(), 3);
-    let mut expected = Staged::new();
+    let objects = actual.objects.objects();
+    // Plain bucket, then the nested map's bucket, then the outer bucket.
+    assert_eq!((plain_root, outer_root), (Some(1), Some(3)));
+    assert_eq!(objects[0].canonical(), objects[2].canonical());
+    assert_eq!(objects[0].locators(), Vec::<Locator>::new());
+    assert_eq!(objects[2].locators(), vec![2]);
+    let mut expected = Staged::starting_at(2);
     outer.stage(&mut expected);
-    assert_eq!(actual.objects.objects(), expected.objects());
+    assert_eq!(&objects[1..], expected.objects());
 }
 
 #[test]
@@ -520,12 +547,12 @@ fn short_roots_are_emitted_and_every_value_of_a_new_bucket_is_visited() {
         .unwrap();
     let mut sink = Sink::new(1);
     let mut callbacks = 0;
-    map.try_stage_with(&mut sink, &mut StageBudget::new(1), &mut |_, _, _| {
+    map.try_stage_with(&mut sink, &mut StageBudget::new(1), &mut |_, _, _, _| {
         callbacks += 1;
         Ok(())
     })
     .unwrap();
     assert_eq!(sink.calls, 1);
     assert_eq!(callbacks, 2);
-    assert!(sink.objects.objects()[0].1.len() < 32);
+    assert!(sink.objects.objects()[0].stored.len() < 32);
 }

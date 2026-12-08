@@ -331,8 +331,9 @@ budget bounds that again.
 
 A pinned snapshot is consistent while blocks are produced: it fixes one
 published state header, every trie node below it is a committed,
-content-addressed and hash-verified object that later commits never change or
-delete, and the decoded-node cache is keyed by object id. The snapshot pins
+hash-verified object under its own locator that later commits never change
+and delete only once no retained snapshot or pinned reader reaches it, and
+the decoded-node cache is keyed by locator and object id. The snapshot pins
 its height against retention while it is read. The read's object reads share
 one redb read transaction (a read session on the read's blocking thread,
 begun by its first object read and ended with the job); an object that

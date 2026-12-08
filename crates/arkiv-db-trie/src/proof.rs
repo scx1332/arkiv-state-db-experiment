@@ -148,11 +148,11 @@ where
             Err(TrieError::inconsistent("an inline value has no value object").into())
         }
         Held::Object(object) => Ok(object.encoding()),
-        Held::Stored(id) => {
+        Held::Stored(at) => {
+            at.located()?;
             probe.loads += 1;
-            let bytes = loader.read(id)?.ok_or(TrieError::Missing { id: *id })?;
-            check_value_object(id, &bytes)?;
-            Ok(bytes)
+            let bytes = loader.read(at)?.ok_or(TrieError::Missing { id: at.id })?;
+            Ok(check_value_object(at, &bytes)?.to_vec())
         }
     }
 }

@@ -11,8 +11,8 @@ use std::{
 };
 
 use arkiv_db::{
-    B256, Budget, Engine, EngineError, MapKind, PriceSchedule, Projection, Query, Snapshot,
-    StateHeader, StorageError, StorageErrorKind, Term, Value, decode_exact,
+    B256, Budget, Engine, EngineError, MapKind, PriceSchedule, Projection, Query, RootLocators,
+    Snapshot, StateHeader, StorageError, StorageErrorKind, Term, Value, decode_exact,
     durable::{
         DurableEngine, DurableError, EngineManifest, Initialization, Options, Publication,
         Recovery, WriterState,
@@ -21,11 +21,12 @@ use arkiv_db::{
 use arkiv_db_memory::MemoryVersionedStore;
 use arkiv_db_storage::{
     testing::{CommitFault, FaultyStore},
-    versioned::{
-        CommitBatch, CommitOutcome, Head, Health, ObjectId, SpaceId, Table, VersionedStore,
-    },
+    versioned::{CommitBatch, CommitOutcome, Head, Health, SpaceId, Table, VersionedStore},
 };
-use arkiv_db_trie::{EMPTY_ROOT_HASH, MemoryOnly, MerkleMap, Probe, Staged, TrieKey};
+use arkiv_db_trie::{
+    CodecError, EMPTY_ROOT_HASH, Locator, MemoryOnly, MerkleMap, ObjectSink, Probe, Staged,
+    TrieKey, TrieValue,
+};
 
 use crate::support::{
     durable::{
@@ -118,7 +119,7 @@ fn a_failed_store_and_every_recovery_reach_the_cached_manifests() {
     }
     // A recovery forgets them: height 1 is read and validated again.
     assert_eq!(engine.recover().unwrap(), Recovery::Ready);
-    assert_eq!(opened(&engine, 1), (3, b"old".to_vec()));
+    assert_eq!(opened(&engine, 1), (4, b"old".to_vec()));
     assert_eq!(opened(&engine, 1), (0, b"old".to_vec()));
     assert_eq!(opened(&engine, 2), (0, b"new".to_vec()));
     // So does the recovery of a prepared publication.
@@ -130,7 +131,7 @@ fn a_failed_store_and_every_recovery_reach_the_cached_manifests() {
         Publication::Indeterminate(_)
     ));
     assert_eq!(engine.recover_pending().unwrap(), Recovery::RetryPrepared);
-    assert_eq!(opened(&engine, 1), (3, b"old".to_vec()));
+    assert_eq!(opened(&engine, 1), (4, b"old".to_vec()));
     assert_eq!(opened(&engine, 2), (0, b"new".to_vec()));
 }
 
@@ -495,7 +496,7 @@ fn a_store_of_an_earlier_layout_is_refused_naming_both_versions() {
 fn missing_corrupt_and_oversized_objects_are_never_absence_answers() {
     for corruption in [None, Some(vec![0; 20]), Some(vec![0; 1024 * 1024 + 1])] {
         let (store, engine) = corruptible();
-        let root = engine.head_snapshot().state_header().catalog_root.0;
+        let root = engine.head_roots().catalog.unwrap();
         let cached_before = engine.stats().cache.entries;
         store.override_object(SpaceId::Catalog, root, corruption.clone());
         let error = engine
@@ -529,7 +530,8 @@ fn unexpected_head_during_recovery_is_fenced_and_cannot_rebase_pending_work() {
             Head {
                 height: parent.height + 7,
                 hash: [0xcc; 32]
-            }
+            },
+            store.inner().next_locator().unwrap(),
         )),
         CommitOutcome::Committed
     );
@@ -714,7 +716,7 @@ fn exact_preparation_boundaries_accept_and_one_less_rejects() {
                 ..Options::default()
             },
             Options {
-                prepare_objects: stats.unique_objects - deficit,
+                prepare_objects: stats.objects - deficit,
                 ..Options::default()
             },
             Options {
@@ -835,7 +837,9 @@ fn identical_object_hashes_in_other_namespaces_cannot_fill_a_missing_object() {
         .0;
     assert_eq!(first_root, second_root);
     assert_eq!(value(&snapshot), b"same");
-    store.override_object(SpaceId::Namespace(2), second_root.0, None);
+    let second_at = snapshot_locator(&snapshot, second);
+    let _ = second_root;
+    store.override_object(SpaceId::Namespace(2), second_at, None);
     assert_eq!(
         snapshot
             .try_get(second, b"key", Budget::unlimited())
@@ -845,6 +849,40 @@ fn identical_object_hashes_in_other_namespaces_cannot_fill_a_missing_object() {
     );
 }
 
+/// The locator of the root of `namespace`'s raw record map in `snapshot`,
+/// as its catalog leaf names it.
+fn snapshot_locator(snapshot: &Snapshot, namespace: arkiv_db::NamespaceId) -> Locator {
+    snapshot
+        .try_namespace_root_locators(namespace)
+        .unwrap()
+        .unwrap()[0]
+        .unwrap()
+}
+
+/// A raw value that names the nested roots at the given locators, as an
+/// engine value naming committed maps does: for crafted catalog leaves and
+/// term entries.
+#[derive(Clone, Debug)]
+struct Naming(Vec<u8>, Vec<Locator>);
+
+impl TrieValue for Naming {
+    fn encode(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+
+    fn decode(_: &[u8]) -> Result<Self, CodecError> {
+        Err(CodecError::new("written only"))
+    }
+
+    fn nested_count(&self) -> usize {
+        self.1.len()
+    }
+
+    fn stage_nested(&self, _: &mut dyn ObjectSink, locators: &mut Vec<Locator>) {
+        locators.extend_from_slice(&self.1);
+    }
+}
+
 fn raw_map<K: TrieKey>(key: &K, value: Vec<u8>) -> MerkleMap<K, Vec<u8>> {
     MerkleMap::new()
         .insert(key, value, &MemoryOnly, &mut Probe::new())
@@ -852,26 +890,43 @@ fn raw_map<K: TrieKey>(key: &K, value: Vec<u8>) -> MerkleMap<K, Vec<u8>> {
         .0
 }
 
-fn objects<K: TrieKey>(
-    map: &MerkleMap<K, Vec<u8>>,
-    space: SpaceId,
-) -> Vec<(SpaceId, ObjectId, Vec<u8>)> {
-    let mut staged = Staged::new();
-    map.stage(&mut staged);
-    staged
-        .into_objects()
-        .into_iter()
-        .map(|(id, bytes)| (space, id.0, bytes))
-        .collect()
+fn naming_map<K: TrieKey>(key: &K, value: Vec<u8>, nested: Vec<Locator>) -> MerkleMap<K, Naming> {
+    MerkleMap::new()
+        .insert(key, Naming(value, nested), &MemoryOnly, &mut Probe::new())
+        .unwrap()
+        .0
 }
 
-fn crafted_snapshot(header: StateHeader, objects: Vec<(SpaceId, ObjectId, Vec<u8>)>) -> Snapshot {
-    crafted_engine(header, objects, Options::default()).head_snapshot()
+/// Crafted objects of several maps under one counter, from locator 1 (the
+/// crafted state's file holds no other object).
+#[derive(Default)]
+struct Crafted {
+    objects: Vec<(SpaceId, Locator, Vec<u8>)>,
+}
+
+impl Crafted {
+    /// Stages `map` into `space`; returns its root's locator.
+    fn map<K: TrieKey, V: TrieValue>(&mut self, map: &MerkleMap<K, V>, space: SpaceId) -> Locator {
+        let mut staged = Staged::starting_at(self.objects.len() as u64 + 1);
+        let root = map.stage(&mut staged).unwrap();
+        self.objects.extend(
+            staged
+                .into_objects()
+                .into_iter()
+                .map(|object| (space, object.locator, object.stored)),
+        );
+        root
+    }
+}
+
+fn crafted_snapshot(header: StateHeader, crafted: Crafted, roots: RootLocators) -> Snapshot {
+    crafted_engine(header, crafted.objects, roots, Options::default()).head_snapshot()
 }
 
 fn crafted_engine(
     header: StateHeader,
-    objects: Vec<(SpaceId, ObjectId, Vec<u8>)>,
+    objects: Vec<(SpaceId, Locator, Vec<u8>)>,
+    roots: RootLocators,
     options: Options,
 ) -> DurableEngine {
     let store = Arc::new(MemoryVersionedStore::new());
@@ -891,9 +946,15 @@ fn crafted_engine(
             height: 1,
             hash: manifest.id().0,
         },
+        store.next_locator().unwrap(),
     );
     batch.objects = objects;
     batch.put_record(Table::Manifests, 1_u64.to_be_bytes(), manifest.envelope());
+    batch.put_record(
+        Table::Meta,
+        "engine/state-roots/0000000000000001",
+        roots.encode().to_vec(),
+    );
     batch.put_record(Table::BlockIndex, manifest.id().0, 1_u64.to_be_bytes());
     assert_eq!(store.commit(&batch), CommitOutcome::Committed);
     let before = store.stats().object_reads();
@@ -910,7 +971,11 @@ fn zero_cache_bytes_never_retains_even_hash_valid_empty_objects() {
     header.host_len = 1;
     let engine = crafted_engine(
         header,
-        vec![(SpaceId::Host, empty_hash.0, Vec::new())],
+        vec![(SpaceId::Host, 1, Vec::new())],
+        RootLocators {
+            catalog: None,
+            host: Some(1),
+        },
         Options {
             cache_bytes: 0,
             ..Options::default()
@@ -932,18 +997,22 @@ fn zero_cache_bytes_never_retains_even_hash_valid_empty_objects() {
     assert_eq!(stats.retained_bytes, 0);
 }
 
-fn catalog(handles: [(B256, u64); 4]) -> MerkleMap<u64, Vec<u8>> {
+/// A catalog of namespace 1 whose leaf names the four maps `handles`
+/// (root, entries, root locator).
+fn catalog(handles: [(B256, u64, Option<Locator>); 4]) -> MerkleMap<u64, Naming> {
     let mut leaf = 1_u64.to_be_bytes().to_vec();
     leaf.extend(5_u32.to_be_bytes());
     leaf.extend(b"alpha");
     leaf.extend(OWNER.as_bytes());
     leaf.extend(0_u64.to_be_bytes());
     leaf.extend(2_u64.to_be_bytes());
-    for (root, len) in handles {
+    let mut nested = Vec::new();
+    for (root, len, locator) in handles {
         leaf.extend(root);
         leaf.extend(len.to_be_bytes());
+        nested.extend(locator);
     }
-    raw_map(&1_u64, leaf)
+    naming_map(&1_u64, leaf, nested)
 }
 
 #[test]
@@ -952,7 +1021,16 @@ fn content_addressed_but_malformed_host_row_and_posting_values_are_corruption() 
     let mut header = genesis().initial_header();
     header.host_root = host.root_hash();
     header.host_len = 1;
-    let snapshot = crafted_snapshot(header, objects(&host, SpaceId::Host));
+    let mut crafted = Crafted::default();
+    let host_at = crafted.map(&host, SpaceId::Host);
+    let snapshot = crafted_snapshot(
+        header,
+        crafted,
+        RootLocators {
+            catalog: None,
+            host: Some(host_at),
+        },
+    );
     assert_eq!(
         snapshot.try_host_get(&[0; 32]).unwrap_err().kind,
         StorageErrorKind::Corrupt
@@ -961,20 +1039,28 @@ fn content_addressed_but_malformed_host_row_and_posting_values_are_corruption() 
     let key = key(b"r");
     let keys = raw_map(&[1, b'r'], 1_u64.to_be_bytes().to_vec());
     let rows = raw_map(&1_u64, vec![1, b'r', 0, 0, 0, 1]); // One cell with no encoding.
+    let mut crafted = Crafted::default();
+    let keys_at = crafted.map(&keys, SpaceId::Namespace(1));
+    let rows_at = crafted.map(&rows, SpaceId::Namespace(1));
     let directory = catalog([
-        (EMPTY_ROOT_HASH, 0),
-        (keys.root_hash(), 1),
-        (rows.root_hash(), 1),
-        (EMPTY_ROOT_HASH, 0),
+        (EMPTY_ROOT_HASH, 0, None),
+        (keys.root_hash(), 1, Some(keys_at)),
+        (rows.root_hash(), 1, Some(rows_at)),
+        (EMPTY_ROOT_HASH, 0, None),
     ]);
     let mut header = genesis().initial_header();
     header.catalog_root = directory.root_hash();
     header.catalog_len = 1;
     header.next_namespace = 2;
-    let mut all = objects(&directory, SpaceId::Catalog);
-    all.extend(objects(&keys, SpaceId::Namespace(1)));
-    all.extend(objects(&rows, SpaceId::Namespace(1)));
-    let snapshot = crafted_snapshot(header, all);
+    let catalog_at = crafted.map(&directory, SpaceId::Catalog);
+    let snapshot = crafted_snapshot(
+        header,
+        crafted,
+        RootLocators {
+            catalog: Some(catalog_at),
+            host: None,
+        },
+    );
     assert_eq!(
         snapshot
             .try_get_record(ns(1), &key, &Projection::ALL, Budget::unlimited())
@@ -1013,27 +1099,35 @@ fn content_addressed_but_malformed_host_row_and_posting_values_are_corruption() 
         ),
     ];
     for (what, direct, directory) in cases {
-        let value = match &directory {
-            None => direct,
-            Some(directory) => [&8u64.to_be_bytes()[..], directory.root_hash().as_slice()].concat(),
+        let mut crafted = Crafted::default();
+        let (value, nested) = match &directory {
+            None => (direct, Vec::new()),
+            Some(directory) => (
+                [&8u64.to_be_bytes()[..], directory.root_hash().as_slice()].concat(),
+                vec![crafted.map(directory, SpaceId::Namespace(1))],
+            ),
         };
-        let terms = raw_map(&term_key, value);
+        let terms = naming_map(&term_key, value, nested);
+        let terms_at = crafted.map(&terms, SpaceId::Namespace(1));
         let catalog = catalog([
-            (EMPTY_ROOT_HASH, 0),
-            (EMPTY_ROOT_HASH, 0),
-            (EMPTY_ROOT_HASH, 0),
-            (terms.root_hash(), 1),
+            (EMPTY_ROOT_HASH, 0, None),
+            (EMPTY_ROOT_HASH, 0, None),
+            (EMPTY_ROOT_HASH, 0, None),
+            (terms.root_hash(), 1, Some(terms_at)),
         ]);
         let mut header = genesis().initial_header();
         header.catalog_root = catalog.root_hash();
         header.catalog_len = 1;
         header.next_namespace = 2;
-        let mut all = objects(&catalog, SpaceId::Catalog);
-        all.extend(objects(&terms, SpaceId::Namespace(1)));
-        if let Some(directory) = &directory {
-            all.extend(objects(directory, SpaceId::Namespace(1)));
-        }
-        let snapshot = crafted_snapshot(header, all);
+        let catalog_at = crafted.map(&catalog, SpaceId::Catalog);
+        let snapshot = crafted_snapshot(
+            header,
+            crafted,
+            RootLocators {
+                catalog: Some(catalog_at),
+                host: None,
+            },
+        );
         let query = Query::all(vec![arkiv_db::Literal::of(Term::eq(
             name("kind"),
             Value::U64(1),
@@ -1053,9 +1147,15 @@ fn content_addressed_but_malformed_host_row_and_posting_values_are_corruption() 
 fn sequence_exhaustion_fails_before_hashing_staging_or_commit() {
     let (store, engine) = corruptible();
     let state = engine.head_snapshot().state_header();
+    let roots = engine.head_roots();
     drop(engine);
     // Point-read fixture for the terminal numeric sequence; no history scan
     // or 2^64 physical publications are needed to test overflow admission.
+    store.override_record(
+        Table::Meta,
+        format!("engine/state-roots/{:016x}", u64::MAX).as_bytes(),
+        Some(roots.encode().to_vec()),
+    );
     let parent_id = B256::repeat_byte(0xab);
     let manifest = EngineManifest {
         genesis: genesis().id(),
@@ -1161,7 +1261,7 @@ fn concurrent_readers_are_inside_the_store_read_at_the_same_time() {
         let (rendezvous, met, entered) = (rendezvous, met.clone(), entered.clone());
         // Only each thread's first read waits: a serialized context would
         // let the second reader in only after the first gave up.
-        move |_: SpaceId, _: &ObjectId| {
+        move |_: SpaceId, _: Locator| {
             thread_local!(static WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
             if !WAITED.with(|waited| waited.replace(true)) {
                 entered.fetch_add(1, Ordering::SeqCst);
@@ -1214,7 +1314,7 @@ fn recovery_waits_for_an_in_flight_reader() {
             at_return.clone(),
             store.clone(),
         );
-        move |_: SpaceId, _: &ObjectId| {
+        move |_: SpaceId, _: Locator| {
             // Only the first read blocks.
             if blocked.swap(true, Ordering::SeqCst) {
                 return;

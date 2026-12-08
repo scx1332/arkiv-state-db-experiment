@@ -24,16 +24,18 @@
 //! kept by default, so followers and light clients can still start from
 //! genesis, or expired with the records.
 //!
-//! Garbage collection (`arkiv_db::durable::gc`) is a property of the state
-//! file: [`collect_new_state`] turns it on when a node with a retention
-//! window creates or adopts its state, and it then stays on. An existing
-//! file without it keeps every object until `arkiv-proposer state
-//! gc-enable` counts it offline.
+//! Collection (`arkiv_db::durable::collect`) follows the retention: every
+//! commit of a node with a window lists what leaves the head and deletes it
+//! once no snapshot a reader may open reaches it. A state created with a
+//! window collects from genesis; an archive file opened with a window
+//! collects from its first such commit on, and keeps its older history
+//! until `arkiv-proposer state copy-retained` drops it. An archive
+//! collects nothing, and a file that collected never opens as an archive
+//! again.
 
 use crate::error::{Error, Result};
 use arkiv_db::{Snapshot, SnapshotId, durable::DurableEngine};
 use serde_json::{Value as Json, json};
-use std::path::Path;
 
 /// The lowest height whose state is served.
 pub fn state_floor(engine: &DurableEngine) -> u64 {
@@ -75,9 +77,8 @@ pub fn state(engine: &DurableEngine, height: u64) -> Result<Snapshot> {
 }
 
 /// Status fields describing the served state history. `stateGc` is `on`
-/// when the state file deletes what no retained snapshot reaches,
-/// `suspended` when its counts failed a check and need a rebuild, `off`
-/// when it keeps every object.
+/// when the node's commits delete what no retained snapshot reaches (a
+/// window), `off` when it keeps every object (an archive).
 pub fn status(engine: &DurableEngine) -> Json {
     let retention = engine.retention_status().retention;
     json!({
@@ -90,54 +91,13 @@ pub fn status(engine: &DurableEngine) -> Json {
     })
 }
 
-/// `on`, `suspended` or `off` (see [`status`]).
+/// `on` or `off` (see [`status`]).
 pub fn gc_mode(engine: &DurableEngine) -> &'static str {
-    match engine.gc_state() {
-        Ok(Some(state)) if state.suspended => "suspended",
-        Ok(Some(_)) => "on",
-        _ => "off",
+    if engine.collects_garbage() {
+        "on"
+    } else {
+        "off"
     }
-}
-
-/// Turns garbage collection on for a state a node with a retention window
-/// has just created or adopted (still at genesis): one scan of its
-/// objects, spilling to `run_dir/gc-seed` (removed afterwards). Archive
-/// nodes and files that already collect are left alone. A file that is
-/// past genesis without garbage collection is only reported: counting it
-/// is an offline step (`arkiv-proposer state gc-enable`), not something a
-/// restart should start unasked. Such a file was an archive: a window node
-/// collects from its genesis on.
-pub fn collect_new_state(engine: &mut DurableEngine, run_dir: &Path) -> Result<()> {
-    if engine.retention_status().retention.window().is_none() || engine.collects_garbage() {
-        return Ok(());
-    }
-    if engine.head().sequence() > 0 {
-        eprintln!(
-            "{}",
-            json!({
-                "event": "state_gc_off",
-                "reason": "the state file was an archive and keeps every object; \
-                           stop the node and run `arkiv-proposer state gc-enable --run-dir DIR`",
-            })
-        );
-        return Ok(());
-    }
-    let spill = run_dir.join("gc-seed");
-    let _ = std::fs::remove_dir_all(&spill);
-    let started = std::time::Instant::now();
-    let state = engine.enable_gc(Some(&spill))?;
-    let _ = std::fs::remove_dir_all(&spill);
-    eprintln!(
-        "{}",
-        json!({
-            "event": "state_gc_enabled",
-            "storedObjects": state.stored_objects,
-            "storedBytes": state.stored_bytes,
-            "sharedRows": state.shared,
-            "seconds": started.elapsed().as_secs_f64(),
-        })
-    );
-    Ok(())
 }
 
 /// The REST error body: `{"error":"HistoryPruned","requestedHeight":"N","stateFloor":"F"}`

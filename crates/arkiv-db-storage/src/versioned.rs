@@ -3,10 +3,16 @@
 //! Durable block production needs more than a mutable map whose failed
 //! writes leave it unchanged. This module defines the contract:
 //!
-//! - **Immutable objects**, content-addressed by [`ObjectId`] and grouped in
-//!   [`SpaceId`]s (the namespace catalog, host state, and one space per
-//!   namespace). A space is one physical table in a disk store, so the
-//!   objects of one namespace never share a B-tree with another namespace's.
+//! - **Immutable objects** under [`Locator`]s, grouped in [`SpaceId`]s (the
+//!   namespace catalog, host state, and one space per namespace). A
+//!   locator is a number from one counter per store, taken in the order
+//!   commits write their objects; a batch's objects take the next ones, so
+//!   a commit's objects are appended together. A space is one physical
+//!   table in a disk store, so the objects of one namespace never share a
+//!   B-tree with another namespace's. Objects are not shared or
+//!   deduplicated: what a commit makes unreachable is listed by its writer
+//!   and deleted by the store once no reader can open a snapshot that
+//!   holds it ([`crate::collect`]).
 //! - **Records** in five fixed [`Table`]s (metadata, blocks, manifests,
 //!   inclusion identities, block index), insert-only under
 //!   [`VersionedStore::commit`] except for explicit removals named by the
@@ -29,9 +35,10 @@
 //! `commit`: [`stage_objects`](VersionedStore::stage_objects) and
 //! [`relabel`](VersionedStore::relabel), the only one that removes records.
 //!
-//! This module uses only the standard library. It does not hash: callers
-//! supply the content address of each object, and a store that reads bytes
-//! back from a medium verifies it.
+//! This module uses only the standard library. It does not hash: an object's
+//! bytes are its stored form (canonical bytes and the locators of what it
+//! references), which the reader checks against the hash the referencing
+//! object names.
 
 use std::{
     collections::BTreeMap,
@@ -39,7 +46,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use crate::gc::{GcCommit, GcReport, GcState, GcTables, ObjectGraph};
+use crate::collect::{Collect, CollectReport, CollectorState};
 
 /// The stable identity of one durable database.
 ///
@@ -99,7 +106,7 @@ fn fallback_random() -> [u8; 16] {
     out
 }
 
-/// An object space: one group of content-addressed objects.
+/// An object space: one group of objects (the catalog, the host map, or one namespace).
 ///
 /// A durable store keeps each space in its own physical table, so reading
 /// one namespace's objects never searches a structure that holds another
@@ -115,13 +122,16 @@ pub enum SpaceId {
     Namespace(u64),
 }
 
-/// The content address of an object: `keccak256` of its bytes.
-///
-/// Callers compute it; stores that read objects back from a medium verify it
-/// and report a mismatch as [`StorageErrorKind::Corrupt`]. Committing an
-/// object under an id that is not its hash is a caller error the contract
-/// does not define.
+/// The content address of an object: `keccak256` of its canonical bytes.
+/// Stores do not key objects by it; references and checks do.
 pub type ObjectId = [u8; 32];
+
+/// Where an object is stored: a number from the store's counter, never
+/// reused while the head moves forward. Zero is not a locator.
+pub type Locator = u64;
+
+/// The locator of a fresh store's first object.
+pub const FIRST_LOCATOR: Locator = 1;
 
 /// The durable head: the sequence and identity of the last committed item.
 ///
@@ -284,60 +294,62 @@ impl Table {
 /// Everything one block commits, applied atomically or not at all.
 ///
 /// The batch applies only if the store's current head equals
-/// `expected_head` (`None`: the store has no head yet). It then puts every
-/// object if absent, inserts every record, and sets the head to `new_head`.
-/// A batch must advance the head: `new_head.height` is greater than the
-/// expected head's height. This keeps a head from ever returning to an
-/// earlier value, which [`reconcile`] relies on.
+/// `expected_head` (`None`: the store has no head yet) and its locator
+/// counter equals `first_locator`. It then inserts every object under its
+/// locator, inserts every record, applies `collect`, sets the head to
+/// `new_head` and the counter past the batch's objects. A batch must
+/// advance the head: `new_head.height` is greater than the expected head's
+/// height. This keeps a head from ever returning to an earlier value, which
+/// [`reconcile`] relies on.
 ///
-/// Duplicates inside a batch follow the same rules as duplicates against
-/// committed state: identical entries are idempotent, different bytes under
-/// the same object id or record key are a conflict.
+/// The objects take consecutive locators from `first_locator`, in order;
+/// a batch whose objects name other locators is malformed. Duplicate records
+/// inside a batch follow the same rules as duplicates against committed
+/// state: identical entries are idempotent, different values under one key
+/// are a conflict.
 ///
-/// A batch may also remove records and objects (history expiry). Removals
-/// apply before insertions, in the same atomic transaction: removing an
-/// absent entry is a no-op, and a record both removed and inserted is
-/// replaced. An object may not be both removed and put. A store with
-/// garbage collection refuses object removals: its objects belong to the
-/// collector.
+/// A batch may also remove records (history expiry). Removals apply before
+/// insertions, in the same atomic transaction: removing an absent record is
+/// a no-op, and a record both removed and inserted is replaced. Objects
+/// leave only through collection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitBatch {
     /// The head this batch builds on; `None` for the first commit.
     pub expected_head: Option<Head>,
     /// The head after this batch.
     pub new_head: Head,
-    /// Objects to put if absent.
-    pub objects: Vec<(SpaceId, ObjectId, Vec<u8>)>,
+    /// The store's locator counter before this batch: the first object's
+    /// locator.
+    pub first_locator: Locator,
+    /// Objects to insert: space, locator (`first_locator`, then each one
+    /// more) and stored form.
+    pub objects: Vec<(SpaceId, Locator, Vec<u8>)>,
     /// Records to insert.
     pub records: Vec<(Table, Vec<u8>, Vec<u8>)>,
     /// Records to remove before the insertions.
     pub remove_records: Vec<(Table, Vec<u8>)>,
-    /// Objects to remove before the insertions.
-    pub remove_objects: Vec<(SpaceId, ObjectId)>,
+    /// What left the head and what to delete; `None` keeps every object.
+    pub collect: Option<Collect>,
 }
 
 impl CommitBatch {
-    /// Creates a batch with no objects or records.
-    pub const fn new(expected_head: Option<Head>, new_head: Head) -> Self {
+    /// Creates a batch with no objects or records whose objects would start
+    /// at `first_locator`.
+    pub const fn new(expected_head: Option<Head>, new_head: Head, first_locator: Locator) -> Self {
         Self {
             expected_head,
             new_head,
+            first_locator,
             objects: Vec::new(),
             records: Vec::new(),
             remove_records: Vec::new(),
-            remove_objects: Vec::new(),
+            collect: None,
         }
     }
 
     /// Adds a record removal and returns the batch for chaining.
     pub fn remove_record(&mut self, table: Table, key: impl Into<Vec<u8>>) -> &mut Self {
         self.remove_records.push((table, key.into()));
-        self
-    }
-
-    /// Adds an object removal and returns the batch for chaining.
-    pub fn remove_object(&mut self, space: SpaceId, id: ObjectId) -> &mut Self {
-        self.remove_objects.push((space, id));
         self
     }
 
@@ -348,10 +360,16 @@ impl CommitBatch {
             .any(|(of, removed)| *of == table && removed == key)
     }
 
-    /// Adds an object and returns the batch for chaining.
-    pub fn put_object(&mut self, space: SpaceId, id: ObjectId, bytes: Vec<u8>) -> &mut Self {
-        self.objects.push((space, id, bytes));
-        self
+    /// Adds an object under the next locator and returns it.
+    pub fn push_object(&mut self, space: SpaceId, bytes: Vec<u8>) -> Locator {
+        let locator = self.next_locator();
+        self.objects.push((space, locator, bytes));
+        locator
+    }
+
+    /// The locator counter after this batch.
+    pub fn next_locator(&self) -> Locator {
+        self.first_locator + self.objects.len() as u64
     }
 
     /// Adds a record and returns the batch for chaining.
@@ -365,13 +383,14 @@ impl CommitBatch {
         self
     }
 
-    /// The object and record bytes the batch carries (keys and values),
-    /// excluding the head. Used to report write amplification.
+    /// The object and record bytes the batch carries (locators, stored
+    /// forms, keys and values), excluding the head and collection. Used to
+    /// report write amplification.
     pub fn logical_bytes(&self) -> u64 {
         let objects: usize = self
             .objects
             .iter()
-            .map(|(_, id, bytes)| id.len() + bytes.len())
+            .map(|(_, _, bytes)| 8 + bytes.len())
             .sum();
         let records: usize = self
             .records
@@ -382,8 +401,9 @@ impl CommitBatch {
     }
 
     /// Checks everything that can be decided without the store's contents:
-    /// the head advances, every record has its table's shape, and no two
-    /// entries of the batch conflict.
+    /// the head advances, the objects take consecutive locators from the
+    /// first, every record has its table's shape, and no two entries of
+    /// the batch conflict.
     ///
     /// Stores call this before touching their state, so a malformed batch is
     /// `NotCommitted` with nothing applied.
@@ -399,26 +419,12 @@ impl CommitBatch {
                 ),
             ));
         }
-        validate_objects(&self.objects)?;
+        validate_objects(self.first_locator, &self.objects)?;
         for (table, key) in &self.remove_records {
             if *table == Table::Meta && key.starts_with(RESERVED_META_PREFIX.as_bytes()) {
                 return Err(StorageError::new(
                     StorageErrorKind::Incompatible,
                     "meta record removal uses the store's reserved prefix",
-                ));
-            }
-        }
-        if !self.remove_objects.is_empty() {
-            let removed: std::collections::BTreeSet<_> = self.remove_objects.iter().collect();
-            if let Some((space, id, _)) = self
-                .objects
-                .iter()
-                .find(|(space, id, _)| removed.contains(&(*space, *id)))
-            {
-                return Err(StorageError::new(
-                    StorageErrorKind::Incompatible,
-                    format!("object {} is both put and removed", hex_prefix(id))
-                        + &format!(" in {space:?}"),
                 ));
             }
         }
@@ -429,30 +435,68 @@ impl CommitBatch {
                 return Err(record_conflict(*table, key));
             }
         }
+        if let Some(collect) = &self.collect {
+            let mut dead = std::collections::BTreeSet::new();
+            for entry in &collect.dead {
+                if entry.1 == 0 || entry.1 >= self.first_locator || !dead.insert(*entry) {
+                    return Err(StorageError::new(
+                        StorageErrorKind::Incompatible,
+                        format!(
+                            "dead list entry {:?} at {} is not a stored object listed once",
+                            entry.0, entry.1
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
 
-/// Checks that no two of `objects` put different bytes under one id of one
-/// space: the object half of [`CommitBatch::validate`].
-pub fn validate_objects(objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> Result<(), StorageError> {
-    let mut seen: BTreeMap<(SpaceId, &ObjectId), &[u8]> = BTreeMap::new();
-    for (space, id, bytes) in objects {
-        if *seen.entry((*space, id)).or_insert(bytes) != bytes.as_slice() {
-            return Err(object_conflict(*space, id));
+/// Checks that `objects` take consecutive locators from `first` (zero is
+/// not a locator): the object half of [`CommitBatch::validate`].
+pub fn validate_objects(
+    first: Locator,
+    objects: &[(SpaceId, Locator, Vec<u8>)],
+) -> Result<(), StorageError> {
+    if first == 0 {
+        return Err(StorageError::new(
+            StorageErrorKind::Incompatible,
+            "locator zero is not a locator",
+        ));
+    }
+    for (index, (space, locator, _)) in objects.iter().enumerate() {
+        if *locator != first + index as u64 {
+            return Err(StorageError::new(
+                StorageErrorKind::Incompatible,
+                format!(
+                    "object {index} of the batch in {space:?} is at locator {locator}, not {}",
+                    first + index as u64
+                ),
+            ));
         }
     }
     Ok(())
 }
 
+/// The `Conflict` error for a batch whose first locator is not the store's
+/// counter.
+pub fn locator_mismatch(expected: Locator, actual: Locator) -> StorageError {
+    StorageError::new(
+        StorageErrorKind::Conflict,
+        format!("batch starts at locator {expected}, the store's counter is {actual}"),
+    )
+}
+
 /// A one-time relabelling of a private store ([`VersionedStore::relabel`]).
 ///
-/// It replaces every record and the head of a store and keeps its objects.
-/// The store must have exactly `expected_head` and hold exactly the `retired`
-/// records, byte for byte, besides the store's own metadata. All of them are
-/// removed, and `batch` is then applied as the store's first commit: its
-/// `expected_head` is `None`, its objects are put if absent and its records
-/// are inserted into the emptied tables.
+/// It replaces every record and the head of a store and keeps its objects
+/// and locator counter. The store must have exactly `expected_head` and
+/// hold exactly the `retired` records, byte for byte, besides the store's
+/// own metadata. All of them are removed, and `batch` is then applied as
+/// the store's first commit: its `expected_head` is `None`, its objects
+/// continue the counter and its records are inserted into the emptied
+/// tables. A relabelling batch collects nothing.
 ///
 /// This is the only operation that removes records or gives a head a value
 /// that does not advance. It lets a privately built store become a database
@@ -480,6 +524,12 @@ impl Relabel {
             ));
         }
         self.batch.validate()?;
+        if self.batch.collect.is_some() {
+            return Err(StorageError::new(
+                StorageErrorKind::Incompatible,
+                "a relabelling batch collects nothing",
+            ));
+        }
         let mut keys = std::collections::BTreeSet::new();
         for (table, key, value) in &self.retired {
             table.check_record(key, value)?;
@@ -518,14 +568,11 @@ pub fn copy_bounded(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, StorageEr
     Ok(bytes.to_vec())
 }
 
-/// The `Conflict` error for different bytes under one object id.
-pub fn object_conflict(space: SpaceId, id: &ObjectId) -> StorageError {
+/// The `Conflict` error for an object stored where one already is.
+pub fn object_conflict(space: SpaceId, locator: Locator) -> StorageError {
     StorageError::new(
         StorageErrorKind::Conflict,
-        format!(
-            "object {} in {space:?} already holds different bytes",
-            hex_prefix(id)
-        ),
+        format!("locator {locator} in {space:?} already holds an object"),
     )
 }
 
@@ -553,13 +600,10 @@ pub fn head_mismatch(expected: Option<Head>, actual: Option<Head>) -> StorageErr
     )
 }
 
-fn missing_object(space: SpaceId, id: &ObjectId) -> StorageError {
+fn missing_object(space: SpaceId, locator: Locator) -> StorageError {
     StorageError::new(
         StorageErrorKind::Missing,
-        format!(
-            "referenced object {} is absent from {space:?}",
-            hex_prefix(id)
-        ),
+        format!("referenced object at locator {locator} is absent from {space:?}"),
     )
 }
 
@@ -664,55 +708,49 @@ impl std::error::Error for StorageError {}
 
 /// Fallible reads of committed immutable objects.
 ///
-/// This is the only access lazy engine structures need: an object id stored
-/// in a committed structure is loaded on demand from its space.
+/// This is the only access lazy engine structures need: a reference stored
+/// in a committed structure names an object's locator, loaded on demand
+/// from its space.
 pub trait ObjectReader: Send + Sync {
-    /// Returns the bytes committed under `id` in `space`, or `None` if no
-    /// committed object in that space has this id.
+    /// Returns the stored form committed at `locator` in `space`, or `None`
+    /// if no committed object in that space has this locator.
     ///
     /// `Ok(None)` is an authoritative answer about committed state; a store
     /// that cannot answer returns an error instead. Objects in other spaces
-    /// are never consulted.
-    fn read_object(&self, space: SpaceId, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
-        self.read_object_bounded(space, id, usize::MAX)
+    /// are never consulted. The store does not check the bytes: the reader
+    /// checks the canonical part against the hash the reference names.
+    fn read_object(
+        &self,
+        space: SpaceId,
+        locator: Locator,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.read_object_bounded(space, locator, usize::MAX)
     }
 
     /// Reads an object only if its stored length is at most `max_bytes`.
     ///
     /// Implementations check the stored value's length **before** copying
-    /// it into the returned buffer, hashing it, or decoding it. An oversized
-    /// value is [`StorageErrorKind::Corrupt`], not absence or a truncated
-    /// answer. The limit is inclusive; zero permits an empty value. This
-    /// bounds the value copy, not the backend's page-cache or I/O buffers.
-    /// Successful and absent reads have the ordinary read's counter and
-    /// failure semantics; an oversized value is a failed read.
+    /// it into the returned buffer or decoding it. An oversized value is
+    /// [`StorageErrorKind::Corrupt`], not absence or a truncated answer. The
+    /// limit is inclusive; zero permits an empty value. This bounds the
+    /// value copy, not the backend's page-cache or I/O buffers. Successful
+    /// and absent reads have the ordinary read's counter and failure
+    /// semantics; an oversized value is a failed read.
     ///
     /// Reading first and checking the allocated `Vec` later does not
     /// satisfy the contract. Wrappers must forward this method.
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Whether every object this reader returns has been checked to hash to
-    /// its id, `keccak256(bytes) == id`, on the bytes returned (an object
-    /// that does not is an error instead). `false` by default.
-    ///
-    /// A caller that would hash the bytes again only to check them may
-    /// skip its own check when this is `true`. A wrapper that can return
-    /// bytes its inner reader did not (an override, an injected fault) must
-    /// keep the default instead of forwarding.
-    fn verifies_object_hashes(&self) -> bool {
-        false
-    }
-
     /// Loads an object that a committed structure references: absence is
     /// [`StorageErrorKind::Missing`], never `None`.
-    fn load_object(&self, space: SpaceId, id: &ObjectId) -> Result<Vec<u8>, StorageError> {
-        self.read_object(space, id)?
-            .ok_or_else(|| missing_object(space, id))
+    fn load_object(&self, space: SpaceId, locator: Locator) -> Result<Vec<u8>, StorageError> {
+        self.read_object(space, locator)?
+            .ok_or_else(|| missing_object(space, locator))
     }
 
     /// The bounded counterpart of [`load_object`](Self::load_object).
@@ -722,11 +760,11 @@ pub trait ObjectReader: Send + Sync {
     fn load_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Vec<u8>, StorageError> {
-        self.read_object_bounded(space, id, max_bytes)?
-            .ok_or_else(|| missing_object(space, id))
+        self.read_object_bounded(space, locator, max_bytes)?
+            .ok_or_else(|| missing_object(space, locator))
     }
 }
 
@@ -739,13 +777,18 @@ pub trait ObjectReader: Send + Sync {
 ///   after `Indeterminate` either all or nothing of it is durable, and which
 ///   one is decided only by reading durable state after
 ///   [`recover`](Self::recover).
-/// - Objects are put if absent, keyed by `(SpaceId, ObjectId)`: the same
-///   bytes again are idempotent, different bytes are `Conflict` and the whole
-///   batch is `NotCommitted`.
+/// - Objects are inserted under the locators the batch names, which must
+///   continue the store's counter ([`next_locator`](Self::next_locator)):
+///   a batch that starts elsewhere is `Conflict` and `NotCommitted`, as a
+///   batch built on another head is `HeadMismatch`. The counter advances
+///   with the head; a locator is never handed out twice while the head
+///   moves forward.
 /// - Records are insert-only: an identical record is idempotent, a different
-///   value is `Conflict`. Records and objects leave only through a batch's
-///   explicit removals ([`CommitBatch::remove_records`],
-///   [`CommitBatch::remove_objects`]) or [`relabel`](Self::relabel).
+///   value is `Conflict`. Records leave only through a batch's explicit
+///   removals ([`CommitBatch::remove_records`]) or [`relabel`](Self::relabel);
+///   objects only through collection ([`CommitBatch::collect`]): a dead
+///   list is deleted, objects and all, by the first commit whose horizon is
+///   at or above its height.
 /// - [`stage_objects`](Self::stage_objects) puts objects into a store that
 ///   has no head yet, outside any commit.
 /// - The head changes only by compare-and-set; a mismatch is
@@ -788,13 +831,24 @@ pub trait VersionedStore: ObjectReader {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Applies a batch atomically against the expected head.
+    /// Applies a batch atomically against the expected head and locator
+    /// counter.
     fn commit(&self, batch: &CommitBatch) -> CommitOutcome;
 
-    /// Durably stages immutable objects in an unpublished, headless store.
-    /// Rejects a published store. Idempotent retries are allowed; no records
-    /// or head are published. Callers must bound the supplied batch.
-    fn stage_objects(&self, _objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
+    /// The locator the next object gets: one above every locator handed
+    /// out ([`FIRST_LOCATOR`] for a store that has stored nothing).
+    fn next_locator(&self) -> Result<Locator, StorageError>;
+
+    /// Durably stores objects in an unpublished, headless store, at
+    /// consecutive locators from `first_locator`, which must be the
+    /// counter; advances it. Rejects a published store. Retrying a staging
+    /// that was applied is refused by the counter. No records or head are
+    /// published. Callers must bound the supplied batch.
+    fn stage_objects(
+        &self,
+        _first_locator: Locator,
+        _objects: &[(SpaceId, Locator, Vec<u8>)],
+    ) -> CommitOutcome {
         CommitOutcome::NotCommitted(StorageError::new(
             StorageErrorKind::Incompatible,
             "headless object staging unsupported",
@@ -802,9 +856,9 @@ pub trait VersionedStore: ObjectReader {
     }
 
     /// Atomically replaces every record and the head of a private store and
-    /// keeps its objects (see [`Relabel`]). The outcomes mean what they mean
-    /// for [`commit`](Self::commit); `NotCommitted` leaves the store as it
-    /// was. Stores that cannot relabel refuse.
+    /// keeps its objects and counter (see [`Relabel`]). The outcomes mean
+    /// what they mean for [`commit`](Self::commit); `NotCommitted` leaves
+    /// the store as it was. Stores that cannot relabel refuse.
     fn relabel(&self, _relabel: &Relabel) -> CommitOutcome {
         CommitOutcome::NotCommitted(StorageError::new(
             StorageErrorKind::Incompatible,
@@ -821,86 +875,46 @@ pub trait VersionedStore: ObjectReader {
     /// Clears a latched failure on success. On failure the store may be left
     /// [`Health::Failed`] with the returned error (a disk store has no handle
     /// until a later `recover` succeeds). It waits for in-flight calls to
-    /// finish, is idempotent, and can be retried after an error.
+    /// finish, is idempotent, and can be retried after an error. A store
+    /// whose undurable commits were lost returns an older head and counter:
+    /// the locators those commits used are handed out again, so nothing a
+    /// caller derived from them may be trusted afterwards.
     fn recover(&self) -> Result<Option<Head>, StorageError>;
 
     /// Physical and logical counters since the store was created (see
     /// [`StoreStats`]). Never fails.
     fn stats(&self) -> StoreStats;
 
-    /// The garbage-collection state, or `None` for a store that keeps every
-    /// object (see [`crate::gc`]). A store with garbage collection refuses
-    /// [`commit`](Self::commit), [`stage_objects`](Self::stage_objects) and
-    /// [`relabel`](Self::relabel): every head move goes through
-    /// [`commit_gc`](Self::commit_gc), so no object escapes the counts.
-    fn gc_state(&self) -> Result<Option<GcState>, StorageError> {
-        Ok(None)
-    }
+    /// The object and collection counters, kept by the commits themselves:
+    /// reading them walks nothing.
+    fn collector(&self) -> Result<CollectorState, StorageError>;
 
-    /// Applies `batch` like [`commit`](Self::commit) and, in the same
-    /// atomic transaction, updates the reference counts and deletes what
-    /// `gc` allows (see [`crate::gc::plan`]). If the counts turn out to be
-    /// inconsistent the batch is committed without collection and the
-    /// store's GC state is marked suspended. On a suspended store this is
-    /// a plain commit.
-    fn commit_gc(
-        &self,
-        _batch: &CommitBatch,
-        _gc: &GcCommit,
-        _graph: &dyn ObjectGraph,
-    ) -> CommitOutcome {
-        CommitOutcome::NotCommitted(StorageError::new(
-            StorageErrorKind::Incompatible,
-            "this store does not collect garbage",
-        ))
-    }
-
-    /// The figures of the last [`commit_gc`](Self::commit_gc) of this
-    /// handle, if any.
-    fn gc_report(&self) -> Option<GcReport> {
+    /// The figures of the last collecting commit of this handle, if any.
+    fn collect_report(&self) -> Option<CollectReport> {
         None
     }
 
-    /// Turns garbage collection on (or rebuilds its counts) for the store's
-    /// current head, whose roots are `roots`: one scan of every object
-    /// ([`crate::gc::Seeder`]). Objects no root reaches become dead at the
-    /// head's epoch, so snapshots below the head stay readable until the
-    /// caller's horizon passes the head. `spill` is a scratch directory for
-    /// stores too large to count in memory. Run with no other writer.
-    fn gc_enable(
-        &self,
-        _roots: &[(SpaceId, ObjectId)],
-        _graph: &dyn ObjectGraph,
-        _spill: Option<&std::path::Path>,
-    ) -> Result<GcState, StorageError> {
-        Err(StorageError::new(
-            StorageErrorKind::Incompatible,
-            "this store cannot collect garbage",
-        ))
-    }
+    /// Up to `limit` release-list entries, lowest sequence first.
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError>;
 
-    /// Every object and GC table, for [`crate::gc::verify`]; `None` without
-    /// garbage collection. Reads the whole store: tests and small stores.
-    fn gc_dump(&self) -> Result<Option<GcDump>, StorageError> {
-        Ok(None)
-    }
+    /// Every object, dead list and release entry, for verifiers. Reads the
+    /// whole store: tests and small stores.
+    fn dump(&self) -> Result<StoreDump, StorageError>;
 }
 
-/// Everything [`crate::gc::verify`] needs from a store.
+/// Everything a store holds besides its records and head, for verifiers
+/// ([`VersionedStore::dump`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GcDump {
-    pub objects: BTreeMap<crate::gc::GcKey, Vec<u8>>,
-    pub tables: GcTables,
-    pub state: GcState,
-}
-
-/// The `Incompatible` refusal of a plain write on a store that collects
-/// garbage.
-pub fn gc_write_refused(what: &str) -> StorageError {
-    StorageError::new(
-        StorageErrorKind::Incompatible,
-        format!("{what} is refused: the store collects garbage, use commit_gc"),
-    )
+pub struct StoreDump {
+    /// Every object by space and locator.
+    pub objects: BTreeMap<(SpaceId, Locator), Vec<u8>>,
+    /// Every dead list by height.
+    pub dead: BTreeMap<u64, Vec<(SpaceId, Locator)>>,
+    /// Every release-list entry by sequence.
+    pub release: BTreeMap<u64, Vec<u8>>,
+    /// The counter.
+    pub next_locator: Locator,
+    pub collector: CollectorState,
 }
 
 macro_rules! forward_to_pointee {
@@ -909,20 +923,17 @@ macro_rules! forward_to_pointee {
             fn read_object(
                 &self,
                 space: SpaceId,
-                id: &ObjectId,
+                locator: Locator,
             ) -> Result<Option<Vec<u8>>, StorageError> {
-                (**self).read_object(space, id)
+                (**self).read_object(space, locator)
             }
             fn read_object_bounded(
                 &self,
                 space: SpaceId,
-                id: &ObjectId,
+                locator: Locator,
                 max_bytes: usize,
             ) -> Result<Option<Vec<u8>>, StorageError> {
-                (**self).read_object_bounded(space, id, max_bytes)
-            }
-            fn verifies_object_hashes(&self) -> bool {
-                (**self).verifies_object_hashes()
+                (**self).read_object_bounded(space, locator, max_bytes)
             }
         }
 
@@ -951,8 +962,15 @@ macro_rules! forward_to_pointee {
             fn commit(&self, batch: &CommitBatch) -> CommitOutcome {
                 (**self).commit(batch)
             }
-            fn stage_objects(&self, objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
-                (**self).stage_objects(objects)
+            fn next_locator(&self) -> Result<Locator, StorageError> {
+                (**self).next_locator()
+            }
+            fn stage_objects(
+                &self,
+                first_locator: Locator,
+                objects: &[(SpaceId, Locator, Vec<u8>)],
+            ) -> CommitOutcome {
+                (**self).stage_objects(first_locator, objects)
             }
             fn relabel(&self, relabel: &Relabel) -> CommitOutcome {
                 (**self).relabel(relabel)
@@ -966,30 +984,17 @@ macro_rules! forward_to_pointee {
             fn stats(&self) -> StoreStats {
                 (**self).stats()
             }
-            fn gc_state(&self) -> Result<Option<GcState>, StorageError> {
-                (**self).gc_state()
+            fn collector(&self) -> Result<CollectorState, StorageError> {
+                (**self).collector()
             }
-            fn commit_gc(
-                &self,
-                batch: &CommitBatch,
-                gc: &GcCommit,
-                graph: &dyn ObjectGraph,
-            ) -> CommitOutcome {
-                (**self).commit_gc(batch, gc, graph)
+            fn collect_report(&self) -> Option<CollectReport> {
+                (**self).collect_report()
             }
-            fn gc_report(&self) -> Option<GcReport> {
-                (**self).gc_report()
+            fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+                (**self).release_entries(limit)
             }
-            fn gc_enable(
-                &self,
-                roots: &[(SpaceId, ObjectId)],
-                graph: &dyn ObjectGraph,
-                spill: Option<&std::path::Path>,
-            ) -> Result<GcState, StorageError> {
-                (**self).gc_enable(roots, graph, spill)
-            }
-            fn gc_dump(&self) -> Result<Option<GcDump>, StorageError> {
-                (**self).gc_dump()
+            fn dump(&self) -> Result<StoreDump, StorageError> {
+                (**self).dump()
             }
         }
     )+};
@@ -1328,31 +1333,37 @@ mod tests {
 
     #[test]
     fn validate_rejects_non_advancing_heads_and_batch_conflicts() {
-        assert!(CommitBatch::new(None, head(0, 1)).validate().is_ok());
-        let same = CommitBatch::new(Some(head(4, 1)), head(4, 2));
+        assert!(CommitBatch::new(None, head(0, 1), 1).validate().is_ok());
+        let same = CommitBatch::new(Some(head(4, 1)), head(4, 2), 1);
         assert_eq!(
             same.validate().unwrap_err().kind,
             StorageErrorKind::Incompatible
         );
-        let back = CommitBatch::new(Some(head(4, 1)), head(3, 2));
+        let back = CommitBatch::new(Some(head(4, 1)), head(3, 2), 1);
         assert_eq!(
             back.validate().unwrap_err().kind,
             StorageErrorKind::Incompatible
         );
 
-        let mut dup = CommitBatch::new(None, head(0, 1));
-        dup.put_object(SpaceId::Host, [1; 32], vec![1])
-            .put_object(SpaceId::Host, [1; 32], vec![1])
-            .put_object(SpaceId::Catalog, [1; 32], vec![2])
-            .put_record(Table::Blocks, height_key(0), b"b".to_vec())
+        let mut dup = CommitBatch::new(None, head(0, 1), 5);
+        assert_eq!(dup.push_object(SpaceId::Host, vec![1]), 5);
+        assert_eq!(dup.push_object(SpaceId::Catalog, vec![1]), 6);
+        dup.put_record(Table::Blocks, height_key(0), b"b".to_vec())
             .put_record(Table::Blocks, height_key(0), b"b".to_vec());
         assert!(dup.validate().is_ok());
+        assert_eq!(dup.next_locator(), 7);
 
-        let mut conflict = dup.clone();
-        conflict.put_object(SpaceId::Host, [1; 32], vec![9]);
+        let mut repeat = dup.clone();
+        repeat.objects.push((SpaceId::Host, 6, vec![9]));
         assert_eq!(
-            conflict.validate().unwrap_err().kind,
-            StorageErrorKind::Conflict
+            repeat.validate().unwrap_err().kind,
+            StorageErrorKind::Incompatible
+        );
+        let mut zero = dup.clone();
+        zero.first_locator = 0;
+        assert_eq!(
+            zero.validate().unwrap_err().kind,
+            StorageErrorKind::Incompatible
         );
         let mut conflict = dup;
         conflict.put_record(Table::Blocks, height_key(0), b"c".to_vec());
@@ -1370,7 +1381,7 @@ mod tests {
                 (Table::Meta, b"engine/profile".to_vec(), b"a".to_vec()),
                 (Table::Manifests, height_key(0).to_vec(), b"m".to_vec()),
             ],
-            batch: CommitBatch::new(None, head(0, 2)),
+            batch: CommitBatch::new(None, head(0, 2), 1),
         };
         assert!(relabel.validate().is_ok());
         let mut later = relabel.clone();

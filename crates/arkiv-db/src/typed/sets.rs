@@ -406,19 +406,31 @@ mod tests {
                 .collect();
             // The same postings decoded from their term values, their
             // directories read from the store.
-            let mut staged = Staged::new();
+            let first = store.next_locator().unwrap();
+            let mut staged = Staged::starting_at(first);
+            let mut roots = Vec::new();
             for posting in &postings {
-                posting.stage_nested(&mut staged);
+                let mut locators = Vec::new();
+                posting.stage_nested(&mut staged, &mut locators);
+                roots.push(locators);
             }
             let objects: Vec<_> = staged
                 .into_objects()
                 .into_iter()
-                .map(|(id, bytes)| (SpaceId::Namespace(1), id.0, bytes))
+                .map(|object| (SpaceId::Namespace(1), object.locator, object.stored))
                 .collect();
-            assert_eq!(store.stage_objects(&objects), CommitOutcome::Committed);
+            assert_eq!(
+                store.stage_objects(first, &objects),
+                CommitOutcome::Committed
+            );
             let decoded: Vec<Posting> = postings
                 .iter()
-                .map(|posting| Posting::decode(&posting.encode()).unwrap())
+                .zip(&roots)
+                .map(|(posting, locators)| {
+                    let mut decoded = Posting::decode(&posting.encode()).unwrap();
+                    decoded.locate(locators).unwrap();
+                    decoded
+                })
                 .collect();
             let stored = Nodes::stored(store.clone());
             for _ in 0..12 {

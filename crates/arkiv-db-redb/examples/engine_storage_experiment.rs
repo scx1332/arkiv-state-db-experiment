@@ -89,7 +89,7 @@ fn history() {
             let now = engine.stats().last_preparation;
             peak.payload_bytes = peak.payload_bytes.max(now.payload_bytes);
             peak.batch_container_bytes = peak.batch_container_bytes.max(now.batch_container_bytes);
-            peak.dedup_entry_bytes = peak.dedup_entry_bytes.max(now.dedup_entry_bytes);
+            peak.kept_entry_bytes = peak.kept_entry_bytes.max(now.kept_entry_bytes);
         }
         let s = engine.stats();
         checkpoint_rows.push(format!(
@@ -100,7 +100,7 @@ fn history() {
             s.cache.hits,
             s.cache.misses,
             s.resident_manifests,
-            s.last_preparation.unique_objects,
+            s.last_preparation.objects,
             s.last_preparation.payload_bytes,
             rss(),
             high_water_rss(),
@@ -167,8 +167,8 @@ fn history() {
         println!("{row}");
     }
     println!(
-        "\nPeak prepared payload: {} bytes; batch-vector capacity: {} bytes; dedup entry payload: {} bytes. The dedup entry figure excludes bounded B-tree allocator/node overhead. Preparation retains one batch, never a batch per historical snapshot, and the store commits it by reference.",
-        peak.payload_bytes, peak.batch_container_bytes, peak.dedup_entry_bytes
+        "\nPeak prepared payload: {} bytes; batch-vector capacity: {} bytes; kept-set entry payload: {} bytes (the committed objects the new ones reference, which the release walk stops at). The kept-set figure excludes hash-set overhead. Preparation retains one batch, never a batch per historical snapshot, and the store commits it by reference.",
+        peak.payload_bytes, peak.batch_container_bytes, peak.kept_entry_bytes
     );
     println!(
         "\nAt all three quiescent checkpoints, the only retained decoded trie nodes are the decoded-node cache's, bounded by its configured bytes (the retained-bytes column is the sum of their estimated heap ownership) and entries: the head contains stored roots, no caller branch/candidate survives, and the runner asserts the head stages zero objects after every publication. Direct weak-reference tests separately check dirty graph/value release and that evicted or cleared cache nodes are released. Active calls may hold further decoded nodes; their peak is not measured here.\n\nThe following redb layout diagnostics measure disk allocation, including retained history. They run after each checkpoint's counters/RSS and before the cold reopen. They do not attribute resident metadata heap bytes.\n"
@@ -421,15 +421,16 @@ fn live_growth() {
         engine.commit().unwrap();
         let delta = store.stats().since(&before);
         assert_eq!(delta.space(SpaceId::Namespace(1)).objects_written, 0);
-        assert_eq!(delta.records_written, 2);
+        // The manifest, its block-index entry and the root locators.
+        assert_eq!(delta.records_written, 3);
         assert_eq!(
             delta
                 .spaces
                 .values()
                 .map(|s| s.objects_written)
                 .sum::<u64>(),
-            s.unique_objects as u64,
-            "these updated object IDs must all be new for the byte accounting"
+            s.objects as u64,
+            "every staged object is written: nothing is shared"
         );
         // Read exact written values only after taking the write-counter delta.
         let manifest_key = info.snapshot.sequence().to_be_bytes();
@@ -442,9 +443,19 @@ fn live_growth() {
             .read_record_bounded(Table::BlockIndex, index_key, 8)
             .unwrap()
             .unwrap();
-        let record_bytes = manifest_key.len() + manifest.len() + index_key.len() + index.len();
+        let roots_key = format!("engine/state-roots/{:016x}", info.snapshot.sequence());
+        let roots = store
+            .read_record_bounded(Table::Meta, roots_key.as_bytes(), 64)
+            .unwrap()
+            .unwrap();
+        let record_bytes = manifest_key.len()
+            + manifest.len()
+            + index_key.len()
+            + index.len()
+            + roots_key.len()
+            + roots.len();
         let object_bytes = delta.spaces.values().map(|s| s.bytes_written).sum::<u64>();
-        let object_key_bytes = 32 * s.unique_objects;
+        let object_key_bytes = 8 * s.objects;
         assert_eq!(
             s.payload_bytes as u64,
             object_bytes + (object_key_bytes + record_bytes) as u64
@@ -461,7 +472,7 @@ fn live_growth() {
         ));
         update_rows.push(format!(
             "| {count} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            s.unique_objects,
+            s.objects,
             s.payload_bytes,
             s.preflight_visits,
             s.staging_visits,
@@ -481,7 +492,7 @@ fn live_growth() {
                 .values()
                 .all(|s| s.objects_written == 0)
         );
-        assert_eq!(engine.stats().last_preparation.unique_objects, 0);
+        assert_eq!(engine.stats().last_preparation.objects, 0);
         assert_resident(&engine, 0);
     }
     println!(

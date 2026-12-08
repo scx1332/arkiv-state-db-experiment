@@ -171,7 +171,7 @@ fn objects(posting: &Posting) -> usize {
     let ids: BTreeSet<ObjectId> = staged
         .into_objects()
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|object| object.id)
         .collect();
     ids.len()
 }
@@ -183,9 +183,9 @@ struct Count(BTreeSet<ObjectId>);
 impl TryObjectSink for Count {
     type Error = StageError;
 
-    fn record(&mut self, id: ObjectId, _: &[u8]) -> Result<(), StageError> {
+    fn record(&mut self, id: ObjectId, _: &[u8]) -> Result<u64, StageError> {
         self.0.insert(id);
-        Ok(())
+        Ok(self.0.len() as u64)
     }
 }
 
@@ -225,7 +225,7 @@ fn every_construction_matches_the_second_implementation() {
         for id in &sorted {
             builder.push(*id, &mut sink).unwrap();
         }
-        let built = builder.finish(&mut sink).unwrap().unwrap();
+        let (built, _) = builder.finish(&mut sink).unwrap().unwrap();
         assert_eq!(hex(&built), *value, "{name}: streaming builder");
         assert_eq!(sink.0.len(), *count, "{name}: objects of the builder");
 

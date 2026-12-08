@@ -8,13 +8,12 @@ use arkiv_db_trie::Probe;
 
 use crate::{
     codec::B256,
-    layout::{Catalog, HostMap},
     meter::{Budget, PriceSchedule},
     namespace::{NamespaceDescriptor, NamespaceId},
     nodes::{Nodes, corrupt},
     query::{Cursor, CursorContext, Projection, Query, QueryPage, SortKey},
     record::{CellName, Limits, RecordId, RecordKey, Row, TypeTag, Value},
-    state::{NamespaceRoots, StagedObject, StateHeader},
+    state::{NamespaceRoots, RootLocators, StagedObject, StagedState, StateHeader},
     typed,
 };
 
@@ -35,26 +34,21 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_header(
         id: SnapshotId,
         base: Option<SnapshotId>,
         instance: u64,
         limits: Limits,
         header: &StateHeader,
+        roots: RootLocators,
         nodes: Nodes,
         pin: Option<crate::durable::retention::Pin>,
     ) -> Result<Self, StorageError> {
         // Strict decoding checks allocator/handle relations as well as format.
         let header: StateHeader =
             crate::decode_exact(&crate::encode(header)).map_err(|e| corrupt(e.to_string()))?;
-        let state = WorkingState {
-            catalog: Catalog::from_root(header.catalog_root, header.catalog_len)
-                .map_err(|e| corrupt(e.to_string()))?,
-            next_namespace: header.next_namespace,
-            pricing: Arc::new(header.pricing.clone()),
-            host: HostMap::from_root(header.host_root, header.host_len)
-                .map_err(|e| corrupt(e.to_string()))?,
-        };
+        let state = WorkingState::stored(&header, roots).map_err(corrupt)?;
         let root = OnceLock::from(header.root());
         Ok(Self {
             state: Arc::new(SnapshotState {
@@ -68,6 +62,16 @@ impl Snapshot {
                 _pin: pin,
             }),
         })
+    }
+
+    /// The state this snapshot reads.
+    pub(crate) fn working(&self) -> &WorkingState {
+        &self.state.state
+    }
+
+    /// Where its maps read committed nodes from.
+    pub(crate) fn nodes(&self) -> &Nodes {
+        &self.state.nodes
     }
 
     /// Produces bounded complete equality evidence for this immutable
@@ -170,17 +174,25 @@ impl Snapshot {
             .get_or_init(|| self.state.state.header().root())
     }
 
-    /// Test aid: the objects of this state that exist only in memory, each
-    /// once per space and map. Every map is walked from its root, stopping
-    /// at nodes read from storage; the catalog's nested namespace maps and
-    /// the chunked postings' directories are staged into their namespace's
-    /// space. For a memory engine that is every object of the state; for an
-    /// engine from [`Engine::from_state`], the objects its blocks created.
-    /// Committing them lets [`Engine::from_state`] reopen the state from
-    /// its header.
+    /// Test aid: the objects of this state that exist only in memory, one
+    /// per reference, under locators from 1, in their stored forms. Every
+    /// map is walked from its root, stopping at nodes read from storage;
+    /// the catalog's nested namespace maps and the chunked postings'
+    /// directories are staged into their namespace's space. For a memory
+    /// engine that is every object of the state; for an engine from
+    /// [`Engine::from_state`], the objects its blocks created.
     #[doc(hidden)]
     pub fn staged_objects(&self) -> Vec<StagedObject> {
-        self.state.state.staging().objects
+        self.state.state.staging(1).objects
+    }
+
+    /// Test aid: [`staged_objects`](Self::staged_objects) from locator
+    /// `first` (the store's counter), with the state's root locators.
+    /// Committing the objects lets [`Engine::from_state`] reopen the state
+    /// from its header and these roots.
+    #[doc(hidden)]
+    pub fn staged_state(&self, first: arkiv_db_storage::versioned::Locator) -> StagedState {
+        self.state.state.staging(first).state()
     }
 
     /// Test aid: the roots of `namespace`'s maps and its record allocator,
@@ -195,6 +207,29 @@ impl Snapshot {
             .state
             .namespace(&self.state.nodes, namespace)?
             .map(|leaf| leaf.roots()))
+    }
+
+    /// Test aid: the root locators of `namespace`'s records, keys, rows and
+    /// terms maps, as its catalog leaf names them (`None` for an empty or
+    /// uncommitted map); `None` if it does not exist.
+    #[doc(hidden)]
+    pub fn try_namespace_root_locators(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<Option<[Option<arkiv_db_storage::versioned::Locator>; 4]>, StorageError> {
+        Ok(self
+            .state
+            .state
+            .namespace(&self.state.nodes, namespace)?
+            .map(|leaf| {
+                let at = |root: Option<arkiv_db_trie::StoredRef>| root.map(|at| at.locator);
+                [
+                    at(leaf.records.stored_root()),
+                    at(leaf.typed.keys.stored_root()),
+                    at(leaf.typed.rows.stored_root()),
+                    at(leaf.typed.terms.stored_root()),
+                ]
+            }))
     }
 
     /// Number of namespaces in the catalog. An O(1) statistic, not a metered

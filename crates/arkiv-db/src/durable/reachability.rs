@@ -10,21 +10,15 @@
 //! Store totals per space are backend-specific and come from the caller
 //! (for redb, `RedbStore::layout`).
 
-use super::{
-    DurableEngine, DurableError, EngineManifest, corrupt, format::MANIFEST_MAX_BYTES, read_floor,
-};
-use crate::{
-    layout::{Catalog, HostMap, NamespaceState, Posting},
-    state::MapKind,
-};
-use arkiv_db_storage::versioned::{SpaceId, StorageError, Table, VersionedStore};
-use arkiv_db_trie::{MerkleMap, NodeLoader, ObjectId, TrieError, TrieKey, TrieValue};
+use super::{DurableEngine, DurableError, collect::state_at, corrupt, read_floor, walk};
+use crate::nodes::Nodes;
+use arkiv_db_storage::versioned::{Locator, SpaceId, VersionedStore};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashSet},
+    sync::Arc,
 };
 
-/// Distinct objects and their encoded bytes (values only, no keys).
+/// Distinct objects and their stored bytes (values only, no keys).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reach {
     pub objects: u64,
@@ -76,113 +70,32 @@ impl ReachabilityReport {
     }
 }
 
-struct Fail(DurableError);
-impl From<TrieError> for Fail {
-    fn from(e: TrieError) -> Self {
-        Self(corrupt(format!("reachability walk: {e}")))
-    }
-}
-impl From<StorageError> for Fail {
-    fn from(e: StorageError) -> Self {
-        Self(e.into())
-    }
-}
-
-struct Loader<'a> {
-    store: &'a dyn VersionedStore,
-    space: SpaceId,
-}
-impl<V: TrieValue> NodeLoader<V> for Loader<'_> {
-    type Error = Fail;
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, Fail> {
-        Ok(self.store.read_object(self.space, &id.0)?)
-    }
-}
-
+/// The objects walked so far: a locator names one immutable subtree, so a
+/// subtree walked for one snapshot is not walked again for another.
 #[derive(Default)]
 struct Marks {
-    /// Walked (space, map kind, id): a skip is only sound per kind.
-    walked: HashSet<(SpaceId, MapKind, [u8; 32])>,
-    /// Counted (space, id).
-    counted: HashSet<(SpaceId, [u8; 32])>,
+    walked: HashSet<(SpaceId, Locator)>,
     per_space: BTreeMap<SpaceId, Reach>,
 }
 
-struct Walk<'a> {
-    store: &'a dyn VersionedStore,
-    marks: RefCell<Marks>,
-}
-
-impl Walk<'_> {
-    fn map<K: TrieKey, V: TrieValue>(
-        &self,
-        map: &MerkleMap<K, V>,
-        space: SpaceId,
-        kind: MapKind,
-        leaf: &mut dyn FnMut(&V) -> Result<(), Fail>,
-    ) -> Result<(), Fail> {
-        let loader = Loader {
-            store: self.store,
-            space,
-        };
-        map.walk_stored(
-            &loader,
-            &mut |id: &ObjectId, len, _| {
-                let mut marks = self.marks.borrow_mut();
-                if marks.counted.insert((space, id.0)) {
-                    let reach = marks.per_space.entry(space).or_default();
-                    reach.objects += 1;
-                    reach.bytes += len as u64;
-                }
-                marks.walked.insert((space, kind, id.0))
-            },
-            leaf,
-        )
-    }
-
-    fn snapshot(&self, manifest: &EngineManifest) -> Result<(), Fail> {
-        let state = &manifest.state;
-        let catalog = Catalog::from_root(state.catalog_root, state.catalog_len)?;
-        self.map(
-            &catalog,
-            SpaceId::Catalog,
-            MapKind::Catalog,
-            &mut |leaf: &NamespaceState| {
-                let space = SpaceId::Namespace(leaf.descriptor.id.ordinal());
-                self.map(&leaf.records, space, MapKind::Records, &mut |_| Ok(()))?;
-                self.map(&leaf.typed.keys, space, MapKind::Keys, &mut |_| Ok(()))?;
-                self.map(&leaf.typed.rows, space, MapKind::Rows, &mut |_| Ok(()))?;
-                self.map(
-                    &leaf.typed.terms,
-                    space,
-                    MapKind::Terms,
-                    &mut |posting: &Posting| match posting.directory() {
-                        Some(directory) => {
-                            self.map(directory, space, MapKind::Postings, &mut |_| Ok(()))
-                        }
-                        None => Ok(()),
-                    },
-                )
-            },
-        )?;
-        let host = HostMap::from_root(state.host_root, state.host_len)?;
-        self.map(&host, SpaceId::Host, MapKind::Host, &mut |_| Ok(()))
-    }
-}
-
-fn manifest(store: &dyn VersionedStore, sequence: u64) -> Result<EngineManifest, DurableError> {
-    let bytes = store
-        .read_record_bounded(
-            Table::Manifests,
-            &sequence.to_be_bytes(),
-            MANIFEST_MAX_BYTES,
-        )?
-        .ok_or_else(|| corrupt(format!("manifest {sequence} missing")))?;
-    let manifest = EngineManifest::from_envelope(&bytes)?;
-    if manifest.sequence != sequence {
-        return Err(corrupt("manifest sequence association"));
-    }
-    Ok(manifest)
+fn snapshot(
+    store: &Arc<dyn VersionedStore>,
+    nodes: &Nodes,
+    sequence: u64,
+    marks: &mut Marks,
+) -> Result<(), DurableError> {
+    let (header, roots) = state_at(store.as_ref(), sequence)?;
+    walk::walk(nodes, walk::roots(&header, roots)?, &mut |task| {
+        if !marks.walked.insert(task.key()) {
+            return Ok(false);
+        }
+        let bytes = store.load_object(task.space, task.at.locator)?;
+        let reach = marks.per_space.entry(task.space).or_default();
+        reach.objects += 1;
+        reach.bytes += bytes.len() as u64;
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 /// Offline report on a store no engine has open: walks the head and then
@@ -194,14 +107,14 @@ fn manifest(store: &dyn VersionedStore, sequence: u64) -> Result<EngineManifest,
 /// is open on the store use [`DurableEngine::reachability`], which pins the
 /// oldest walked snapshot.
 pub fn reachability(
-    store: &dyn VersionedStore,
+    store: Arc<dyn VersionedStore>,
     recent: &[u64],
 ) -> Result<ReachabilityReport, DurableError> {
     let head = store
         .head()?
         .ok_or_else(|| corrupt("store has no head"))?
         .height;
-    let floor = read_floor(store, head)?;
+    let floor = read_floor(store.as_ref(), head)?;
     walk_levels(store, head, floor, recent)
 }
 
@@ -216,12 +129,12 @@ impl DurableEngine {
         let deepest = recent.iter().map(|n| (*n).max(1)).max().unwrap_or(1);
         let oldest = head.saturating_sub(deepest - 1).max(floor);
         let _pin = self.snapshot(crate::SnapshotId::from_sequence(oldest))?;
-        walk_levels(self.context.store.as_ref(), head, floor, recent)
+        walk_levels(self.context.store.clone(), head, floor, recent)
     }
 }
 
 fn walk_levels(
-    store: &dyn VersionedStore,
+    store: Arc<dyn VersionedStore>,
     head: u64,
     floor: u64,
     recent: &[u64],
@@ -229,35 +142,27 @@ fn walk_levels(
     let mut counts: Vec<u64> = recent.iter().map(|n| (*n).max(1)).collect();
     counts.sort_unstable();
     counts.dedup();
-    let head_manifest = manifest(store, head)?;
-    let walk = Walk {
-        store,
-        marks: RefCell::default(),
-    };
+    let (head_state, _) = state_at(store.as_ref(), head)?;
+    let nodes = Nodes::stored(store.clone());
+    let mut marks = Marks::default();
     let mut levels = Vec::new();
     let mut walked = 0u64;
     for count in counts {
         let oldest = head.saturating_sub(count - 1).max(floor);
         while walked < count && walked <= head - oldest {
-            let sequence = head - walked;
-            let m = if walked == 0 {
-                head_manifest.clone()
-            } else {
-                manifest(store, sequence)?
-            };
-            walk.snapshot(&m).map_err(|f| f.0)?;
+            snapshot(&store, &nodes, head - walked, &mut marks)?;
             walked += 1;
         }
         levels.push(ReachLevel {
             recent: count,
             oldest,
-            per_space: walk.marks.borrow().per_space.clone(),
+            per_space: marks.per_space.clone(),
         });
     }
     Ok(ReachabilityReport {
         head,
         floor,
-        next_namespace: head_manifest.state.next_namespace,
+        next_namespace: head_state.next_namespace,
         levels,
     })
 }

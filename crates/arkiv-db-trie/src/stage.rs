@@ -1,36 +1,35 @@
 //! Collecting the new objects of a map for an atomic commit.
 //!
 //! The staging walk ([`MerkleMap::stage`](crate::MerkleMap::stage)) starts
-//! at a map's root and emits `(id, encoding)` for every node built in memory
-//! (`from_store == false`) that must be an object of its own (the root,
-//! whatever its size, and every node of 32 bytes or more) and for every
-//! value object built in memory (a value of more than
-//! [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX) bytes that a new bucket
-//! references by hash). Inline nodes live inside their parent's encoding
-//! and are never emitted separately. The walk stops at
+//! at a map's root and emits, children before parents, the stored form of
+//! every node built in memory (`from_store == false`) that must be an
+//! object of its own (the root, whatever its size, and every node of 32
+//! bytes or more) and of every value object built in memory (a value of
+//! more than [`INLINE_VALUE_MAX`](crate::INLINE_VALUE_MAX) bytes that a new
+//! bucket references by hash). The sink answers each object with its
+//! [`Locator`], so a parent's stored form carries its children's locators
+//! when it is emitted. Inline nodes live inside their parent's encoding and
+//! are never emitted separately. The walk stops at
 //! [`Link::Stored`](crate::Link::Stored) links and at `from_store` nodes,
-//! because everything below them is already committed, and skips values a
-//! bucket holds only by the id of a committed object, so its work is bounded
-//! by the objects the updates since the last commit created. Values of new
-//! buckets get the chance to stage their nested maps. The caller decides the
-//! object space: it hands each space its own sink, which also deduplicates
-//! by id within that space.
+//! because everything below them is already committed; every such
+//! reference a new object makes is reported to the sink as kept
+//! ([`TryObjectSink::keep`]). Values of new buckets get the chance to stage
+//! their nested maps and name their roots' locators. Its work is bounded by
+//! the objects the updates since the last commit created. The caller
+//! decides the object space: it hands each space its own sink.
 //!
-//! The walk does not stop at a node whose id the sink already holds. Maps
-//! with different value types may share a space and so a sink, and a bucket
-//! of one map can be byte-identical to a bucket of another whose values name
-//! nested maps (the same bytes read as plain values in one and as nested
-//! roots in the other). An equal id therefore does not mean that the nested
-//! maps below it were staged, so every new node is walked and every value of
-//! a new bucket visited, and only the recording is deduplicated.
+//! Nothing is shared: an object is emitted once per reference. A node held
+//! in two places of the new state is written twice, under two locators,
+//! and a stored object may be kept by only one new reference (a sink that
+//! collects garbage by walking what left the head refuses the second).
 
-use std::{collections::HashSet, fmt};
+use std::fmt;
 
 use alloy_primitives::keccak256;
 
 use crate::{
-    Link, ObjectId, TrieValue, nibbles,
-    node::{Held, INLINE_VALUE_MAX, Node},
+    Link, Locator, ObjectId, StoredRef, TrieValue, nibbles,
+    node::{Held, INLINE_VALUE_MAX, Node, encode_stored},
 };
 
 /// A preparation failure, independent of the durable sink's own errors.
@@ -42,6 +41,14 @@ pub enum StageError {
     ObjectTooLarge { size: usize, limit: usize },
     /// An encoded-size calculation cannot be represented by `usize`.
     SizeOverflow,
+    /// A new object references an object known only by its hash: a value
+    /// decoded from canonical bytes was placed in a map without its nested
+    /// roots' locators.
+    Unlocated,
+    /// A value's staging hook named another number of nested roots than
+    /// [`TrieValue::nested_count`](crate::TrieValue::nested_count) says, or
+    /// an inline node would have to carry locators.
+    NestedCount,
 }
 
 impl fmt::Display for StageError {
@@ -55,6 +62,12 @@ impl fmt::Display for StageError {
                 )
             }
             Self::SizeOverflow => formatter.write_str("encoded node size overflow"),
+            Self::Unlocated => {
+                formatter.write_str("a new object references an object without a locator")
+            }
+            Self::NestedCount => {
+                formatter.write_str("a value's nested roots disagree with its nested-root count")
+            }
         }
     }
 }
@@ -104,20 +117,40 @@ impl StageBudget {
 
 /// A fallible destination for a preflighted staging walk.
 ///
-/// The sink checks its object/byte capacities before retaining an encoding and
-/// owns physical deduplication. Returning an error immediately stops the walk,
-/// including nested callbacks; entries accepted earlier remain in the sink.
+/// The sink checks its object/byte capacities before retaining a stored
+/// form and hands out locators. Returning an error immediately stops the
+/// walk, including nested callbacks; entries accepted earlier remain in the
+/// sink.
 pub trait TryObjectSink {
     /// Sink/resource errors, including traversal failures.
     type Error: From<StageError>;
 
-    /// Records an object or aborts preparation without retaining this object.
-    fn record(&mut self, id: ObjectId, encoding: &[u8]) -> Result<(), Self::Error>;
+    /// Records a new object, `id` being keccak256 of its canonical part and
+    /// `stored` its stored form (the canonical encoding followed by the
+    /// locators of what it references), and returns the locator it is
+    /// stored under. Called once per reference: the same node in two
+    /// places is recorded twice and gets two locators.
+    fn record(&mut self, id: ObjectId, stored: &[u8]) -> Result<Locator, Self::Error>;
+
+    /// A new object (or a new root) references the committed object `at`.
+    /// The default ignores it; a sink that collects by walking what left
+    /// the head keeps the set and refuses a stored object kept twice.
+    fn keep(&mut self, at: StoredRef) -> Result<(), Self::Error> {
+        let _ = at;
+        Ok(())
+    }
 }
 
-/// Synchronous nested-map staging callback with the shared sink and allowance.
-pub type NestedStageVisitor<'a, V, S> =
-    dyn FnMut(&V, &mut S, &mut StageBudget) -> Result<(), <S as TryObjectSink>::Error> + 'a;
+/// Synchronous nested-map staging callback with the shared sink and
+/// allowance: stages the value's nested maps and appends their roots'
+/// locators, as [`TrieValue::stage_nested`] does.
+pub type NestedStageVisitor<'a, V, S> = dyn FnMut(
+        &V,
+        &mut S,
+        &mut StageBudget,
+        &mut Vec<Locator>,
+    ) -> Result<(), <S as TryObjectSink>::Error>
+    + 'a;
 
 fn add(left: usize, right: usize) -> Result<usize, StageError> {
     left.checked_add(right).ok_or(StageError::SizeOverflow)
@@ -218,55 +251,123 @@ pub(crate) fn preflight_link<V: TrieValue, E: From<StageError>>(
     Ok(if size < 32 { size } else { 33 })
 }
 
+/// A committed reference a new object makes: reported as kept, its
+/// locator returned.
+fn keep<S: TryObjectSink + ?Sized>(sink: &mut S, at: StoredRef) -> Result<Locator, S::Error> {
+    if !at.is_located() {
+        return Err(StageError::Unlocated.into());
+    }
+    sink.keep(at)?;
+    Ok(at.locator)
+}
+
+/// Stages one value's nested maps and checks that it named as many roots
+/// as [`TrieValue::nested_count`] says.
+fn stage_value<V: TrieValue, S: TryObjectSink + ?Sized>(
+    value: &V,
+    sink: &mut S,
+    budget: &mut StageBudget,
+    nested: &mut NestedStageVisitor<'_, V, S>,
+    locators: &mut Vec<Locator>,
+) -> Result<(), S::Error> {
+    let before = locators.len();
+    nested(value, sink, budget, locators)?;
+    if locators.len() - before != value.nested_count() {
+        return Err(StageError::NestedCount.into());
+    }
+    Ok(())
+}
+
+/// Stages the subtree behind `link` children first and returns the
+/// locator a parent's stored form names for it: `None` for an empty link
+/// and for an inline node, which its parent's bytes hold.
 pub(crate) fn try_stage_link<V: TrieValue, S: TryObjectSink + ?Sized>(
     link: &Link<V>,
     root: bool,
     sink: &mut S,
     budget: &mut StageBudget,
     nested: &mut NestedStageVisitor<'_, V, S>,
-    buffer: &mut Vec<u8>,
-) -> Result<(), S::Error> {
-    let Link::Mem(node) = link else {
-        return Ok(());
+) -> Result<Option<Locator>, S::Error> {
+    let node = match link {
+        Link::Empty => return Ok(None),
+        Link::Stored(at) => return keep(sink, *at).map(Some),
+        Link::Mem(node) => node,
     };
     if node.from_store() {
-        return Ok(());
+        // Committed already: an object of its own keeps its locator, an
+        // inline child is part of the parent's bytes (and holds no
+        // reference of its own).
+        return match node.locator() {
+            Some(locator) => {
+                let id = node
+                    .reference()
+                    .as_hash()
+                    .unwrap_or_else(|| keccak256(node.reference().as_slice()));
+                keep(sink, StoredRef::new(id, locator)).map(Some)
+            }
+            None if root => Err(StageError::Unlocated.into()),
+            None => Ok(None),
+        };
     }
     budget.visit()?;
-    let reference = node.reference();
-    if root || reference.is_hash() {
-        buffer.clear();
-        node.encode(buffer);
-        let id = reference
-            .as_hash()
-            .unwrap_or_else(|| keccak256(buffer.as_slice()));
-        sink.record(id, buffer)?;
-    }
+    let mut locators = Vec::new();
     match &node.node {
         Node::Bucket { entries, .. } => {
+            let mut nested_roots = Vec::new();
             for entry in entries.iter() {
                 match &entry.value {
-                    Held::Inline { value, .. } => nested(value, sink, budget)?,
+                    Held::Inline { value, .. } => {
+                        stage_value(value, sink, budget, nested, &mut nested_roots)?;
+                    }
                     Held::Object(object) => {
                         budget.visit()?;
-                        sink.record(object.id(), &object.encoding())?;
-                        nested(&object.value, sink, budget)?;
+                        let mut inner = Vec::new();
+                        stage_value(&object.value, sink, budget, nested, &mut inner)?;
+                        let mut stored = Vec::new();
+                        encode_stored(&object.encoding(), &inner, &mut stored);
+                        locators.push(sink.record(object.id(), &stored)?);
                     }
-                    Held::Stored(_) => {}
+                    Held::Stored(at) => locators.push(keep(sink, *at)?),
                 }
             }
+            locators.extend(nested_roots);
         }
         Node::Extension { child, .. } => {
-            try_stage_link(child, false, sink, budget, nested, buffer)?
+            locators.extend(try_stage_link(child, false, sink, budget, nested)?);
         }
         Node::Branch { children, .. } => {
             for child in children.iter() {
-                try_stage_link(child, false, sink, budget, nested, buffer)?;
+                locators.extend(try_stage_link(child, false, sink, budget, nested)?);
             }
         }
     }
-    Ok(())
+    let reference = node.reference();
+    if !(root || reference.is_hash()) {
+        // An inline node is shorter than a hash reference, so it holds
+        // none; a value naming a nested root never fits in one either.
+        if !locators.is_empty() {
+            return Err(StageError::NestedCount.into());
+        }
+        return Ok(None);
+    }
+    let mut canonical = Vec::new();
+    node.encode(&mut canonical);
+    let id = reference
+        .as_hash()
+        .unwrap_or_else(|| keccak256(canonical.as_slice()));
+    let mut stored = canonical;
+    let canonical_len = stored.len();
+    stored.reserve(8 * locators.len());
+    for locator in &locators {
+        stored.extend_from_slice(&locator.to_be_bytes());
+    }
+    debug_assert_eq!(keccak256(&stored[..canonical_len]), id);
+    sink.record(id, &stored).map(Some)
 }
+
+/// The infallible walk's nested-map hook: stages a value's nested maps and
+/// appends their roots' locators.
+pub(crate) type NestedStage<'a, V> = dyn FnMut(&V, &mut dyn ObjectSink, &mut Vec<Locator>) + 'a;
 
 /// An [`ObjectSink`] as the sink of the fallible walk.
 struct Infallible<'a>(&'a mut dyn ObjectSink);
@@ -274,68 +375,148 @@ struct Infallible<'a>(&'a mut dyn ObjectSink);
 impl TryObjectSink for Infallible<'_> {
     type Error = StageError;
 
-    fn record(&mut self, id: ObjectId, encoding: &[u8]) -> Result<(), StageError> {
-        self.0.record(id, encoding);
+    fn record(&mut self, id: ObjectId, stored: &[u8]) -> Result<Locator, StageError> {
+        Ok(self.0.record(id, stored))
+    }
+
+    fn keep(&mut self, at: StoredRef) -> Result<(), StageError> {
+        self.0.keep(at);
         Ok(())
     }
 }
 
 /// The staging walk without a visit allowance; see
-/// [`MerkleMap::stage`](crate::MerkleMap::stage).
+/// [`MerkleMap::stage`](crate::MerkleMap::stage). Returns the root's
+/// locator.
+///
+/// # Panics
+///
+/// If a new object references an object known only by its hash, or a
+/// value's staging hook disagrees with its nested-root count: both are
+/// errors of the caller's values, which the fallible walk reports.
 pub(crate) fn stage_link<V: TrieValue>(
     root: &Link<V>,
     sink: &mut dyn ObjectSink,
-    nested: &mut dyn FnMut(&V, &mut dyn ObjectSink),
-) {
+    nested: &mut NestedStage<'_, V>,
+) -> Option<Locator> {
     try_stage_link(
         root,
         true,
         &mut Infallible(sink),
         &mut StageBudget::new(u64::MAX),
-        &mut |value, sink: &mut Infallible<'_>, _| {
-            nested(value, sink.0);
+        &mut |value, sink: &mut Infallible<'_>, _, locators| {
+            nested(value, sink.0, locators);
             Ok(())
         },
-        &mut Vec::new(),
     )
-    .expect("an unbounded allowance and an infallible sink cannot fail");
+    .unwrap_or_else(|error| panic!("staging failed: {error}"))
 }
 
 /// The destination of a staging walk, one per object space.
 pub trait ObjectSink {
-    /// Records the new object `id` with its bytes: a node's encoding or a
-    /// value object.
-    ///
-    /// The same `id` may be recorded more than once, always with the same
-    /// encoding; a sink keeps it once. The walk does not depend on whether
-    /// the sink knew `id` already.
-    fn record(&mut self, id: ObjectId, encoding: &[u8]);
+    /// Records the new object `id` (keccak256 of its canonical part) with
+    /// its stored form, and returns the locator it is stored under. Called
+    /// once per reference.
+    fn record(&mut self, id: ObjectId, stored: &[u8]) -> Locator;
+
+    /// A new object (or a new root) references the committed object `at`.
+    /// The default ignores it.
+    fn keep(&mut self, at: StoredRef) {
+        let _ = at;
+    }
 }
 
-/// A simple sink: the staged objects of one space, in walk order, each once.
-#[derive(Clone, Debug, Default)]
+/// One object a staging walk emitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedObject {
+    /// The locator [`Staged`] gave it.
+    pub locator: Locator,
+    /// keccak256 of its canonical part.
+    pub id: ObjectId,
+    /// Its stored form: canonical bytes, then locators.
+    pub stored: Vec<u8>,
+}
+
+impl StagedObject {
+    /// The canonical part: the bytes the id hashes, a proof carries and a
+    /// parent's hash names.
+    pub fn canonical(&self) -> &[u8] {
+        crate::node::split_stored(&self.stored)
+            .expect("a staged object has a stored form")
+            .0
+    }
+
+    /// The locators of what it references, in stored-form order.
+    pub fn locators(&self) -> Vec<Locator> {
+        crate::node::stored_locators(&self.stored).expect("a staged object has a stored form")
+    }
+}
+
+/// A simple sink for tests and examples: the staged objects of one space,
+/// in emission order (children before parents), under consecutive
+/// locators from the first one given; and the committed objects the new
+/// ones keep.
+///
+/// # Panics
+///
+/// [`keep`](ObjectSink::keep) panics if a stored object is kept twice in
+/// one walk (two references to one stored object in one state).
+#[derive(Clone, Debug)]
 pub struct Staged {
-    objects: Vec<(ObjectId, Vec<u8>)>,
-    seen: HashSet<ObjectId>,
+    objects: Vec<StagedObject>,
+    next: Locator,
+    kept: Vec<StoredRef>,
+    seen: std::collections::HashSet<Locator>,
+}
+
+impl Default for Staged {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Staged {
-    /// Creates an empty collection.
+    /// An empty collection whose first object gets locator 1.
     pub fn new() -> Self {
-        Self::default()
+        Self::starting_at(1)
     }
 
-    /// The staged objects in the order they were first recorded.
-    pub fn objects(&self) -> &[(ObjectId, Vec<u8>)] {
+    /// An empty collection whose first object gets `first`.
+    ///
+    /// # Panics
+    ///
+    /// If `first` is zero, which is not a locator.
+    pub fn starting_at(first: Locator) -> Self {
+        assert_ne!(first, crate::UNLOCATED, "locator zero is not a locator");
+        Self {
+            objects: Vec::new(),
+            next: first,
+            kept: Vec::new(),
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The staged objects in emission order.
+    pub fn objects(&self) -> &[StagedObject] {
         &self.objects
     }
 
     /// Consumes the collection, returning the objects.
-    pub fn into_objects(self) -> Vec<(ObjectId, Vec<u8>)> {
+    pub fn into_objects(self) -> Vec<StagedObject> {
         self.objects
     }
 
-    /// The number of distinct objects staged.
+    /// The locator the next object gets.
+    pub const fn next_locator(&self) -> Locator {
+        self.next
+    }
+
+    /// The committed objects the new ones reference, in walk order.
+    pub fn kept(&self) -> &[StoredRef] {
+        &self.kept
+    }
+
+    /// The number of objects staged.
     pub fn len(&self) -> usize {
         self.objects.len()
     }
@@ -347,9 +528,24 @@ impl Staged {
 }
 
 impl ObjectSink for Staged {
-    fn record(&mut self, id: ObjectId, encoding: &[u8]) {
-        if self.seen.insert(id) {
-            self.objects.push((id, encoding.to_vec()));
-        }
+    fn record(&mut self, id: ObjectId, stored: &[u8]) -> Locator {
+        let locator = self.next;
+        self.next += 1;
+        self.objects.push(StagedObject {
+            locator,
+            id,
+            stored: stored.to_vec(),
+        });
+        locator
+    }
+
+    fn keep(&mut self, at: StoredRef) {
+        assert!(
+            self.seen.insert(at.locator),
+            "stored object {} at locator {} is referenced twice",
+            at.id,
+            at.locator
+        );
+        self.kept.push(at);
     }
 }

@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{B256, keccak256};
 use alloy_trie::EMPTY_ROOT_HASH;
 use arkiv_db_trie::{
-    BUCKET_WEIGHT, INLINE_VALUE_MAX, IntervalEntries, IntervalLimits, KeyRange, ProofError,
-    VerifiedInterval,
+    BUCKET_WEIGHT, INLINE_VALUE_MAX, IntervalEntries, IntervalLimits, KeyRange, Locator,
+    ProofError, StagedObject, VerifiedInterval,
 };
 
 /// SplitMix64: small, seeded and deterministic.
@@ -428,6 +428,47 @@ pub mod reference {
         }
         out
     }
+}
+
+/// Staged objects with their locators replaced by what they name: each as
+/// `(id, canonical bytes, ids it references in stored-form order)`, sorted.
+/// Two constructions that write the same objects with the same references
+/// agree on this whatever locators they handed out. `outside` names the
+/// ids of committed objects the staged ones reference.
+pub fn resolved(
+    objects: &[StagedObject],
+    outside: &BTreeMap<Locator, B256>,
+) -> Vec<(B256, Vec<u8>, Vec<B256>)> {
+    let ids: BTreeMap<Locator, B256> = objects
+        .iter()
+        .map(|object| (object.locator, object.id))
+        .collect();
+    let mut out: Vec<_> = objects
+        .iter()
+        .map(|object| {
+            let named = object
+                .locators()
+                .into_iter()
+                .map(|locator| {
+                    *ids.get(&locator)
+                        .or_else(|| outside.get(&locator))
+                        .unwrap_or_else(|| panic!("locator {locator} names nothing"))
+                })
+                .collect();
+            (object.id, object.canonical().to_vec(), named)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The canonical objects of a staging walk by id (the reference
+/// construction's view, which shares equal objects).
+pub fn canonical_objects(objects: &[StagedObject]) -> BTreeMap<B256, Vec<u8>> {
+    objects
+        .iter()
+        .map(|object| (object.id, object.canonical().to_vec()))
+        .collect()
 }
 
 /// Converts a model with array keys into the byte-keyed form the oracles take.

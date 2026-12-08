@@ -6,6 +6,13 @@ profile (`arkiv_db::durable`). See the
 [measurements](engine-storage-v1-report.md). The simulator and the signed
 proposer build their node storage on top of it.
 
+Since store format 3 (2026-12-08) committed objects are stored under
+write-order locators, not under their hashes, every reference has its own
+copy, and a window engine collects by dead lists
+([pruning design](pruning-design.md#physical-deletion-phase-2-dead-lists)).
+The sections below say where that changed v1; the rest stands. "No
+pruning" in v1 was lifted by the retention window long before.
+
 ## Outcome and boundary
 
 Persist the actual engine's immutable state in one redb file, with one
@@ -147,7 +154,9 @@ Use these existing tables, with no adapter table-format change:
 | `Meta["engine/genesis"]` | Canonical `EngineGenesisV1` and its digest |
 | `Manifests[sequence_be_u64]` | Canonical manifest envelope described below |
 | `BlockIndex[EngineCommitId]` | Sequence, 8-byte big-endian |
-| Catalog/Host/Namespace object spaces | Existing trie encodings under existing content hashes |
+| `Meta["engine/state-roots/<sequence as 16 hex digits>"]` | Root locators of the catalog and host map at that sequence (25 bytes), written with its manifest |
+| `Meta["engine/collects-from"]` | The sequence from which commits list what leaves the head (u64 BE), when the engine has a window |
+| Catalog/Host/Namespace object spaces | Stored forms (existing canonical trie encodings followed by their references' locators) under write-order locators |
 | Durable `Head` | `height = engine snapshot sequence`, `hash = EngineCommitId` |
 
 `Blocks` and `Inclusions` remain unused. This is an explicit **engine
@@ -198,25 +207,28 @@ A retry/reopen cannot silently treat uncertainty as an empty new database.
 ## Loader and bounded cache
 
 V1 uses a bounded **decoded-node cache**. Key it by
-`(SpaceId, MapKind, ObjectId)`: the maps of a namespace share its object
-space and decode to different node types, so the map kind is part of the
-key; the database is fixed per engine context. Entries are type-erased
-`Arc<NodeBox<V>>` values downcast on a hit. A hit is an `Arc` clone with no
-re-hash and no re-decode; the bytes were verified (`keccak256(bytes) == id`)
-and decoded once, on the miss that inserted them.
+`(SpaceId, MapKind, Locator, ObjectId)`: the maps of a namespace share its
+object space and decode to different node types, so the map kind is part
+of the key; the id is part of it because a locator that a crash handed
+out again names another object; the database is fixed per engine context.
+Entries are type-erased `Arc<NodeBox<V>>` values downcast on a hit. A hit
+is an `Arc` clone with no re-hash and no re-decode; the bytes were
+verified (`keccak256(canonical part) == id`) and decoded once, on the miss
+that inserted them.
 
 Insert only after a successful `NodeBox::decode_stored` in the correct map
-context (or `NodeBox::decode_verified`, the same without the hash check, when
-the store checks the hash of every object it returns:
-`ObjectReader::verifies_object_hashes`, which the redb store does). No errors, missing-object answers, uncommitted (dirty) nodes, or
+context, which checks the canonical part's hash on every miss (the store
+does not know ids and returns bytes as stored). No errors, missing-object answers, uncommitted (dirty) nodes, or
 bytes that fail hashing or decoding are cached. A decoded node references
-other committed nodes only by id, and values decoded from the store hold
+other committed nodes only by id and locator, and values decoded from the store hold
 nested maps only as stored roots, so a cached node never keeps a larger
 graph alive. Cross-namespace deduplication is forbidden even for equal
 hashes. All query and proof paths use the same loader. Cache warmth cannot
-change logical trie probes, receipts or charged work. Entries are
-content-addressed, so every snapshot, branch and historical state shares
-them and commits invalidate nothing. Engines built with `Engine::from_state`
+change logical trie probes, receipts or charged work. A locator names one
+immutable object while the head moves forward, so every snapshot, branch
+and historical state that reaches it shares the entry and commits
+invalidate nothing; every recovery clears the cache, since a store whose
+undurable commits were lost hands their locators out again. Engines built with `Engine::from_state`
 over a plain `ObjectReader` read and decode on every load, uncached.
 
 Expose runtime cache bytes and entry count limits, including zero to
@@ -242,7 +254,7 @@ Each load holds a read guard of the context's lifecycle `RwLock` from its
 health check through the store read and the insert; recovery takes the
 write guard. The cache is split into up to 16 shards (a power of two, each
 keeping at least 64 KiB and 32 entries; shard limits add up exactly to the
-configured bounds), selected by the first byte of the object id. A shard's
+configured bounds), selected by the object id's first byte. A shard's
 mutex is held only for a lookup or an insert; store reads and decoding
 never run under it. Counters are atomics and `stats()` takes no lifecycle
 lock. Lock order: lifecycle, then one shard, then the store's own locks.
@@ -297,21 +309,24 @@ rules, including promotion of roots/inline children and nested postings.
    the current infallible test helpers as wrappers if useful. Do not
    collect all namespace/posting clones up front. Visit nested leaves
    synchronously or with a bounded traversal stack.
-4. Deduplicate physical batch entries by `(space, id)`, while continuing
-   the nested-map visits of each map kind. Hash collisions/different bytes
-   under one id fail before commit. Keep map-kind counters independently
-   for measurements. Roots smaller than 32 bytes are emitted; inline
-   nonroots are not independent objects unless newly required as roots.
+4. Emit one object per reference, children before parents, each under the
+   next locator from the store's counter (the batch carries the first;
+   the store refuses a batch that does not continue its counter). Nothing
+   is deduplicated; equal objects in several places are stored apart (the
+   sink counts them for measurements). The committed objects new ones
+   reference are collected as the kept set, and one kept twice is refused.
+   Roots smaller than 32 bytes are emitted; inline nonroots are not
+   independent objects unless newly required as roots.
 5. Build the manifest/index and complete `CommitBatch`; prebuild the
    root-only `SnapshotState` and success result needed for publication.
    The candidate's final state root must equal the manifest's state root.
 6. On acknowledged commit, swap to the prepared stored/empty root handles,
-   release the batch, staging dedup set and engine-owned candidate trees.
+   release the batch, the kept set and engine-owned candidate trees.
    Do not mutate shared `from_store` flags or retain the dirty candidate as
    the new head. The next branch is based on stored roots.
 
 Runtime preparation defaults: 32 MiB encoded object/key/record payload,
-100,000 distinct staged objects and a finite new-node visit cap (initially
+100,000 staged objects and a finite new-node visit cap (initially
 1,000,000). Check capacities before retaining bytes/entries. Record
 transient overhead separately; copying the complete batch for `commit`
 and reconciliation costs up to another payload cap and must not be hidden.
@@ -412,7 +427,7 @@ Publish a ledger with these separate categories and peaks:
 | Current head/genesis/config | Constant number of small headers/records and stored roots |
 | Historical manifests | Zero resident history catalog; transient one manifest per lookup |
 | Decoded-node cache | Configured charged-bytes and entry bounds over estimated retained node bytes, plus measured queue/index container overhead |
-| Prepared/pending commit | One payload/object/work-bounded batch and explicit dedup/serialization peaks; the store commits it by reference |
+| Prepared/pending commit | One payload/object/work-bounded batch and its kept set (and, collecting, the dead list) with explicit serialization peaks; the store commits it by reference |
 | Caller-held snapshots | Small root/header/context handles, O(number of live handles), no retained loaded tree from read-only access |
 | Branches/checkpoints/candidate clones | Caller-owned dirty paths, receipts and rollback history; counted/documented separately and released on drop |
 | Active reads/proofs | Decode/traversal/output work, bounded by object and existing request/proof limits where those limits apply |

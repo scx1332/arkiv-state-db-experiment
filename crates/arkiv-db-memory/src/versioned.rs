@@ -1,47 +1,60 @@
 //! The volatile reference implementation of the versioned storage contract.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use arkiv_db_storage::{
-    gc::{
-        self, DeadEntry, GcCommit, GcError, GcKey, GcRead, GcReport, GcState, GcTables, GcWrite,
-        ObjectGraph, QueueKey, Seeder, gc_key,
-    },
+    collect::{self, CollectReport, CollectTables, CollectorState},
     versioned::{
-        CommitBatch, CommitOutcome, DatabaseId, GcDump, Head, Health, ObjectId, ObjectReader,
-        Relabel, SpaceId, StatsRecorder, StorageError, StoreStats, Table, VersionedStore, Written,
-        copy_bounded, gc_write_refused, head_mismatch, object_conflict, record_conflict,
-        relabel_mismatch, validate_objects,
+        CommitBatch, CommitOutcome, DatabaseId, FIRST_LOCATOR, Head, Health, Locator, ObjectReader,
+        Relabel, SpaceId, StatsRecorder, StorageError, StorageErrorKind, StoreDump, StoreStats,
+        Table, VersionedStore, Written, copy_bounded, head_mismatch, locator_mismatch,
+        record_conflict, relabel_mismatch, validate_objects,
     },
 };
 
 /// A [`VersionedStore`] held entirely in process memory.
 ///
-/// It implements the whole contract — put-if-absent objects per space,
-/// insert-only records, the head compare-and-set and atomic batches — under
-/// one lock, and serves as the reference the durable stores are compared
-/// with. It has no I/O failures: health is always `Available`, and `recover`
-/// only returns the head. Bounded reads still reject oversized values.
-/// Everything is lost when the store is dropped; it does
-/// not verify content addresses, because nothing can damage its bytes.
+/// It implements the whole contract — objects under the locator counter
+/// per space, insert-only records, the head compare-and-set, collection by
+/// dead lists and atomic batches — under one lock, and serves as the
+/// reference the durable stores are compared with. It has no I/O failures:
+/// health is always `Available`, and `recover` only returns the head.
+/// Bounded reads still reject oversized values. Everything is lost when the
+/// store is dropped.
 #[derive(Debug)]
 pub struct MemoryVersionedStore {
     id: DatabaseId,
     state: RwLock<MemoryState>,
+    report: Mutex<Option<CollectReport>>,
     stats: StatsRecorder,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug)]
 struct MemoryState {
     head: Option<Head>,
-    objects: BTreeMap<SpaceId, HashMap<ObjectId, Arc<[u8]>>>,
+    next_locator: Locator,
+    objects: BTreeMap<SpaceId, BTreeMap<Locator, Arc<[u8]>>>,
     records: BTreeMap<(Table, Vec<u8>), Vec<u8>>,
-    /// Garbage collection, once enabled.
-    gc: Option<(GcTables, GcState)>,
-    gc_report: Option<GcReport>,
+    dead: BTreeMap<u64, Vec<u8>>,
+    release: BTreeMap<u64, Vec<u8>>,
+    collector: CollectorState,
+}
+
+impl Default for MemoryState {
+    fn default() -> Self {
+        Self {
+            head: None,
+            next_locator: FIRST_LOCATOR,
+            objects: BTreeMap::new(),
+            records: BTreeMap::new(),
+            dead: BTreeMap::new(),
+            release: BTreeMap::new(),
+            collector: CollectorState::new(),
+        }
+    }
 }
 
 impl MemoryVersionedStore {
@@ -55,13 +68,14 @@ impl MemoryVersionedStore {
         Self {
             id,
             state: RwLock::new(MemoryState::default()),
+            report: Mutex::new(None),
             stats: StatsRecorder::new(),
         }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, MemoryState> {
-        // Every mutation happens after all checks, in infallible map
-        // operations, so a poisoned lock still guards consistent state.
+        // Every mutation is built on a copy and swapped in, so a poisoned
+        // lock still guards consistent state.
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -80,14 +94,14 @@ impl ObjectReader for MemoryVersionedStore {
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let found = self
             .read()
             .objects
             .get(&space)
-            .and_then(|objects| objects.get(id))
+            .and_then(|objects| objects.get(&locator))
             .map(|bytes| copy_bounded(bytes, max_bytes))
             .transpose()?;
         self.stats.object_read(space, found.as_ref().map(Vec::len));
@@ -123,32 +137,27 @@ impl VersionedStore for MemoryVersionedStore {
     }
 
     fn commit(&self, batch: &CommitBatch) -> CommitOutcome {
-        if self.read().gc.is_some() {
-            return self
-                .stats
-                .write(Err(CommitOutcome::NotCommitted(gc_write_refused(
-                    "a plain commit",
-                ))));
-        }
         self.stats
             .write(self.apply(batch).map_err(CommitOutcome::NotCommitted))
     }
 
-    fn stage_objects(&self, objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
-        if self.read().gc.is_some() {
-            return CommitOutcome::NotCommitted(gc_write_refused("object staging"));
-        }
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        Ok(self.read().next_locator)
+    }
+
+    fn stage_objects(
+        &self,
+        first_locator: Locator,
+        objects: &[(SpaceId, Locator, Vec<u8>)],
+    ) -> CommitOutcome {
         // A refused staging is not counted.
-        match self.apply_objects(objects) {
+        match self.apply_objects(first_locator, objects) {
             Ok(written) => self.stats.write(Ok(written)),
             Err(error) => CommitOutcome::NotCommitted(error),
         }
     }
 
     fn relabel(&self, relabel: &Relabel) -> CommitOutcome {
-        if self.read().gc.is_some() {
-            return CommitOutcome::NotCommitted(gc_write_refused("relabelling"));
-        }
         self.stats.write(
             self.apply_relabel(relabel)
                 .map_err(CommitOutcome::NotCommitted),
@@ -169,307 +178,168 @@ impl VersionedStore for MemoryVersionedStore {
         self.stats.snapshot(None)
     }
 
-    fn gc_state(&self) -> Result<Option<GcState>, StorageError> {
-        Ok(self.read().gc.as_ref().map(|(_, state)| *state))
+    fn collector(&self) -> Result<CollectorState, StorageError> {
+        Ok(self.read().collector)
     }
 
-    fn commit_gc(
-        &self,
-        batch: &CommitBatch,
-        gc: &GcCommit,
-        graph: &dyn ObjectGraph,
-    ) -> CommitOutcome {
-        self.stats.write(
-            self.apply_gc(batch, gc, graph)
-                .map_err(CommitOutcome::NotCommitted),
-        )
+    fn collect_report(&self) -> Option<CollectReport> {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn gc_report(&self) -> Option<GcReport> {
-        self.read().gc_report
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        Ok(self
+            .read()
+            .release
+            .iter()
+            .take(limit)
+            .map(|(sequence, entry)| (*sequence, entry.clone()))
+            .collect())
     }
 
-    fn gc_enable(
-        &self,
-        roots: &[(SpaceId, ObjectId)],
-        graph: &dyn ObjectGraph,
-        spill: Option<&std::path::Path>,
-    ) -> Result<GcState, StorageError> {
-        let mut state = self.write();
-        let head = state.head.ok_or_else(|| {
-            StorageError::new(
-                arkiv_db_storage::versioned::StorageErrorKind::Incompatible,
-                "garbage collection needs a head",
-            )
-        })?;
-        let mut seeder = Seeder::new(graph, roots, spill)?;
-        for (space, objects) in &state.objects {
-            for (id, bytes) in objects {
-                seeder.object(*space, id, bytes).map_err(gc_storage)?;
-            }
-        }
-        let epoch = state.gc.as_ref().map_or(1, |(_, s)| s.epoch + 1);
-        let mut tables = GcTables::default();
-        let seeded = seeder.finish(&mut tables, epoch).map_err(gc_storage)?;
-        tables.epochs.insert(head.height, epoch);
-        state.gc = Some((tables, seeded));
-        Ok(seeded)
-    }
-
-    fn gc_dump(&self) -> Result<Option<GcDump>, StorageError> {
+    fn dump(&self) -> Result<StoreDump, StorageError> {
         let state = self.read();
-        let Some((tables, gc)) = &state.gc else {
-            return Ok(None);
+        let mut dump = StoreDump {
+            next_locator: state.next_locator,
+            collector: state.collector,
+            release: state.release.clone(),
+            ..StoreDump::default()
         };
-        let mut objects = BTreeMap::new();
-        for (space, stored) in &state.objects {
-            for (id, bytes) in stored {
-                objects.insert(gc_key(*space, id), bytes.to_vec());
+        for (space, objects) in &state.objects {
+            for (locator, bytes) in objects {
+                dump.objects.insert((*space, *locator), bytes.to_vec());
             }
         }
-        Ok(Some(GcDump {
-            objects,
-            tables: tables.clone(),
-            state: *gc,
-        }))
+        for (height, list) in &state.dead {
+            dump.dead.insert(*height, collect::decode_dead_list(list)?);
+        }
+        Ok(dump)
     }
 }
 
-/// An invariant failure while seeding is damage to the store.
-fn gc_storage(error: GcError) -> StorageError {
-    match error {
-        GcError::Storage(error) => error,
-        GcError::Invariant(detail) => StorageError::new(
-            arkiv_db_storage::versioned::StorageErrorKind::Corrupt,
-            format!("gc seeding: {detail}"),
-        ),
-    }
+/// The collection tables of a commit, for [`collect::apply`]: the dead and
+/// release lists as copies, object removals collected and applied only once
+/// the whole commit succeeded.
+struct Tables<'a> {
+    objects: &'a BTreeMap<SpaceId, BTreeMap<Locator, Arc<[u8]>>>,
+    dead: BTreeMap<u64, Vec<u8>>,
+    release: BTreeMap<u64, Vec<u8>>,
+    removed: BTreeSet<(SpaceId, Locator)>,
 }
 
-/// The objects and GC tables of a memory store, as the planner reads and
-/// writes them.
-struct MemoryGc<'a> {
-    objects: &'a mut BTreeMap<SpaceId, HashMap<ObjectId, Arc<[u8]>>>,
-    tables: &'a mut GcTables,
-}
-
-impl GcRead for MemoryGc<'_> {
-    fn object_matches(
+impl CollectTables for Tables<'_> {
+    fn remove_object(
         &mut self,
         space: SpaceId,
-        id: &ObjectId,
-        bytes: &[u8],
-    ) -> Result<Option<bool>, StorageError> {
-        Ok(self
+        locator: Locator,
+    ) -> Result<Option<u64>, StorageError> {
+        let present = self
             .objects
             .get(&space)
-            .and_then(|o| o.get(id))
-            .map(|stored| **stored == *bytes))
+            .and_then(|objects| objects.get(&locator))
+            .filter(|_| !self.removed.contains(&(space, locator)))
+            .map(|bytes| bytes.len() as u64);
+        if present.is_some() {
+            self.removed.insert((space, locator));
+        }
+        Ok(present)
     }
-    fn object(&mut self, space: SpaceId, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self
-            .objects
-            .get(&space)
-            .and_then(|o| o.get(id))
-            .map(|b| b.to_vec()))
-    }
-    fn shared(&mut self, key: &GcKey) -> Result<Option<u64>, StorageError> {
-        Ok(self.tables.shared.get(key).copied())
-    }
-    fn dead(&mut self, key: &GcKey) -> Result<Option<DeadEntry>, StorageError> {
-        Ok(self.tables.dead.get(key).copied())
-    }
-    fn phantom(&mut self, key: &GcKey) -> Result<Option<u64>, StorageError> {
-        Ok(self.tables.phantom.get(key).copied())
-    }
-    fn epoch_at(&mut self, height: u64) -> Result<Option<(u64, u64)>, StorageError> {
-        Ok(self.tables.epoch_at(height))
-    }
-    fn epochs_below(&mut self, height: u64) -> Result<Vec<u64>, StorageError> {
-        Ok(self.tables.epochs_below(height))
-    }
-    fn queue_next(&mut self, after: Option<&QueueKey>) -> Result<Option<QueueKey>, StorageError> {
-        Ok(self.tables.queue_next(after))
-    }
-    fn release_prev(&mut self, below: u64) -> Result<Option<(u64, GcKey)>, StorageError> {
-        Ok(self.tables.release_prev(below))
-    }
-    fn epoch_counts_through(&mut self, epoch: u64) -> Result<Vec<(u64, u64)>, StorageError> {
-        Ok(self.tables.epoch_counts_through(epoch))
-    }
-    fn epoch_count(&mut self, epoch: u64) -> Result<Option<u64>, StorageError> {
-        Ok(self.tables.epoch_counts.get(&epoch).copied())
-    }
-}
 
-impl GcWrite for MemoryGc<'_> {
-    fn insert_object(
-        &mut self,
-        space: SpaceId,
-        id: &ObjectId,
-        bytes: &[u8],
-    ) -> Result<(), StorageError> {
-        self.objects
-            .entry(space)
-            .or_default()
-            .insert(*id, bytes.into());
-        Ok(())
+    fn first_dead_list(&mut self) -> Result<Option<(u64, Vec<u8>)>, StorageError> {
+        Ok(self
+            .dead
+            .first_key_value()
+            .map(|(height, list)| (*height, list.clone())))
     }
-    fn remove_object(&mut self, space: SpaceId, id: &ObjectId) -> Result<(), StorageError> {
-        if let Some(objects) = self.objects.get_mut(&space) {
-            objects.remove(id);
+
+    fn insert_dead_list(&mut self, height: u64, list: &[u8]) -> Result<(), StorageError> {
+        if self.dead.insert(height, list.to_vec()).is_some() {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                format!("a dead list of height {height} exists already"),
+            ));
         }
         Ok(())
     }
-    fn set_shared(&mut self, key: &GcKey, count: Option<u64>) -> Result<(), StorageError> {
-        self.tables.set_shared(key, count);
+
+    fn remove_dead_list(&mut self, height: u64) -> Result<(), StorageError> {
+        self.dead.remove(&height);
         Ok(())
     }
-    fn set_dead(&mut self, key: &GcKey, entry: Option<DeadEntry>) -> Result<(), StorageError> {
-        self.tables.set_dead(key, entry);
+
+    fn insert_release(&mut self, sequence: u64, entry: &[u8]) -> Result<(), StorageError> {
+        self.release.insert(sequence, entry.to_vec());
         Ok(())
     }
-    fn set_phantom(&mut self, key: &GcKey, count: Option<u64>) -> Result<(), StorageError> {
-        self.tables.set_phantom(key, count);
-        Ok(())
-    }
-    fn set_queue(&mut self, key: &QueueKey, present: bool) -> Result<(), StorageError> {
-        self.tables.set_queue(key, present);
-        Ok(())
-    }
-    fn set_release(&mut self, seq: u64, key: Option<&GcKey>) -> Result<(), StorageError> {
-        self.tables.set_release(seq, key);
-        Ok(())
-    }
-    fn set_epoch(&mut self, height: u64, epoch: Option<u64>) -> Result<(), StorageError> {
-        self.tables.set_epoch(height, epoch);
-        Ok(())
-    }
-    fn set_epoch_count(&mut self, epoch: u64, count: Option<u64>) -> Result<(), StorageError> {
-        self.tables.set_epoch_count(epoch, count);
-        Ok(())
+
+    fn remove_release(&mut self, sequence: u64) -> Result<bool, StorageError> {
+        Ok(self.release.remove(&sequence).is_some())
     }
 }
 
 impl MemoryVersionedStore {
-    /// Checks the whole batch against the current state, then applies it.
+    /// Checks the whole batch against the current state, then applies it
+    /// to a copy that replaces the state only once everything succeeded.
     fn apply(&self, batch: &CommitBatch) -> Result<Written, StorageError> {
         batch.validate()?;
-        self.write().put_removing(
-            batch.expected_head,
-            &Removals::of(batch),
-            &batch.objects,
-            &batch.records,
-            Some(batch.new_head),
-        )
-    }
-
-    /// Applies a batch with garbage collection: everything is planned from
-    /// reads first, then applied in infallible map operations.
-    fn apply_gc(
-        &self,
-        batch: &CommitBatch,
-        gc: &GcCommit,
-        graph: &dyn ObjectGraph,
-    ) -> Result<Written, StorageError> {
-        batch.validate()?;
-        if !batch.remove_objects.is_empty() {
-            return Err(gc_write_refused("an object removal"));
-        }
-        let removals = Removals::of(batch);
         let mut guard = self.write();
         let state = &mut *guard;
-        let Some((tables, gc_state)) = state.gc.as_mut() else {
-            return Err(StorageError::new(
-                arkiv_db_storage::versioned::StorageErrorKind::Incompatible,
-                "this store does not collect garbage",
-            ));
-        };
-        if gc_state.suspended {
-            let (head, objects, records) =
-                (&mut state.head, &mut state.objects, &mut state.records);
-            let mut plain = MemoryState {
-                head: *head,
-                objects: std::mem::take(objects),
-                records: std::mem::take(records),
-                gc: None,
-                gc_report: None,
-            };
-            let result = plain.put_removing(
-                batch.expected_head,
-                &removals,
-                &batch.objects,
-                &batch.records,
-                Some(batch.new_head),
-            );
-            *head = plain.head;
-            *objects = plain.objects;
-            *records = plain.records;
-            return result;
-        }
         if state.head != batch.expected_head {
             return Err(head_mismatch(batch.expected_head, state.head));
         }
-        for (table, key, value) in &batch.records {
-            if let Some(existing) = state.records.get(&(*table, key.clone()))
-                && existing != value
-                && !removals.removes_record(*table, key)
-            {
-                return Err(record_conflict(*table, key));
-            }
-        }
-        let current = *gc_state;
-        let planned = {
-            let mut view = MemoryGc {
-                objects: &mut state.objects,
-                tables,
-            };
-            gc::plan(
-                &mut view,
-                graph,
-                &current,
-                &batch.objects,
-                gc,
-                batch.new_head.height,
-            )
-        };
-        let plan = match planned {
-            Ok(plan) => plan,
-            Err(GcError::Storage(error)) => return Err(error),
-            Err(GcError::Invariant(_)) => {
-                // Commit without collection and stop counting.
-                let (tables, gc_state) = state.gc.take().expect("checked");
-                let mut suspended = gc_state;
-                suspended.suspended = true;
-                let result = state.put_removing(
-                    batch.expected_head,
-                    &removals,
-                    &batch.objects,
-                    &batch.records,
-                    Some(batch.new_head),
-                );
-                state.gc = Some((tables, suspended));
-                return result;
+        state.check(batch.first_locator, &batch.remove_records, &batch.records)?;
+        // Collection is planned on copies of the lists; nothing changes
+        // before it succeeds.
+        let collected = match &batch.collect {
+            None => None,
+            Some(collect) => {
+                let mut collector = state.collector;
+                let born = batch.objects.len() as u64;
+                collector.stored_objects += born;
+                collector.stored_bytes += batch
+                    .objects
+                    .iter()
+                    .map(|(_, _, bytes)| bytes.len() as u64)
+                    .sum::<u64>();
+                collector.born_total += born;
+                let mut tables = Tables {
+                    objects: &state.objects,
+                    dead: state.dead.clone(),
+                    release: state.release.clone(),
+                    removed: BTreeSet::new(),
+                };
+                let report = collect::apply(
+                    &mut tables,
+                    &mut collector,
+                    collect,
+                    batch.new_head.height,
+                    born,
+                )?;
+                Some((
+                    tables.dead,
+                    tables.release,
+                    tables.removed,
+                    collector,
+                    report,
+                ))
             }
         };
-        let mut written = Written::default();
-        for (space, _, bytes) in &plan.inserts {
-            written.objects.push((*space, bytes.len()));
-        }
-        plan.apply(&mut MemoryGc {
-            objects: &mut state.objects,
-            tables,
-        })?;
-        *gc_state = plan.state;
-        state.gc_report = Some(plan.report);
-        written.removed = state.remove(&removals);
-        for (table, key, value) in &batch.records {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                state.records.entry((*table, key.clone()))
-            {
-                written.records += 1;
-                slot.insert(value.clone());
+        let mut written = state.put(
+            batch.first_locator,
+            &batch.remove_records,
+            &batch.objects,
+            &batch.records,
+        );
+        if let Some((dead, release, removed, collector, report)) = collected {
+            for (space, locator) in &removed {
+                if let Some(objects) = state.objects.get_mut(space) {
+                    objects.remove(locator);
+                }
             }
+            state.dead = dead;
+            state.release = release;
+            state.collector = collector;
+            written.removed += report.deleted;
+            *self.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
         }
         state.head = Some(batch.new_head);
         Ok(written)
@@ -478,10 +348,22 @@ impl MemoryVersionedStore {
     /// Puts objects into a store that has no head, leaving it headless.
     fn apply_objects(
         &self,
-        objects: &[(SpaceId, ObjectId, Vec<u8>)],
+        first_locator: Locator,
+        objects: &[(SpaceId, Locator, Vec<u8>)],
     ) -> Result<Written, StorageError> {
-        validate_objects(objects)?;
-        self.write().put(None, objects, &[], None)
+        validate_objects(first_locator, objects)?;
+        let mut guard = self.write();
+        if let Some(head) = guard.head {
+            return Err(StorageError::new(
+                StorageErrorKind::Incompatible,
+                format!(
+                    "object staging refused: the store is published at {}",
+                    head.height
+                ),
+            ));
+        }
+        guard.check(first_locator, &[], &[])?;
+        Ok(guard.put(first_locator, &[], objects, &[]))
     }
 
     /// Checks the retired records and the head, then replaces them with the
@@ -504,119 +386,69 @@ impl MemoryVersionedStore {
                 return Err(relabel_mismatch(format!("{} record differs", table.name())));
             }
         }
-        // The batch is checked against the emptied tables before anything
-        // changes, so a refusal leaves the store as it was.
-        let mut relabelled = MemoryState {
-            head: None,
-            objects: std::mem::take(&mut state.objects),
-            records: BTreeMap::new(),
-            gc: None,
-            gc_report: None,
-        };
         let batch = &relabel.batch;
-        let result = relabelled.put(None, &batch.objects, &batch.records, Some(batch.new_head));
-        if result.is_err() {
-            state.objects = relabelled.objects;
-        } else {
-            *state = relabelled;
+        if batch.first_locator != state.next_locator {
+            return Err(locator_mismatch(batch.first_locator, state.next_locator));
         }
-        result
-    }
-}
-
-/// The removals of a batch.
-struct Removals<'a> {
-    records: &'a [(Table, Vec<u8>)],
-    objects: &'a [(SpaceId, ObjectId)],
-}
-
-impl<'a> Removals<'a> {
-    const NONE: Removals<'static> = Removals {
-        records: &[],
-        objects: &[],
-    };
-
-    fn of(batch: &'a CommitBatch) -> Self {
-        Self {
-            records: &batch.remove_records,
-            objects: &batch.remove_objects,
-        }
-    }
-
-    fn removes_record(&self, table: Table, key: &[u8]) -> bool {
-        self.records
-            .iter()
-            .any(|(of, removed)| *of == table && removed == key)
+        state.records.clear();
+        state.head = None;
+        let written = state.put(batch.first_locator, &[], &batch.objects, &batch.records);
+        state.head = Some(batch.new_head);
+        Ok(written)
     }
 }
 
 impl MemoryState {
-    /// Removes `removals`; returns how many were present.
-    fn remove(&mut self, removals: &Removals<'_>) -> u64 {
-        let mut removed = 0;
-        for (table, key) in removals.records {
-            removed += u64::from(self.records.remove(&(*table, key.clone())).is_some());
-        }
-        for (space, id) in removals.objects {
-            if let Some(objects) = self.objects.get_mut(space) {
-                removed += u64::from(objects.remove(id).is_some());
-            }
-        }
-        removed
-    }
-
-    /// Checks the entries against `expected_head` and the stored values,
-    /// then stores the new ones and sets `new_head` if there is one.
-    fn put(
-        &mut self,
-        expected_head: Option<Head>,
-        objects: &[(SpaceId, ObjectId, Vec<u8>)],
+    /// Checks the entries against the counter and the stored records.
+    fn check(
+        &self,
+        first_locator: Locator,
+        remove_records: &[(Table, Vec<u8>)],
         records: &[(Table, Vec<u8>, Vec<u8>)],
-        new_head: Option<Head>,
-    ) -> Result<Written, StorageError> {
-        self.put_removing(expected_head, &Removals::NONE, objects, records, new_head)
-    }
-
-    /// [`Self::put`] after removing `removals` (checked against the state
-    /// as it will be once they are gone).
-    fn put_removing(
-        &mut self,
-        expected_head: Option<Head>,
-        removals: &Removals<'_>,
-        objects: &[(SpaceId, ObjectId, Vec<u8>)],
-        records: &[(Table, Vec<u8>, Vec<u8>)],
-        new_head: Option<Head>,
-    ) -> Result<Written, StorageError> {
-        if self.head != expected_head {
-            return Err(head_mismatch(expected_head, self.head));
+    ) -> Result<(), StorageError> {
+        if first_locator != self.next_locator {
+            return Err(locator_mismatch(first_locator, self.next_locator));
         }
-        for (space, id, bytes) in objects {
-            if let Some(existing) = self.objects.get(space).and_then(|objects| objects.get(id))
-                && **existing != **bytes
-            {
-                return Err(object_conflict(*space, id));
-            }
-        }
+        let removes = |table: Table, key: &[u8]| {
+            remove_records
+                .iter()
+                .any(|(of, removed)| *of == table && removed == key)
+        };
         for (table, key, value) in records {
             if let Some(existing) = self.records.get(&(*table, key.clone()))
                 && existing != value
-                && !removals.removes_record(*table, key)
+                && !removes(*table, key)
             {
                 return Err(record_conflict(*table, key));
             }
         }
-        // Nothing below can fail: the entries apply completely.
-        let mut written = Written {
-            removed: self.remove(removals),
-            ..Written::default()
-        };
-        for (space, id, bytes) in objects {
-            let stored = self.objects.entry(*space).or_default();
-            if let std::collections::hash_map::Entry::Vacant(slot) = stored.entry(*id) {
-                written.objects.push((*space, bytes.len()));
-                slot.insert(bytes.as_slice().into());
-            }
+        Ok(())
+    }
+
+    /// Removes `remove_records`, inserts the objects and records and
+    /// advances the counter, after [`check`](Self::check); cannot fail.
+    fn put(
+        &mut self,
+        first_locator: Locator,
+        remove_records: &[(Table, Vec<u8>)],
+        objects: &[(SpaceId, Locator, Vec<u8>)],
+        records: &[(Table, Vec<u8>, Vec<u8>)],
+    ) -> Written {
+        let mut written = Written::default();
+        for (table, key) in remove_records {
+            written.removed += u64::from(self.records.remove(&(*table, key.clone())).is_some());
         }
+        for (space, locator, bytes) in objects {
+            self.objects
+                .entry(*space)
+                .or_default()
+                .insert(*locator, bytes.as_slice().into());
+            written.objects.push((*space, bytes.len()));
+            self.collector.stored_objects += 1;
+            self.collector.stored_bytes += bytes.len() as u64;
+            self.collector.born_total += 1;
+        }
+        self.next_locator = first_locator + objects.len() as u64;
         for (table, key, value) in records {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.records.entry((*table, key.clone()))
@@ -625,9 +457,6 @@ impl MemoryState {
                 slot.insert(value.clone());
             }
         }
-        if new_head.is_some() {
-            self.head = new_head;
-        }
-        Ok(written)
+        written
     }
 }

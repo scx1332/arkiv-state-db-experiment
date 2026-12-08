@@ -41,8 +41,8 @@
 use std::{fmt, sync::Arc};
 
 use arkiv_db_trie::{
-    CodecError, EMPTY_ROOT_HASH, MemoryOnly, MerkleMap, NodeLoader, ObjectSink, Probe, Range,
-    SortedTrieBuilder, SortedTrieError, TrieError, TrieKey, TrieValue, TryObjectSink,
+    CodecError, EMPTY_ROOT_HASH, Locator, MemoryOnly, MerkleMap, NodeLoader, ObjectSink, Probe,
+    Range, SortedTrieBuilder, SortedTrieError, TrieError, TrieKey, TrieValue, TryObjectSink,
 };
 
 use crate::{codec::B256, record::RecordId};
@@ -754,10 +754,31 @@ impl TrieValue for Posting {
         Ok(Self::Chunked { len, directory })
     }
 
+    /// A chunked posting names its directory's root; a direct one nothing.
+    fn nested_count(&self) -> usize {
+        usize::from(matches!(self, Self::Chunked { .. }))
+    }
+
+    fn locate(&mut self, locators: &[Locator]) -> Result<(), CodecError> {
+        match (self, locators) {
+            (Self::Direct(_), []) => Ok(()),
+            (Self::Chunked { directory, .. }, [locator]) => {
+                *directory = directory
+                    .clone()
+                    .with_locator(*locator)
+                    .map_err(|error| CodecError::new(error.to_string()))?;
+                Ok(())
+            }
+            _ => Err(CodecError::new(
+                "a posting given the wrong number of locators",
+            )),
+        }
+    }
+
     /// The directory lives in the namespace's space, like the term map.
-    fn stage_nested(&self, sink: &mut dyn ObjectSink) {
+    fn stage_nested(&self, sink: &mut dyn ObjectSink, locators: &mut Vec<Locator>) {
         if let Self::Chunked { directory, .. } = self {
-            directory.stage(sink);
+            locators.extend(directory.stage(sink));
         }
     }
 
@@ -921,6 +942,10 @@ pub(crate) struct PostingBuilder {
     chunk: Option<(u64, Vec<u16>)>,
 }
 
+/// A finished posting: its term-entry value and, for a chunked one, its
+/// directory root's locator.
+pub(crate) type FinishedPosting = (Vec<u8>, Option<Locator>);
+
 impl PostingBuilder {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -980,17 +1005,18 @@ impl PostingBuilder {
             self.directory
                 .as_mut()
                 .expect("chunks are collected for a directory")
-                .push(&TrieKey::encode(&chunk), container.bytes(), sink)?;
+                .push(&TrieKey::encode(&chunk), container.bytes(), &[], sink)?;
         }
         Ok(())
     }
 
-    /// The term-entry value of the ids pushed (`None` for none), after
+    /// The term-entry value of the ids pushed (`None` for none) and the
+    /// locator of its directory's root (`None` for a direct posting), after
     /// emitting the directory's last objects.
     pub(crate) fn finish<S: TryObjectSink + ?Sized>(
         mut self,
         sink: &mut S,
-    ) -> Result<Option<Vec<u8>>, SortedTrieError<S::Error>> {
+    ) -> Result<Option<FinishedPosting>, SortedTrieError<S::Error>> {
         if self.len == 0 {
             return Ok(None);
         }
@@ -999,13 +1025,13 @@ impl PostingBuilder {
             for id in &self.first {
                 out.extend_from_slice(&id.ordinal().to_be_bytes());
             }
-            return Ok(Some(out));
+            return Ok(Some((out, None)));
         }
         self.seal(sink)?;
         let directory = self.directory.take().expect("a directory");
-        let (root, _) = directory.finish(sink)?;
+        let (root, locator, _) = directory.finish(sink)?;
         out.extend_from_slice(root.as_slice());
-        Ok(Some(out))
+        Ok(Some((out, locator)))
     }
 }
 

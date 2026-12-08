@@ -1,10 +1,14 @@
 # Proposal: state objects in write order, collected by dead lists
 
-Status: proposal with measurements, 2026-12-08: steps 2 and 3 of the
-write-amplification plan (step 1 was the
-[append-only history](2026-12-08-append-only-history.md)). Nothing is built
-beyond a measurement prototype behind a switch
-([`ARKIV_STATE_WRITE_ORDER`](#the-prototype-and-how-to-run-it)). Every chain
+Status: step 1 of [the order of work](#what-to-build-and-in-which-order)
+is built (store format 3, 2026-12-08), as specified below with the
+[corrections](#corrections-from-the-implementation) the implementation
+made; the measurement prototype (`ARKIV_STATE_WRITE_ORDER`) is gone, and
+its figures in [Results](#results) are kept as measured. The real format's
+measurements are in [state write
+volume](../state-write-volume.md#store-format-3-measured). Steps 2 to 4 are
+not built. Steps 2 and 3 of the write-amplification plan (step 1 was the
+[append-only history](2026-12-08-append-only-history.md)). Every chain
 starts again from genesis (decided 2026-12-08), so a new store format is
 allowed. This proposal keeps the state root, the tree shape and the proofs.
 
@@ -622,8 +626,9 @@ compares two states, not the operations between them, so rollbacks and
 checkpoints inside a branch do not matter.
 
 Deletion is as today: once the horizon (the lower of the durable floor and
-the lowest pinned snapshot) passes a dead list's epoch, its objects and the
-list are deleted, within the same budgets. There are no rows per object and
+the lowest pinned snapshot) passes a dead list's height (built: lists are
+keyed by height, see [corrections](#corrections-from-the-implementation)),
+its objects and the list are deleted, within the same budgets. There are no rows per object and
 nothing to resurrect: bytes created again are a new object with a new
 locator. Seeding counts for an existing file (`state gc-enable`) goes away;
 an archive file that gets a window is collected by walking its retained
@@ -736,6 +741,52 @@ transaction formats, `history/`, snapshots as file copies.
   simpler: the objects made after height `t` are the locators above `t`'s
   counter, and the dead lists after `t`'s epoch are dropped.
 
+## Corrections from the implementation
+
+What the built format (store format 3) does differently from the text
+above, and why:
+
+- **Dead lists are keyed by height, not epoch, and there is no
+  `gc_epochs` table.** The horizon is a height (`min(durable floor, lowest
+  pin)`), and a list written by the commit of height `h` holds objects that
+  every snapshot below `h` and none at or above it reaches, so the height
+  is the epoch. Deletion takes whole lists in height order, at least
+  `gc_delete_budget` objects plus twice the commit's own dead.
+- **Root locators are metadata records**, `engine/state-roots/<height>`
+  (catalog and host root locators, 25 bytes), written with the manifest
+  and kept like it, not a `root_locators` table: the engine already keeps
+  per-height records in `meta`, and the store needs no new table for them.
+- **The release list holds only namespace maps that the new state leaves
+  empty** (a 50-byte entry: space, map kind, locator, id). A posting
+  directory a term drops is walked at once: the commit removed every id of
+  it, so the walk is no larger than the work the commit did. A map that is
+  emptied cannot be partly kept, so deferring its walk is safe by position.
+- **The store does not hash.** `ObjectReader::verifies_object_hashes` is
+  gone; every load checks `keccak256(canonical part)` against the id the
+  parent names, and the decoded-node cache is keyed by `(space, map kind,
+  locator, id)` and cleared on every recovery, since a store that lost
+  undurable commits hands their locators out again.
+- **The staging walk refuses a stored object kept twice** in one commit,
+  and `Options::verify_collection` checks the whole store after every
+  commit in every collecting engine test (no retained state reaches an
+  object twice; the store holds exactly the retained states' objects and
+  the listed and released ones; counters agree).
+- **Archives write no dead lists.** Nothing would consume them: an archive
+  that is given a window collects from that commit on
+  (`engine/collects-from` records the height), and what died before stays
+  until `state copy-retained`, which walks the retained states once. A
+  file that collected is refused as an archive.
+- **The copy of a staged genesis state into a node's file relocates**:
+  the target's objects get new locators in post-order (two reads per
+  object), since the source's locators continue another counter.
+  Adoption of a prebuilt state keeps its locators (it relabels the file).
+- **`state copy-retained` replaces `state migrate`**, and `snapshot
+  install --verify-state` checks the collector's counters against the
+  tables (`RedbStore::census`) instead of rebuilding counts.
+- **A `CommitBatch` carries its first locator**; a batch whose objects do
+  not continue the store's counter is refused (`Conflict`), as one built
+  on another head is.
+
 ## What the full implementation changes, file by file
 
 | Crate, files | Change |
@@ -746,7 +797,7 @@ transaction formats, `history/`, snapshots as file copies.
 | `proof.rs`, `interval.rs`, `range.rs`, `reach.rs`, `explore.rs` | Follow locators; output unchanged |
 | `arkiv-db`: `durable/prepare.rs` | Staging into a batch with its first locator; the release walk; the dead and release lists |
 | `durable/gc.rs`, `durable/reachability.rs` | Counts, `EngineGraph` and seeding go; the release walk and a test verifier come in |
-| `durable/cache.rs`, `nodes.rs` | The decoded-node cache keyed by `(space, locator)` |
+| `durable/cache.rs`, `nodes.rs` | The decoded-node cache keyed by `(space, map kind, locator, id)` |
 | `durable/bulk.rs`, `streaming.rs`, `adopt.rs` | Prefill and adoption write and verify stored forms; adoption's walk follows locators |
 | `durable/mod.rs`, `format.rs` | Root locators per height beside the manifest |
 | `posting.rs`, `layout.rs` | Directory roots in term values get locators in the bucket's stored form |
@@ -804,74 +855,32 @@ What could go wrong:
 
 ## The prototype and how to run it
 
-The switch is read when a store is created or opened by path, so it reaches
-the node, the conformance kit's adapter and the tools without a flag:
-
-| `ARKIV_STATE_WRITE_ORDER` | Objects keyed by | Collection |
-| --- | --- | --- |
-| unset (the default) | hash | counts and queues in redb tables, as today |
-| `1` | write order, 8 bytes of room per reference | counts in memory, dead lists in the file |
-| `dead-lists` | hash, as today | counts in memory, dead lists in the file |
-
-`ARKIV_STATE_WRITE_ORDER_TRACE=<file>` (with `1`) logs every object stored
-and deleted (`I seq bytes height`, `D seq height`). A file made in one mode
-is refused in another, naming both. `RedbStore::open_write_order` sets the
-mode for tests.
-
-Limits that make it a prototype, not a format:
-
-- the map from object id to sequence number is in memory (about 50 bytes
-  per object, 1.2 GiB at the main chain's 24.6 million objects) and rebuilt
-  at every open by reading and hashing every object (minutes at that size);
-- the counts are in memory; after a reopen, the first collecting commit
-  rebuilds them from the head it replaces (one scan of every object, in
-  memory), and what that head does not reach dies then;
-- `ReadOnlyStore` (`snapshot create`) refuses such a file and
-  `copy_reachable` (`state copy-retained`) does not know it.
-
-Checked with the switch: the redb store's contract suite (21 cases, both
-modes), the same engine history with collection on a store of each mode and
-on today's store (same roots after every block, the collector's counts
-verified, every retained snapshot read whole, reopened and continued), and
-`scripts/streaming-prefill-smoke.py` with the 18,412-entity Sourcify sample
-of `~/scx1332/sourcify-data/mini` (a copy of the script whose base genesis
-allows permanent rows, as the sample's never expire): stream build,
-producer, full and light nodes, proofs, a live write, a restart of every
-role. The workspace's tests pass with the switch off (1,423, 10 ignored).
+The measurement prototype (`ARKIV_STATE_WRITE_ORDER`, its trace
+`ARKIV_STATE_WRITE_ORDER_TRACE`, `RedbStore::open_write_order`) was removed
+when store format 3 was built; its files are refused by name. What it
+measured is in [Results](#results). The built format needs no switch: the
+commands below measure it as it is.
 
 ### Load benchmark
 
 ```sh
 export PATH=$HOME/.cargo/bin:$PATH
 conformance/golem-db/ci.sh setup-bench
-ARKIV_STATE_WRITE_ORDER=1 ARKIV_STATS_LOG=/data/out/stats.log BENCH_MEMORY_MAX=8G \
+ARKIV_STATS_LOG=/data/out/stats.log BENCH_MEMORY_MAX=8G \
   conformance/golem-db/ci.sh bench arkiv-10k arkiv /data/out /data/db
 ```
 
+or `scripts/write-order/run.sh TAG arkiv-10k` on a loop device (`TRACE=1`
+adds the object-lifetime trace, `ARKIV_STATE_OBJECT_TRACE`).
+
 ### The main chain's prefill
 
-Every process that opens the state file needs the switch, and the binary
-must be built from this tree. As in the 2026-11-30 rehearsal
-(`~/scx1332/l3-rehearsal`), measured on the producer:
-
-```sh
-export ARKIV_STATE_WRITE_ORDER=1
-arkiv-proposer genesis stream-build BASE/genesis.bin --prefill PREFILL.bin \
-  --out BUNDLE --sponsor 0xSPONSOR --state-out GENESIS_STATE
-arkiv-proposer producer --bundle BUNDLE --prebuilt-state GENESIS_STATE \
-  --run-dir RUN --key-file KEY --listen 127.0.0.1:9530 --private-listen 127.0.0.1:9531 \
-  --metrics-listen 127.0.0.1:9630 --start running --state-retention 256 --body-retention archive
-```
-
-Then the imitated traffic (`scripts/soak/mirror.ts`) and the measurement of
-that day (`measure.sh` there: `/proc/PID/io` and the node's metrics), or the
-store's own counters (`rogue_one_db_backend_*{database="state"}`). Compare
-with a producer built the same way without the switch, on the same day.
-Expect about 1.5 GiB more resident memory in the build and in the producer
-(the map and the counts), a few minutes more at every open, the usual count
-of every object at the producer's first start (17.6 minutes at that size on
-2026-11-30), and the same scan again at the first block after every
-restart, which rebuilds the counts.
+`scripts/write-order/main-chain-prefill.sh` (ready to run, not run) builds
+the main chain's prefill with this format and runs a producer on it under
+the imitated traffic of 2026-11-30, as in the rehearsal of that day
+(`~/scx1332/l3-rehearsal`), with throwaway keys, and reports tree pages per
+record and per block from the node's metrics and `/proc/PID/io`. Compare
+with the [state layout 3 figures](../state-write-volume.md#state-layout-3-at-kenobis-size).
 
 ## Tools
 
@@ -882,11 +891,14 @@ are on the measuring machine, `~/scx1332/store-work/runs`):
   device, with the statistics log and a sampler of the device's counters;
 - `analyze.py RUN [name=a-b…]`: per-phase figures of a run;
 - `leafsim.py TRACE PHASES [DEFER]`: a model of the write-order table's
-  leaves replayed on a run's object log, with deferred deletion;
+  leaves replayed on a run's object log (`run.sh` with `TRACE=1`), with
+  deferred deletion;
 - `segsim.py TRACE PHASES SEGMENT_MIB THRESHOLD [STREAMS]`: the segment
   store simulation (a threshold above 1 is a space target with cost-benefit
   cleaning);
 - `scale-2m.toml`: the scale scenario;
+- `main-chain-prefill.sh`: the main chain's prefill rebuilt and a producer
+  under imitated traffic (above);
 - `lifetime.py TRACE WINDOW PHASES`: lifetimes of deleted objects.
 
 ## Not known

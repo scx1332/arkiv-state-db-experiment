@@ -1308,16 +1308,17 @@ mod tests {
 
         let store = MemoryVersionedStore::new();
         let mut staged = Staged::new();
-        directory.stage(&mut staged);
+        let root = directory.stage(&mut staged).unwrap();
         let objects: Vec<_> = staged
             .into_objects()
             .into_iter()
-            .map(|(id, bytes)| (SpaceId::Namespace(1), id.0, bytes))
+            .map(|object| (SpaceId::Namespace(1), object.locator, object.stored))
             .collect();
-        assert_eq!(store.stage_objects(&objects), CommitOutcome::Committed);
+        assert_eq!(store.stage_objects(1, &objects), CommitOutcome::Committed);
         let stored = Nodes::stored(Arc::new(store));
         let loaders = stored.namespace(NamespaceId::from_ordinal(1).unwrap());
-        let decoded = Posting::decode(&posting.encode()).unwrap();
+        let mut decoded = Posting::decode(&posting.encode()).unwrap();
+        decoded.locate(&[root]).unwrap();
         check(&decoded, &loaders.postings, &model);
         // And a direct posting.
         let direct = Posting::from_sorted(&ids[..7]).unwrap();

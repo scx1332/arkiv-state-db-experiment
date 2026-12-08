@@ -9,8 +9,11 @@
 //! directory whose `history.redb` or `headers.redb` is a database: such a
 //! node is started again on an empty run directory, or installed from a
 //! snapshot. A snapshot still carries the bodies as a `history.redb` in the
-//! 0.2.0-alpha.2 schema: [`export_history`] writes one, [`convert_into`]
-//! reads one into a new run directory.
+//! 0.2.0-alpha.2 schema, now in store format 3: [`export_history`] writes
+//! one, [`convert_into`] reads one into a new run directory. Its bodies
+//! are its only objects, written in entry order, so the body of entry
+//! `sequence` (the row's second field) is the object at locator
+//! `sequence`; its id is still checked against the row's reference.
 
 use super::{
     Error, ErrorCode, Result,
@@ -23,7 +26,7 @@ use alloy_primitives::{Keccak256, keccak256};
 use arkiv_db::{B256, decode_exact, digest, encode};
 use arkiv_db_redb::{RedbConfig, RedbStore};
 use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, Head, SpaceId, Table, VersionedStore,
+    CommitBatch, CommitOutcome, FIRST_LOCATOR, Head, SpaceId, Table, VersionedStore,
 };
 use serde_json::json;
 use std::{io::Write, path::Path, sync::Arc, time::Instant};
@@ -230,13 +233,15 @@ pub fn convert_history(
         }
         let reference: history::BodyRef =
             decode_exact(&row[..36]).map_err(|_| corrupt(format_args!("row {height}")))?;
-        entries.insert(u64::from_be_bytes(row[36..44].try_into().expect("8 bytes")));
+        let entry = u64::from_be_bytes(row[36..44].try_into().expect("8 bytes"));
+        entries.insert(entry);
         let certificate = &row[44..];
         check_certificate(certificate, genesis_hash, height)?;
+        // The body of entry `entry` is the object at that locator.
         let framed = source
             .read_object_bounded(
                 SpaceId::Host,
-                &reference.id.0,
+                entry,
                 reference.len as usize + FRAME_OVERHEAD,
             )?
             .ok_or_else(|| corrupt(format_args!("history.redb has no body for {height}")))?;
@@ -600,9 +605,10 @@ pub fn headers(run_dir: &Path, genesis: SignedGenesis, certificate: SignedHeader
     }
 }
 
-/// Writes `history` as a 0.2.0-alpha.2 `history.redb` at the new path
-/// `path`, as a snapshot carries it: the genesis body, the bodies from the
-/// floor up in height order, the observations of heights above the last
+/// Writes `history` as a 0.2.0-alpha.2 `history.redb` (store format 3) at
+/// the new path `path`, as a snapshot carries it: the genesis body, the
+/// bodies from the floor up in height order (the body of entry `sequence`
+/// at locator `sequence`), the observations of heights above the last
 /// body, the floor. Returns the store head it was written with.
 pub fn export_history(history: &History, path: &Path) -> Result<Head> {
     let genesis_hash = history.genesis_hash();
@@ -610,7 +616,7 @@ pub fn export_history(history: &History, path: &Path) -> Result<Head> {
     let mut identity = genesis_hash.to_vec();
     identity.extend_from_slice(&store.database_id().0);
     let mut head = entry_head(genesis_hash, 0, &[0]);
-    let mut batch = CommitBatch::new(None, head);
+    let mut batch = CommitBatch::new(None, head, FIRST_LOCATOR);
     batch
         .put_record(Table::Meta, HISTORY_PROFILE_KEY, HISTORY_PROFILE)
         .put_record(Table::Meta, HISTORY_ID_KEY, identity)
@@ -622,13 +628,13 @@ pub fn export_history(history: &History, path: &Path) -> Result<Head> {
     commit(&store, &batch)?;
     let floor = history.pruned()?.height;
     let mut sequence = 0u64;
-    let mut pending = CommitBatch::new(Some(head), head);
+    let mut pending = CommitBatch::new(Some(head), head, FIRST_LOCATOR);
     let mut bytes = 0usize;
     let flush = |pending: &mut CommitBatch, head: &mut Head, next: Head| -> Result<()> {
         pending.new_head = next;
         commit(&store, pending)?;
         *head = next;
-        *pending = CommitBatch::new(Some(next), next);
+        *pending = CommitBatch::new(Some(next), next, pending.next_locator());
         Ok(())
     };
     let mut last_entry = vec![0];
@@ -648,8 +654,9 @@ pub fn export_history(history: &History, path: &Path) -> Result<Head> {
         row.extend_from_slice(&sequence.to_be_bytes());
         row.extend_from_slice(&encode(&indexed.certificate));
         bytes += body.len();
+        let locator = pending.push_object(SpaceId::Host, frame(genesis_hash, &body));
+        debug_assert_eq!(locator, sequence);
         pending
-            .put_object(SpaceId::Host, indexed.body.id.0, frame(genesis_hash, &body))
             .put_record(Table::Manifests, sequence.to_be_bytes(), entry.clone())
             .put_record(Table::Blocks, height.to_be_bytes(), row);
         last_entry = entry;

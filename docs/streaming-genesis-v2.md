@@ -205,8 +205,13 @@ repeated, and a restart after the rename reuses the selected store. Once the
 node has a head, the option is ignored. If reuse or installation rejects the
 selected store (for example `StorageCorrupt` or a receipt mismatch), every restart
 fails the same way until the run directory's `prefill-work` is deleted. The
-headless `node.redb` may stay. Its copied objects are content-addressed and are
-only published by a later successful installation.
+headless `node.redb` may stay. Its copied objects are only published by a
+later successful installation. Since store format 3 a copy that starts again
+writes a whole new copy after the objects of the interrupted one (objects
+are stored under new locators, not by hash), and those stay in the file
+unreferenced: never listed dead, never deleted, until `arkiv-proposer state
+copy-retained` drops them. Delete a headless `node.redb` left by an
+interrupted copy before starting again to avoid that.
 
 From there the producer takes its existing completed-state restart path, so the
 checks before serving are unchanged:
@@ -220,7 +225,9 @@ checks before serving are unchanged:
 3. The store's committed state header, rent and storage units must equal the signed
    genesis commitment.
 4. Installation copies every object reachable from that root into the headless
-   node database. Every load checks `keccak256(bytes) == id`, map entry counts,
+   node database, under new locators (children before parents, so each copy
+   names its children's new locators). Every load checks
+   `keccak256(canonical part) == id`, map entry counts,
    row admission limits and host value bounds. Only then is the height-zero
    manifest, identity and certificate packet published. A tampered object fails
    with `StorageCorrupt` and no head is ever published.

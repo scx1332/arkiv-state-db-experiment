@@ -115,6 +115,7 @@ impl Light {
                 height: 0,
                 hash: head.hash().0,
             },
+            store.next_locator()?,
         );
         batch
             .put_record(Table::Meta, PROFILE_KEY, PROFILE)
@@ -228,6 +229,7 @@ impl Light {
                 height: h.height.checked_add(1).ok_or(ErrorCode::CapacityReached)?,
                 hash: h.hash,
             },
+            self.store.next_locator()?,
         );
         batch.put_record(Table::Meta, CONFLICT_KEY, encode(header));
         match self.store.commit(&batch) {
@@ -312,6 +314,7 @@ impl Light {
                     height: current.height,
                     hash: current.hash().0,
                 },
+                self.store.next_locator()?,
             );
             for h in accepted {
                 batch

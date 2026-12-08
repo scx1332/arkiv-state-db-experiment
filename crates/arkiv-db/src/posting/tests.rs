@@ -35,26 +35,45 @@ impl Rng {
     }
 }
 
-/// A fallible sink that keeps every object.
+/// A fallible sink that keeps every object's canonical part, by id.
 #[derive(Default)]
-struct Collect(BTreeMap<ObjectId, Vec<u8>>);
+struct Collect(BTreeMap<ObjectId, Vec<u8>>, u64);
 
 impl TryObjectSink for Collect {
     type Error = StageError;
 
-    fn record(&mut self, id: ObjectId, encoding: &[u8]) -> Result<(), StageError> {
-        self.0.insert(id, encoding.to_vec());
-        Ok(())
+    fn record(&mut self, id: ObjectId, stored: &[u8]) -> Result<u64, StageError> {
+        let canonical = arkiv_db_trie::split_stored(stored).unwrap().0;
+        self.0.insert(id, canonical.to_vec());
+        self.1 += 1;
+        Ok(self.1)
     }
 }
 
-/// Every object of an in-memory directory.
+/// Commits `posting`'s new directory objects after the store's and decodes
+/// it back from its term-entry bytes with its directory root's locator, as
+/// a term entry read from a stored term map is.
+fn committed(store: &mut MemoryNodeStore, posting: &Posting, bytes: &[u8]) -> Posting {
+    let mut staged = store.staging();
+    let mut locators = Vec::new();
+    posting.stage_nested(&mut staged, &mut locators);
+    store.commit(&staged);
+    let mut stored = Posting::decode(bytes).unwrap();
+    stored.locate(&locators).unwrap();
+    stored
+}
+
+/// Every object of an in-memory directory: canonical parts by id.
 fn objects(posting: &Posting) -> BTreeMap<ObjectId, Vec<u8>> {
     let mut staged = Staged::new();
     if let Some(directory) = posting.directory() {
         directory.stage(&mut staged);
     }
-    staged.into_objects().into_iter().collect()
+    staged
+        .into_objects()
+        .into_iter()
+        .map(|object| (object.id, object.canonical().to_vec()))
+        .collect()
 }
 
 /// The term-entry value and the objects the bulk builder writes for `ids`.
@@ -64,7 +83,7 @@ fn built(ids: &[RecordId]) -> (Option<Vec<u8>>, BTreeMap<ObjectId, Vec<u8>>) {
     for id in ids {
         builder.push(*id, &mut sink).unwrap();
     }
-    let value = builder.finish(&mut sink).unwrap();
+    let value = builder.finish(&mut sink).unwrap().map(|(value, _)| value);
     (value, sink.0)
 }
 
@@ -296,10 +315,7 @@ fn postings_round_trip_in_both_forms() {
             assert!(matches!(posting, Posting::Chunked { .. }));
             assert_eq!(bytes.len(), 40);
         }
-        let mut staged = Staged::new();
-        posting.stage_nested(&mut staged);
-        store.commit(&staged);
-        let decoded = Posting::decode(&bytes).unwrap();
+        let decoded = committed(&mut store, &posting, &bytes);
         assert_eq!(decoded.encode(), bytes);
         assert_eq!(decoded.len(), count);
         assert_eq!(ids_of(&decoded, &store), ids);
@@ -380,10 +396,7 @@ fn the_eighth_id_builds_a_directory_and_the_seventh_last_returns_to_ids() {
     // Through a store: the stored directory is read back to return to
     // direct ids, and a stored chunked posting grows in place.
     let mut store = MemoryNodeStore::new();
-    let mut staged = Staged::new();
-    eight.stage_nested(&mut staged);
-    store.commit(&staged);
-    let stored = Posting::decode(&eight.encode()).unwrap();
+    let stored = committed(&mut store, &eight, &eight.encode());
     let mut probe = Probe::new();
     let back = stored.remove(ids[3], &store, &mut probe).unwrap().unwrap();
     assert!(probe.nodes > 0, "the directory was read");
@@ -533,10 +546,7 @@ fn random_histories_through_a_store_build_the_posting_of_their_id_set() {
         // Commit the new objects and continue from the stored handle, as a
         // term entry decoded from a stored term map is.
         next.map(|posting| {
-            let mut staged = Staged::new();
-            posting.stage_nested(&mut staged);
-            store.commit(&staged);
-            let stored = Posting::decode(&posting.encode()).unwrap();
+            let stored = committed(&mut store, &posting, &posting.encode());
             assert_eq!(ids_of(&stored, &store), ids_of(&posting, &store));
             stored
         })
@@ -570,10 +580,7 @@ fn the_builder_writes_the_bytes_and_objects_of_the_posting() {
         assert_eq!(written, objects(&posting), "{} ids", ids.len());
         // And the store copy of those objects reads back the same ids.
         let mut store = MemoryNodeStore::new();
-        let mut staged = Staged::new();
-        posting.stage_nested(&mut staged);
-        store.commit(&staged);
-        let stored = Posting::decode(&value.unwrap()).unwrap();
+        let stored = committed(&mut store, &posting, &value.unwrap());
         assert_eq!(ids_of(&stored, &store), ids);
     }
     assert_eq!(built(&[]).0, None);
@@ -622,10 +629,7 @@ fn ranges_and_membership_match_the_model_from_every_start() {
     let ids = sorted(&model);
     let posting = Posting::from_sorted(&ids).unwrap();
     let mut store = MemoryNodeStore::new();
-    let mut staged = Staged::new();
-    posting.stage_nested(&mut staged);
-    store.commit(&staged);
-    let stored = Posting::decode(&posting.encode()).unwrap();
+    let stored = committed(&mut store, &posting, &posting.encode());
     let mut starts: Vec<RecordId> = vec![RecordId::MIN, id(2), id(u64::MAX - 1), id(u64::MAX)];
     for chunk in [0, 1, 2, 3, 8, 9, 10, LAST_CHUNK] {
         for low in [
@@ -681,19 +685,18 @@ fn a_missing_container_ends_a_range_with_an_error() {
     let ids: Vec<RecordId> = (0..1_000).map(|chunk| at(chunk, 1)).collect();
     let posting = Posting::from_sorted(&ids).unwrap();
     let mut store = MemoryNodeStore::new();
-    let mut staged = Staged::new();
-    posting.stage_nested(&mut staged);
+    let mut staged = store.staging();
+    let mut locators = Vec::new();
+    posting.stage_nested(&mut staged, &mut locators);
     store.commit(&staged);
-    let root = posting.directory_root().unwrap();
     // Drop every object but the root: a walk past the root fails, once.
-    let others: Vec<ObjectId> = objects(&posting)
-        .into_keys()
-        .filter(|object| *object != root)
-        .collect();
-    for object in others {
-        store.remove(&object);
+    for object in staged.objects() {
+        if object.locator != locators[0] {
+            store.remove(object.locator);
+        }
     }
-    let stored = Posting::decode(&posting.encode()).unwrap();
+    let mut stored = Posting::decode(&posting.encode()).unwrap();
+    stored.locate(&locators).unwrap();
     let results: Vec<_> = stored.iter(&store).collect();
     assert!(results.last().unwrap().is_err());
     assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);

@@ -25,7 +25,15 @@ pub enum TrieError {
         /// The object that was requested.
         id: ObjectId,
     },
-    /// The store returned bytes whose keccak256 is not the requested id.
+    /// A reference known only by its hash (decoded from canonical bytes,
+    /// such as a value read from a proof) was followed or committed: it
+    /// does not say where the object is stored.
+    Unlocated {
+        /// The object referenced.
+        id: ObjectId,
+    },
+    /// The store returned bytes whose canonical part does not hash to the
+    /// requested id.
     HashMismatch {
         /// The object that was requested.
         id: ObjectId,
@@ -92,6 +100,10 @@ impl fmt::Display for TrieError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing { id } => write!(formatter, "trie node {id} is missing"),
+            Self::Unlocated { id } => write!(
+                formatter,
+                "trie object {id} is referenced by hash alone, without a locator"
+            ),
             Self::HashMismatch { id } => {
                 write!(
                     formatter,

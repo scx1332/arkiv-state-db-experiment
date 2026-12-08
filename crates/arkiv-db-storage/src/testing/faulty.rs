@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::versioned::{
-    CommitBatch, CommitOutcome, DatabaseId, Head, Health, ObjectId, ObjectReader, Relabel, SpaceId,
+    CommitBatch, CommitOutcome, DatabaseId, Head, Health, Locator, ObjectReader, Relabel, SpaceId,
     StorageError, StorageErrorKind, StoreStats, Table, VersionedStore, copy_bounded,
 };
 
@@ -89,7 +89,7 @@ struct ReadFault {
 }
 
 /// Called before every object read ([`FaultyStore::set_object_read_hook`]).
-pub type ObjectReadHook = Arc<dyn Fn(SpaceId, &ObjectId) + Send + Sync>;
+pub type ObjectReadHook = Arc<dyn Fn(SpaceId, Locator) + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct Hook(Option<ObjectReadHook>);
@@ -129,7 +129,7 @@ struct FaultState {
     commit_faults: VecDeque<CommitFault>,
     write_skips: u64,
     read_faults: Vec<ReadFault>,
-    object_overrides: BTreeMap<(SpaceId, ObjectId), Option<Vec<u8>>>,
+    object_overrides: BTreeMap<(SpaceId, Locator), Option<Vec<u8>>>,
     record_overrides: BTreeMap<(Table, Vec<u8>), Option<Vec<u8>>>,
     head_override: Option<Option<Head>>,
     object_read_hook: Hook,
@@ -283,8 +283,8 @@ impl<S: VersionedStore> FaultyStore<S> {
     /// Answers reads of one object with `bytes` instead of the stored
     /// value; `None` answers "absent". A bounded read still checks the
     /// length of the replacement.
-    pub fn override_object(&self, space: SpaceId, id: ObjectId, bytes: Option<Vec<u8>>) {
-        self.lock().object_overrides.insert((space, id), bytes);
+    pub fn override_object(&self, space: SpaceId, locator: Locator, bytes: Option<Vec<u8>>) {
+        self.lock().object_overrides.insert((space, locator), bytes);
     }
 
     /// The record counterpart of [`override_object`](Self::override_object).
@@ -438,30 +438,31 @@ impl<S: VersionedStore> FaultyStore<S> {
 }
 
 impl<S: VersionedStore> ObjectReader for FaultyStore<S> {
-    fn read_object(&self, space: SpaceId, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
+    fn read_object(
+        &self,
+        space: SpaceId,
+        locator: Locator,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         assert!(self.unbounded_reads_allowed(), "unbounded object read");
-        self.read_object_bounded(space, id, usize::MAX)
+        self.read_object_bounded(space, locator, usize::MAX)
     }
 
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        locator: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let hook = self.lock().object_read_hook.clone();
         if let Some(hook) = hook.0 {
-            hook(space, id);
+            hook(space, locator);
         }
         self.gate(ReadTarget::Object(space))?;
-        if let Some(bytes) = self.lock().object_overrides.get(&(space, *id)) {
+        if let Some(bytes) = self.lock().object_overrides.get(&(space, locator)) {
             return replacement(bytes.as_deref(), max_bytes);
         }
-        self.inner.read_object_bounded(space, id, max_bytes)
+        self.inner.read_object_bounded(space, locator, max_bytes)
     }
-
-    // `verifies_object_hashes` keeps its default (`false`): an override
-    // returns bytes the inner store never checked.
 }
 
 /// A read override's answer, under the bounded read's length check.
@@ -504,9 +505,21 @@ impl<S: VersionedStore> VersionedStore for FaultyStore<S> {
         self.write(|inner| inner.commit(batch))
     }
 
-    fn stage_objects(&self, objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
+    /// Latched like every call; no read fault applies to it.
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        if let Some(error) = self.lock().latched() {
+            return Err(error);
+        }
+        self.inner.next_locator()
+    }
+
+    fn stage_objects(
+        &self,
+        first_locator: Locator,
+        objects: &[(SpaceId, Locator, Vec<u8>)],
+    ) -> CommitOutcome {
         self.lock().counters.stage_calls += 1;
-        self.write(|inner| inner.stage_objects(objects))
+        self.write(|inner| inner.stage_objects(first_locator, objects))
     }
 
     fn relabel(&self, relabel: &Relabel) -> CommitOutcome {
@@ -545,34 +558,22 @@ impl<S: VersionedStore> VersionedStore for FaultyStore<S> {
         self.inner.stats()
     }
 
-    fn gc_state(&self) -> Result<Option<crate::gc::GcState>, StorageError> {
-        self.inner.gc_state()
+    fn collector(&self) -> Result<crate::collect::CollectorState, StorageError> {
+        self.inner.collector()
     }
 
-    /// Faults apply as they do to [`commit`](VersionedStore::commit).
-    fn commit_gc(
-        &self,
-        batch: &CommitBatch,
-        gc: &crate::gc::GcCommit,
-        graph: &dyn crate::gc::ObjectGraph,
-    ) -> CommitOutcome {
-        self.write(|inner| inner.commit_gc(batch, gc, graph))
+    fn collect_report(&self) -> Option<crate::collect::CollectReport> {
+        self.inner.collect_report()
     }
 
-    fn gc_report(&self) -> Option<crate::gc::GcReport> {
-        self.inner.gc_report()
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        if let Some(error) = self.lock().latched() {
+            return Err(error);
+        }
+        self.inner.release_entries(limit)
     }
 
-    fn gc_enable(
-        &self,
-        roots: &[(SpaceId, ObjectId)],
-        graph: &dyn crate::gc::ObjectGraph,
-        spill: Option<&std::path::Path>,
-    ) -> Result<crate::gc::GcState, StorageError> {
-        self.inner.gc_enable(roots, graph, spill)
-    }
-
-    fn gc_dump(&self) -> Result<Option<crate::versioned::GcDump>, StorageError> {
-        self.inner.gc_dump()
+    fn dump(&self) -> Result<crate::versioned::StoreDump, StorageError> {
+        self.inner.dump()
     }
 }

@@ -91,16 +91,20 @@ Other environment variables, read when a `Database` is opened:
 - `ARKIV_STATS_LOG=<file>`: a diagnostic log of what the store wrote, one
   line per commit, and every table's size every `ARKIV_STATS_EVERY`
   commits (default 500). The columns are in `stats_log` in `src/arkiv.rs`.
-- `ARKIV_STATE_WRITE_ORDER=1` (or `dead-lists`): the store's write-order
-  prototype, read by the store itself
-  ([proposal](../docs/proposals/2026-12-08-state-store-write-order.md)). For
+- `ARKIV_STATE_OBJECT_TRACE=<file>`: the store appends every object it
+  stores (`I locator bytes height`) and deletes (`D locator height`), read
+  by the store itself; the input of `scripts/write-order/`. For
   measurements only.
 
-A database created with a pruning window (`OpenConfig::with_pruning`, or
-`ARKIV_STATE_RETENTION=<N>`) collects garbage: the store deletes the state
-that no retained commit reaches, as the node's does. It is turned on when
-the database is created. A database created under archive retention and
-reopened with a window keeps everything.
+A database with a pruning window (`OpenConfig::with_pruning`, or
+`ARKIV_STATE_RETENTION=<N>`) collects garbage: every commit lists the
+objects that left the head, and the store deletes them once no retained
+commit reaches them, as the node's does
+([pruning design](../docs/pruning-design.md#physical-deletion-phase-2-dead-lists)).
+One created with a window collects from its genesis; one created under
+archive retention and reopened with a window collects from then on and
+keeps its older history. Store files of earlier versions (store formats 1
+and 2) are refused: create the database again.
 
 What these change is measured in the
 [load benchmark results](../docs/golem-db-load-benchmark.md).

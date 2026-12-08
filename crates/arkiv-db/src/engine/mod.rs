@@ -101,7 +101,7 @@ use std::{
     },
 };
 
-use arkiv_db_storage::versioned::{ObjectReader, StorageError, StorageErrorKind};
+use arkiv_db_storage::versioned::{Locator, ObjectReader, StorageError, StorageErrorKind};
 use arkiv_db_trie::Probe;
 
 use crate::{
@@ -111,7 +111,7 @@ use crate::{
     namespace::NamespaceId,
     nodes::{Nodes, corrupt},
     record::Limits,
-    state::{MapKind, STATE_FORMAT, StagedObject, StateHeader},
+    state::{MapKind, RootLocators, STATE_FORMAT, StagedObject, StagedState, StateHeader},
 };
 
 /// Default directory capacity: the largest number of namespaces an engine
@@ -275,6 +275,40 @@ pub(crate) struct WorkingState {
 }
 
 impl WorkingState {
+    /// The committed state `header` names, its roots stored at `roots`.
+    /// Reads nothing; a non-empty map without a root locator, or a locator
+    /// for an empty one, is an error.
+    pub(crate) fn stored(header: &StateHeader, roots: RootLocators) -> Result<Self, String> {
+        fn map<K: arkiv_db_trie::TrieKey, V: arkiv_db_trie::TrieValue>(
+            what: &str,
+            root: B256,
+            len: u64,
+            locator: Option<Locator>,
+        ) -> Result<arkiv_db_trie::MerkleMap<K, V>, String> {
+            match (len, locator) {
+                (0, None) => arkiv_db_trie::MerkleMap::from_root(root, 0),
+                (0, Some(_)) => return Err(format!("a root locator for the empty {what}")),
+                (_, None) => return Err(format!("the {what} root has no locator")),
+                (len, Some(locator)) => arkiv_db_trie::MerkleMap::from_stored(
+                    arkiv_db_trie::StoredRef::new(root, locator),
+                    len,
+                ),
+            }
+            .map_err(|error| error.to_string())
+        }
+        Ok(Self {
+            catalog: map(
+                "catalog",
+                header.catalog_root,
+                header.catalog_len,
+                roots.catalog,
+            )?,
+            next_namespace: header.next_namespace,
+            pricing: Arc::new(header.pricing.clone()),
+            host: map("host map", header.host_root, header.host_len, roots.host)?,
+        })
+    }
+
     /// Resolves a namespace for an unmetered statistic.
     fn namespace(
         &self,
@@ -405,18 +439,19 @@ impl Engine {
     }
 
     /// Test aid: an engine whose genesis snapshot is the committed state
-    /// `header` describes, with every map node read lazily, on demand,
-    /// through `reader`.
+    /// `header` describes, its roots stored at `roots`, with every map node
+    /// read lazily, on demand, through `reader`.
     ///
     /// Nothing is read here; the header is only checked (format and map
     /// handles). Every later read and write may fail with the reader's
     /// storage errors, or with `Missing`/`Corrupt` for absent or damaged
     /// nodes (see [Fallible surface](self#fallible-surface)). The objects
-    /// of a state are what [`Snapshot::staged_objects`] returns for it; its
-    /// genesis state root is `header.root()`.
+    /// and roots of a state are what [`Snapshot::staged_state`] returns for
+    /// it; its genesis state root is `header.root()`.
     #[doc(hidden)]
     pub fn from_state(
         header: &StateHeader,
+        roots: RootLocators,
         limits: Limits,
         reader: Arc<dyn ObjectReader>,
     ) -> Result<Self, StorageError> {
@@ -426,13 +461,8 @@ impl Engine {
                 format!("state format {} is not {STATE_FORMAT}", header.format),
             ));
         }
-        let handle = |error: arkiv_db_trie::TrieError| corrupt(format!("state header: {error}"));
-        let state = WorkingState {
-            catalog: Catalog::from_root(header.catalog_root, header.catalog_len).map_err(handle)?,
-            next_namespace: header.next_namespace,
-            pricing: Arc::new(header.pricing.clone()),
-            host: HostMap::from_root(header.host_root, header.host_len).map_err(handle)?,
-        };
+        let state = WorkingState::stored(header, roots)
+            .map_err(|error| corrupt(format!("state header: {error}")))?;
         Ok(Self::from_genesis(state, limits, Nodes::stored(reader)))
     }
 
@@ -601,16 +631,21 @@ impl SealedCandidate {
     /// Test aid: see [`Snapshot::staged_objects`].
     #[doc(hidden)]
     pub fn staged_objects(&self) -> Vec<StagedObject> {
-        self.state.staging().objects
+        self.state.staging(1).objects
     }
 
-    /// Test aid: per map, the nodes of this state that exist only in memory
-    /// and carry a hash, which computing the state root hashes once each.
-    /// They are counted where the staging walk meets them, before
-    /// [`staged_objects`](Self::staged_objects) keeps each `(space, map,
-    /// id)` once, so each map's count is at least its staged objects.
+    /// Test aid: see [`Snapshot::staged_state`].
+    #[doc(hidden)]
+    pub fn staged_state(&self, first: Locator) -> StagedState {
+        self.state.staging(first).state()
+    }
+
+    /// Test aid: per map, the objects of this state that exist only in
+    /// memory, which computing the state root hashes once each and a commit
+    /// writes once per reference: what [`staged_objects`](Self::staged_objects)
+    /// returns, counted per map.
     #[doc(hidden)]
     pub fn hashed_nodes(&self) -> BTreeMap<MapKind, u64> {
-        self.state.staging().recorded
+        self.state.staging(1).recorded
     }
 }

@@ -532,16 +532,14 @@ fn reopened_proof_reads_only_matching_index_region_and_selected_rows() {
     // The three terms in range hold one id each: direct postings, so no
     // directory is read at all.
     assert!(wire.postings.iter().all(Vec::is_empty));
+    let staged = original.staged_state(1);
     let (kept, removed): (Vec<_>, Vec<_>) =
-        original
-            .staged_objects()
-            .into_iter()
-            .partition(|o| match o.map {
-                MapKind::Terms => needed_terms.contains(&o.id),
-                MapKind::Rows => needed_rows.contains(&o.id),
-                MapKind::Postings => false,
-                _ => true,
-            });
+        staged.objects.iter().cloned().partition(|o| match o.map {
+            MapKind::Terms => needed_terms.contains(&o.id),
+            MapKind::Rows => needed_rows.contains(&o.id),
+            MapKind::Postings => false,
+            _ => true,
+        });
     // Every term, row and directory object the proof does not supply is
     // unavailable: 300 terms and 320 rows fill several buckets each, of
     // which the interval needs at most two and three rows at most three.
@@ -556,11 +554,17 @@ fn reopened_proof_reads_only_matching_index_region_and_selected_rows() {
         3,
         "the outside directories removed"
     );
-    let (store, reopened) = reopen(&original.state_header(), kept);
+    // Every object is stored; the ones the proof does not need read as
+    // absent.
+    let (store, reopened) = reopen(&original.state_header(), staged.clone());
+    for object in &removed {
+        store.override_object(object.space, object.locator, None);
+    }
     let snapshot = reopened.head_snapshot();
     assert_eq!(range_proof(&snapshot, &r), generated.bytes);
     let required = *needed_terms.last().unwrap();
-    store.override_object(SpaceId::Namespace(1), required.0, None);
+    let required = kept.iter().find(|o| o.id == required.0).unwrap().locator;
+    store.override_object(SpaceId::Namespace(1), required, None);
     assert_eq!(
         snapshot
             .prove_range(&r, RangeProofLimits::default(), Budget::unlimited())

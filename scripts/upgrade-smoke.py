@@ -3,25 +3,28 @@
 not compatible; local and isolated.
 
 OLD_BIN (required) and NEW_BIN (default target/debug/arkiv-proposer) name the
-two binaries: OLD is 0.2.0-alpha.2 or earlier (history in `history.redb`),
-NEW keeps it in `history/` (docs/proposals/2026-12-08-append-only-history.md).
-Run directories do not move between them; blocks, headers and snapshots do.
-The script never touches a retained deployment:
+two binaries: OLD is 0.2.0-alpha.2 or earlier (history in `history.redb`,
+state in store format 1 or 2), NEW keeps the history in `history/`
+(docs/proposals/2026-12-08-append-only-history.md) and the state in store
+format 3 (docs/proposals/2026-12-08-state-store-write-order.md). Run
+directories and snapshots do not move between them; blocks and headers do
+(the state root is the same). The script never touches a retained
+deployment:
 
 1. OLD produces a chain with a state window past the record floor. A NEW full
    follower and a NEW light client follow it (NEW accepts OLD's blocks).
 2. NEW refuses OLD's run directories (producer, full, light) with a message
    that names the file and asks for an empty run directory, and changes
-   nothing in them.
-3. A snapshot OLD makes of its full follower installs with NEW; the
-   installed NEW node follows the OLD producer.
+   nothing in them; given OLD's state file alone, it refuses it naming the
+   store format and saying to start from genesis.
+3. NEW refuses a snapshot OLD makes of its full follower, naming the store
+   format, and leaves the run directory empty.
 4. NEW produces a chain. An OLD full follower and an OLD light client follow
    it from genesis (OLD accepts NEW's blocks); answers agree on every full
    node.
 5. OLD refuses NEW's run directories (producer, full, light) and changes
    nothing in them.
-6. A snapshot NEW makes installs with OLD; the installed OLD node follows the
-   NEW producer.
+6. OLD refuses a snapshot NEW makes, and leaves the run directory empty.
 """
 import hashlib
 import json
@@ -180,17 +183,23 @@ def main():
         def light_args(name, producer, pins):
             return ["light", "--run-dir", str(directory / name), "--listen", url[name][7:], "--peer", url[producer], *pins]
 
-        def snapshot(maker, follower, installer, name, producer, pins):
-            """`maker` snapshots the stopped `follower`; `installer` installs
-            the snapshot as `name`, which then follows `producer`."""
+        def snapshot_refused(maker, follower, installer, name, producer, pins, *expected):
+            """`maker` snapshots the stopped `follower`; `installer` refuses
+            to install it as `name` and leaves no file there."""
             out = directory / (follower + "-snapshot")
             created = json.loads(cli(maker, "snapshot", "create", "--run-dir", directory / follower, "--out", out))
             assert sorted(p.name for p in out.iterdir()) == [
                 "certificate.bin", "genesis.bin", "history.redb", "node.redb", "snapshot.json"], created
-            installed = json.loads(cli(installer, "snapshot", "install", "--from", out, *pins,
-                                       "--run-dir", directory / name, "--peer", url[producer]))
-            assert installed["head"]["height"] == created["snapshot"]["height"], installed
-            return int(created["snapshot"]["height"])
+            result = cli(installer, "snapshot", "install", "--from", out, *pins,
+                         "--run-dir", directory / name, "--peer", url[producer], check=False)
+            text = result.stdout + result.stderr
+            assert result.returncode != 0, ("installed", text[-2000:])
+            for part in expected:
+                assert part in text, (part, text[-2000:])
+            run_dir = directory / name
+            assert not run_dir.exists() or not any(p.is_file() for p in run_dir.rglob("*")), \
+                sorted(map(str, run_dir.rglob("*")))
+            return " / ".join(text.strip().splitlines()[-2:])
 
         try:
             addresses = {name: cli(NEW, "keygen", "--out", directory / (name + ".key")) for name in ("producer", "alice")}
@@ -232,14 +241,20 @@ def main():
                 ("old-light", "headers.redb", light_args("old-light", "old-producer", old_pins)),
             ]:
                 refusals[name] = refused(NEW, name, arguments, file, "empty run directory")
+            # OLD's state file alone (as if its history had been moved
+            # away): refused by its store format, with what to do.
+            alone = directory / "old-state-alone"
+            alone.mkdir()
+            (alone / "node.redb").write_bytes((directory / "old-full" / "node.redb").read_bytes())
+            alone_args = producer_args("old-producer", "old-private")
+            alone_args[alone_args.index("--run-dir") + 1] = str(alone)
+            refusals["old-state-alone"] = refused(
+                NEW, "old-state-alone", alone_args, "store format", "from genesis", opens=("node.redb",))
 
-            # 3. OLD's snapshot installs with NEW and follows OLD.
+            # 3. NEW refuses OLD's snapshot (its peer check passes first).
             start("old-producer", OLD, producer_args("old-producer", "old-private"))
-            at = snapshot(OLD, "old-full", NEW, "new-snap", "old-producer", old_pins)
-            start("new-snap", NEW, full_args("new-snap", "old-producer", "old-private", old_pins))
-            wait("NEW installed from OLD's snapshot to follow OLD",
-                 lambda: height(url["new-snap"]) > max(at, height(url["old-producer"]) - 3), 300)
-            stop("new-snap")
+            refusals["old-snapshot"] = snapshot_refused(
+                OLD, "old-full", NEW, "new-snap", "old-producer", old_pins, "store format")
             stop("old-producer")
 
             # 4. NEW produces; OLD follows from genesis.
@@ -289,19 +304,15 @@ def main():
                                ("new-light", "headers.redb")):
                 assert (directory / name / file).read_bytes().startswith(b"arkiv: "), name
 
-            # 6. NEW's snapshot installs with OLD and follows NEW.
+            # 6. OLD refuses NEW's snapshot.
             start("new-producer", NEW, producer_args("new-producer", "new-private"))
-            at = snapshot(NEW, "new-full", OLD, "old-snap", "new-producer", new_pins)
-            start("old-snap", OLD, full_args("old-snap", "new-producer", "new-private", new_pins))
-            wait("OLD installed from NEW's snapshot to follow NEW",
-                 lambda: height(url["old-snap"]) > max(at, height(url["new-producer"]) - 3), 300)
-            transaction(NEW, "new-producer", "alice", 4, "30")
-            stop("old-snap")
+            refusals["new-snapshot"] = snapshot_refused(
+                NEW, "new-full", OLD, "old-snap", "new-producer", new_pins)
             stop("new-producer")
 
             versions = [cli(binary, "--version").split()[-1] for binary in (OLD, NEW)]
             print(f"PASS: {versions[0]} <-> {versions[1]}: followers both ways (full and light), "
-                  f"snapshots both ways, run directories refused both ways")
+                  f"run directories and snapshots refused both ways")
             for name, line in refusals.items():
                 print(f"  {name}: {line[:200]}")
         except Exception:

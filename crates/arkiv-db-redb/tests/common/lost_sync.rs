@@ -10,13 +10,13 @@ use arkiv_db_storage::versioned::{
     VersionedStore, reconcile,
 };
 
-use super::{assert_applied, block, config, crash_store, durable_image};
+use super::{assert_applied, block, block_after, config, crash_store, durable_image};
 
 /// A genesis block and a candidate on it.
 pub fn chain() -> (CommitBatch, CommitBatch) {
     let genesis = block(None, 0, 1, &[(SpaceId::Namespace(1), 30, 200)]);
-    let candidate = block(
-        Some(genesis.new_head),
+    let candidate = block_after(
+        &genesis,
         1,
         1,
         &[

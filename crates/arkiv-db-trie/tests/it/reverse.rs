@@ -15,7 +15,7 @@ use std::{
 
 use crate::support::Rng;
 use arkiv_db_trie::{
-    MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox, NodeLoader, ObjectId, Probe, Staged,
+    MemoryNodeStore, MemoryOnly, MerkleMap, NodeBox, NodeLoader, Probe, Staged, StoredRef,
     TrieError,
     order::{ByteKey, encode_bytes},
 };
@@ -137,7 +137,7 @@ fn prefixes(rng: &mut Rng, encoded: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 /// Decoded nodes by id.
-type Nodes = HashMap<ObjectId, Arc<NodeBox<Vec<u8>>>>;
+type Nodes = HashMap<StoredRef, Arc<NodeBox<Vec<u8>>>>;
 
 /// A loader with a decoded-node cache that keeps only every other node it
 /// loads, so a walk mixes hits and misses.
@@ -150,20 +150,20 @@ struct ForgetfulCache<'a> {
 impl NodeLoader<Vec<u8>> for ForgetfulCache<'_> {
     type Error = TrieError;
 
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, TrieError> {
-        NodeLoader::<Vec<u8>>::read(self.store, id)
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, TrieError> {
+        NodeLoader::<Vec<u8>>::read(self.store, at)
     }
 
-    fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
+    fn load(&self, at: &StoredRef) -> Result<Arc<NodeBox<Vec<u8>>>, TrieError> {
         let mut cache = self.cache.lock().unwrap();
-        if let Some(node) = cache.0.get(id) {
+        if let Some(node) = cache.0.get(at) {
             return Ok(Arc::clone(node));
         }
-        let bytes = self.read(id)?.ok_or(TrieError::Missing { id: *id })?;
-        let node = NodeBox::decode_stored(id, &bytes)?;
+        let bytes = self.read(at)?.ok_or(TrieError::Missing { id: at.id })?;
+        let node = NodeBox::decode_stored(at, &bytes)?;
         cache.1 += 1;
         if cache.1.is_multiple_of(2) {
-            cache.0.insert(*id, Arc::clone(&node));
+            cache.0.insert(*at, Arc::clone(&node));
         }
         Ok(node)
     }
@@ -186,10 +186,10 @@ where
             .0;
     }
     let mut staged = Staged::new();
-    memory.stage(&mut staged);
+    let root = memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
-    let stored = MerkleMap::<K, Vec<u8>>::from_root(memory.root_hash(), memory.len()).unwrap();
+    let stored = memory.to_stored(root);
     let cache = ForgetfulCache {
         store: &store,
         cache: Mutex::new((HashMap::new(), 0)),
@@ -304,11 +304,10 @@ fn a_bound_starts_the_walk_below_the_keys_above_it() {
     keys.sort_unstable();
     keys.dedup();
     let mut staged = Staged::new();
-    memory.stage(&mut staged);
+    let root = memory.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
-    let stored =
-        MerkleMap::<[u8; 6], Vec<u8>>::from_root(memory.root_hash(), memory.len()).unwrap();
+    let stored = memory.to_stored(root);
     // A key a tenth of the way up: the five entries at and below it.
     let upper = keys[keys.len() / 10];
     let want: Vec<[u8; 6]> = keys[..=keys.len() / 10]
@@ -357,8 +356,11 @@ fn a_failed_load_ends_the_walk_with_its_error() {
             .unwrap()
             .0;
     }
-    let stored =
-        MerkleMap::<[u8; 4], Vec<u8>>::from_root(memory.root_hash(), memory.len()).unwrap();
+    let stored = MerkleMap::<[u8; 4], Vec<u8>>::from_stored(
+        StoredRef::new(memory.root_hash(), 1),
+        memory.len(),
+    )
+    .unwrap();
     let empty = MemoryNodeStore::new();
     let mut walk = stored.prefix_rev(&[], &empty);
     assert_eq!(

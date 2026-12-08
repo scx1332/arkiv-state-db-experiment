@@ -56,14 +56,15 @@ and 2 are the only ones used.
   entry plays the part of an Ethereum leaf.
 - **Value objects** are the value's encoding as an RLP string (`b8 41 ‖ 65
   bytes`, …), and their id is keccak256 of those bytes. Nodes are RLP lists,
-  so the first byte of a stored object tells a node (`c0`–`ff`) from a value
-  object (`80`–`bf`); garbage collection relies on that.
+  so the first byte of an object tells a node (`c0`–`ff`) from a value
+  object (`80`–`bf`).
 - **Branches** carry the weight of every entry below them in the 17th item,
   which is always more than `W`.
 - A **child reference** is the child's own encoding when that is shorter
   than 32 bytes (an *inline* child) and `0xa0 ‖ keccak256(encoding)`
   otherwise. A node's object id is `keccak256(encoding)`, the same 32 bytes
-  its parent embeds, so the store is content-addressed.
+  its parent embeds. The store does not key objects by it (see
+  [stored form](#stored-form)); every load checks the bytes against it.
 
 Examples (`tests/it/map.rs`, `src/node/tests.rs`): the map `{ab cd: 01}` is
 the bucket `c7 83 20abcd c2 20 01`; `{12: 05, 13: 06}` is `c6 31 c4 32 05 33
@@ -341,27 +342,61 @@ histories on reopened maps stage no more than
 above. A per-entry-write bound for the engine's metering (`RootUpdate`)
 uses these, not the path bound, when it counts rehashed nodes.
 
+## Stored form
+
+A committed object is stored under a **locator** (`u64`, zero meaning
+none): a number the store hands out once, from one counter, in the order a
+commit writes its objects. Its **stored form** is its canonical encoding
+(the bytes above, which the state root and the proofs are made of)
+followed by the locators of everything it references by hash, 8 bytes
+big-endian each, in the order the canonical encoding names them:
+
+- a branch: its hashed children, in slot order;
+- an extension: its child, when hashed;
+- a bucket: its values held by hash, in entry order, then the nested map
+  roots named by its inline values, in entry order (a chunked posting's
+  directory root, which is a 40-byte value and so always inline);
+- a value object: the nested map roots its value names (a catalog value:
+  one per non-empty namespace map); other value objects have none.
+
+The canonical part is one RLP item and gives its own length, so the
+locators are the rest (`split_stored`). How many a value names is decided
+by the map's value type (`TrieValue::nested_count`, answered from the
+value's canonical bytes), never guessed from bytes; the decoder hands them
+to the value (`TrieValue::locate`) and refuses a stored form with too few,
+too many or trailing bytes. Inline nodes carry no locators (they cannot
+reference a nested map's root: such a bucket is at least 40 bytes).
+
+Nothing is shared: every reference in a state has its own stored copy,
+written when the node is staged, so two equal nodes in two places are two
+objects under two locators, and every stored object has exactly one parent
+in a state. Engine collection relies on that
+([pruning design](pruning-design.md#physical-deletion-phase-2-dead-lists)).
+
 ## Links, handles, loading and errors
 
 ```text
-Link<V>    = Empty | Mem(Arc<NodeBox<V>>) | Stored(ObjectId)
-NodeBox<V> = { node, rlp: OnceLock<RlpNode>, from_store: bool }
+Link<V>    = Empty | Mem(Arc<NodeBox<V>>) | Stored(StoredRef)
+StoredRef  = { id: ObjectId, locator: Locator }     // locator 0: known by hash only
+NodeBox<V> = { node, rlp: OnceLock<RlpNode>, from_store: bool, locator }
 Node<V>    = Bucket { shared, entries: [Entry { rest, value: Held<V> }] }
            | Extension { path, child: Link<V> } | Branch { children: [Link<V>; 16], weight }
-Held<V>    = Inline { value, len } | Object(Arc<{ value, id: OnceLock }>) | Stored(ObjectId)
+Held<V>    = Inline { value, len } | Object(Arc<{ value, id: OnceLock }>) | Stored(StoredRef)
 MerkleMap<K, V> = { root: Link<V>, len: u64 }         // O(1) clone
 ```
 
 A handle is a root link plus the entry count; the count is kept in the
 handle and must be committed by whoever stores the root
-(`MerkleMap::from_root(root, len)` accepts `(EMPTY_ROOT_HASH, 0)` as the
-empty map and rejects every other pairing of the empty root or a zero
+(`MerkleMap::from_stored(root, len)` accepts the empty root only with a
+zero length and rejects every other pairing of the empty root or a zero
 length). Updates copy one key path (and the buckets a split or a merge
-rebuilds) and share everything else, so older handles stay valid. A bucket
-decoded from the store holds its values by hash as `Held::Stored` ids; an
-update that rebuilds the bucket keeps them as ids without reading them.
-The object space is not part of the handle: the host chooses the loader
-(and so the space) for each operation.
+rebuilds) and share everything else in memory, so older handles stay
+valid. A bucket decoded from the store holds its values by hash as
+`Held::Stored` references; an update that rebuilds the bucket keeps them
+without reading them. The object space is not part of the handle: the host
+chooses the loader (and so the space) for each operation. A reference
+decoded from canonical bytes alone (a proof's) has no locator and is never
+read: the map reports `TrieError::Unlocated`.
 
 Handles and nodes hold no store, loader, context or cache reference. Every
 operation that can reach a stored link or value object takes a loader by
@@ -370,16 +405,19 @@ reference:
 ```rust
 pub trait NodeLoader<V: TrieValue> {
     type Error: From<TrieError>;
-    fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, Self::Error>;
-    fn load(&self, id: &ObjectId) -> Result<Arc<NodeBox<V>>, Self::Error>; // default: read + decode_stored
-    fn load_value(&self, id: &ObjectId) -> Result<V, Self::Error>;       // default: read + check + decode
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, Self::Error>;
+    fn load(&self, at: &StoredRef) -> Result<Arc<NodeBox<V>>, Self::Error>; // default: read + decode_stored
+    fn load_value(&self, at: &StoredRef) -> Result<V, Self::Error>;       // default: read + decode_stored_value
 }
 ```
 
-`NodeBox::decode_stored(id, bytes)` checks `keccak256(bytes) == id`,
-decodes strictly, turns inline children into `Mem` nodes and marks every
-node it produces `from_store`. `load_value` checks `keccak256(bytes) ==
-id`, the value object's form and the value's codec. Shapes that hash
+`NodeBox::decode_stored(at, bytes)` splits the stored form, checks
+`keccak256(canonical part) == at.id`, decodes strictly, gives every
+reference by hash its locator from the table (and every nested root of an
+inline value its own), turns inline children into `Mem` nodes and marks
+every node it produces `from_store`, the root with `at.locator`.
+`decode_stored_value` checks the hash, the value object's form, the
+value's codec and its locator count. Shapes that hash
 correctly but are not canonical are errors, not answers: inside one object
 they are `TrieError::Malformed`; across objects or at a depth (a stored
 non-root node shorter than 32 bytes, an extension whose stored child is not
@@ -392,14 +430,15 @@ A host with its own storage error type implements `read` with that type and
 gets it back unchanged from every operation (trie failures arrive through
 `From<TrieError>`: `Missing` maps to "object missing", `EmptyValue` to a
 caller error, everything else to "corrupt"). A host with a bounded
-decoded-node cache keyed by (database id, space, map kind, object id)
+decoded-node cache keyed by (space, map kind, locator, object id)
 overrides `load`; decoded nodes own nothing that points back at the cache,
 so the cache never creates reference cycles and can be dropped at any time.
 The map kind belongs in the key because the decoded node type depends on
-the value type. Such a host may also override `load_value` to retain
+the value type, and the id because a locator a crash handed out again
+names another object. Such a host may also override `load_value` to retain
 decoded values, calling `decode_stored_value` on a miss; the engine's
-cache does, under the same keys (a node and a value object never share an
-id, since one is an RLP list and the other an RLP string).
+cache does, under the same keys (a node and a value object never share a
+locator).
 
 Reading a missing, corrupt or unreadable object (node or value object) is
 an error from `get`, `insert`, `remove`, iteration (the error is yielded,
@@ -454,60 +493,67 @@ entries and directory containers).
 
 ## Staging and commits
 
-`MerkleMap::stage(sink)` walks from the root and records `(id, bytes)` for
+`MerkleMap::stage(sink)` walks from the root in post-order and emits, for
 every node built in memory that must be an object (the root, whatever its
-size, and every other node of 32 bytes or more) and for every value object
-built in memory. Inline nodes are never recorded (they are part of their
-parent's bytes). The walk stops at stored links and at `from_store` nodes,
-and skips values held by the id of a committed object. Its invariant: a
-`from_store` node's bytes are committed in the map's space, as an object or
-inside an ancestor's object, and updates never place a loaded node into a
-new version except as the unchanged inline child of a rebuilt node or
-through its original stored link. For each value of a new bucket (inline or
-in a new value object) the walk calls `TrieValue::stage_nested` (same
-space); `stage_with` hands the values to a closure instead, for nested maps
-in another space. The host gives each space its own sink, and a sink keeps
-each id once. Staging hashes whatever is not hashed yet and reads nothing.
+size, and every other node of 32 bytes or more) and for every value
+object built in memory, its id and stored form; the sink answers with the
+object's locator (`ObjectSink::record`), so a parent is encoded after its
+children with their locators. Inline nodes are never emitted (they are
+part of their parent's bytes). The walk stops at stored links and at
+`from_store` nodes and reports each such reference a new object or root
+makes to the sink (`ObjectSink::keep`): the committed objects the new
+state keeps. Its invariant: a `from_store` node's bytes are committed in
+the map's space under its own locator, or inside an ancestor's object, and
+updates never place a loaded node into a new version except as the
+unchanged inline child of a rebuilt node or through its original stored
+link; a loaded node placed unchanged in memory (as a root, or as the child
+of a new node) keeps its locator and is not written again. For each value
+of a new bucket (inline or in a new value object) the walk calls
+`TrieValue::stage_nested` (same space), which stages the nested map and
+names its root's locator; `stage_with` hands the values to a closure
+instead, for nested maps in another space (the catalog's namespace maps).
+The host gives each space its own sink. Staging hashes whatever is not
+hashed yet and reads nothing.
 
-The walk does **not** stop at a new node whose id the sink already holds.
-Maps with different value types share a space (the raw, keys, rows,
-directories and terms maps of a namespace all do), and a bucket of one can
-be byte-identical to a bucket of another whose values name nested maps: the
-same bytes are plain values in one map and chunked postings (an id count
-and a directory root) in the other. An equal id therefore does not mean that the nested maps below were
-staged, and skipping the subtree could commit a bucket whose nested maps
-are missing. So the walk visits every new node reachable from the root and
-every value of a new bucket, whatever the sink has seen; the sink
-deduplicates only what it keeps. Its work is the number of new objects
-reachable from the root, which the updates since the last commit created,
-plus the entries of the new buckets.
+Nothing is deduplicated: a node held in two places of the new state is
+emitted twice and gets two locators, and the walk visits every new node
+reachable from the root and every value of a new bucket. Its work is the
+number of new objects reachable from the root, which the updates since the
+last commit created, plus the entries of the new buckets. A stored object
+kept twice (one stored link in two positions) would break collection's
+one-parent rule; the engine's sink refuses it.
 
 `preflight_with` checks the size bound of every new node and new value
-object against the object ceiling before anything is encoded or hashed,
-and `try_stage_with` stops at the first sink, budget or nested failure; new
-nodes and new value objects both spend the `StageBudget`.
+object (canonical part plus its locator table) against the object ceiling
+before anything is encoded or hashed, and `try_stage_with` stops at the
+first sink, budget or nested failure; new nodes and new value objects both
+spend the `StageBudget`.
 
-After the staged objects are committed, `to_stored()` gives a handle whose
-root is a `Stored` link, so the in-memory nodes can be dropped and later
-staging starts empty.
+After the staged objects are committed, `to_stored(root locator)` gives a
+handle whose root is a `Stored` link, so the in-memory nodes can be
+dropped and later staging starts empty.
 
-Evidence (`tests/it/store.rs`, `tests/it/bounded_stage.rs`): the staged
-objects of a map equal, byte for byte, the objects the reference
-construction derives (root, nodes of at least 32 bytes and value objects),
-each once; after updates on a map reopened from its root, the staged ids
-are a subset of the new trie's objects and include every one the store
-lacks; a collapse over a stored branch keeps its link (one object staged)
-and a merge loads its stored siblings; nested maps (a test value that holds
-a map handle, as a term entry holds a chunked posting's directory) are
-staged through the hook, identical nested maps once, and through
-`stage_with` into a second sink; a plain map and a map of such values whose
-single buckets are byte-identical, staged into one sink in either order,
-stage the nested map and read back in full; everything reopens and reads lazily; the old
-root stays readable.
+Evidence (`tests/it/store.rs`, `tests/it/bounded_stage.rs`, `src/map.rs`
+and `src/node/tests.rs` unit tests): the staged objects of a map, resolved to canonical bytes,
+equal the objects the reference construction derives (root, nodes of at
+least 32 bytes and value objects), children before parents and once per
+reference; stored forms round-trip and a stored form with a locator table
+too short, too long or followed by trailing bytes is refused, as is a load
+whose locator names another object (hash mismatch); after updates on a
+map reopened from its root, the staged objects are new and every
+committed object they reference is reported kept; a collapse over a stored
+branch keeps its link (one object staged) and a merge loads its stored
+siblings; a loaded node placed unchanged in memory keeps its locator and
+is not staged; nested maps (a test value that holds a map handle, as a
+term entry holds a chunked posting's directory) are staged through the
+hook, equal nested maps once per reference, and through `stage_with`
+into a second sink; everything reopens and reads lazily; the old root
+stays readable.
 
 ## Building from sorted input
 
-`SortedTrieBuilder` emits the same objects as the persistent map from
+`SortedTrieBuilder` emits the same objects (stored forms, children
+before parents, the sink handing out locators) as the persistent map from
 strictly increasing, prefix-free encoded keys and nonempty encoded values,
 with bounded memory. It emits a value object when its entry is pushed, and
 a node once its shape is decided: when the entries below its position are

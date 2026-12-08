@@ -6,7 +6,9 @@ window, 2 s blocks). A node at this size writes about 14 MiB to disk per
 block, about 590 GiB a day, while its state changes by a few KiB per block
 and the file does not grow. This page records what was tried against it,
 what each option costs, and what was chosen. The measurement was repeated
-on [state layout 3](#state-layout-3-at-kenobis-size) on 2026-11-30.
+on [state layout 3](#state-layout-3-at-kenobis-size) on 2026-11-30, and
+store format 3 (objects in write order, collected by dead lists) on the
+load benchmark on 2026-12-08 ([below](#store-format-3-measured)).
 
 ## Result
 
@@ -591,6 +593,124 @@ Crash tests:
   blocks served at their heights, all 45 transactions the producer answered
   as included before a kill were included at the same heights after it, and
   the light client came back at least at its head after each of its 6 kills.
+
+## Store format 3 (measured)
+
+Measured on 2026-12-08 on rogue-one, the same machine and method as the
+[write order proposal](proposals/2026-12-08-state-store-write-order.md#method):
+golem-db's load benchmark at the kit's `BENCH_REV`, scenario `arkiv-10k`
+(8,000 fill blocks of 17 creates, then 2,000 mixed blocks of 26
+operations; window 1,000 commits, collection on), every commit durable
+(the adapter's default), object cache 256 MiB, in an 8 GiB memory scope
+without swap, the database on a loop device of its own
+(`scripts/write-order/run.sh`, `analyze.py`). Three runs back to back, so
+their times compare with each other (not with older pages): store format 3
+as built (this tree), and on the binary the proposal measured (engine
+`64faaf3` with the prototype) the prototype (`ARKIV_STATE_WRITE_ORDER=1`)
+and store format 2 (reference counts, objects by hash). Page writes are
+deterministic: this run of the prototype binary repeats the proposal's
+runs to the last digit (its table's 256 and 627 come from a second binary
+that also stored a 4-byte length per object: 255.96 and 626.77). Every
+query of the three runs matched and returned the same records (30 of 30).
+
+Per commit (means):
+
+| | Format 2 | Prototype | **Format 3** | Proposal's estimate for format 3 |
+| --- | ---: | ---: | ---: | ---: |
+| Fill: page writes | 1,796.2 | 255.4 | **262.9** | about 260 (+4) |
+| Fill: bytes written by the store | 7.50 MiB | 1.25 MiB | **1.32 MiB** | |
+| Fill: bytes to the device | 7.22 MiB | 1.23 MiB | **1.29 MiB** | |
+| Fill: device bytes per payload byte | 56.9 | 9.7 | **10.2** | |
+| Fill: objects stored / deleted | 283.9 / 227.0 | 283.9 / 227.0 | **301.9 / 242.7** | |
+| Fill: operations per second | 303 | 633 | **697** | |
+| Fill: block p50 / p99 | 57.1 / 75.9 ms | 24.6 / 44.8 ms | **22.1 / 43.2 ms** | |
+| Fill: commit p50 / p99 | 50.5 / 69.1 ms | 18.2 / 38.5 ms | **16.1 / 37.4 ms** | |
+| Mixed: page writes | 3,967.5 | 626.3 | **656.9** | about 650 (+23) |
+| Mixed: bytes written by the store | 16.36 MiB | 2.84 MiB | **3.15 MiB** | |
+| Mixed: bytes to the device | 14.66 MiB | 2.50 MiB | **2.90 MiB** | |
+| Mixed: device bytes per payload byte | 116.5 | 19.9 | **23.0** | |
+| Mixed: objects stored / deleted | 595.5 / 433.9 | 595.5 / 433.9 | **652.3 / 470.7** | |
+| Mixed: operations per second | 240 | 558 | **669** | |
+| Mixed: block p50 / p99 | 109.6 / 133.0 ms | 45.6 / 64.6 ms | **38.1 / 51.1 ms** | |
+| Mixed: commit p50 / p99 | 96.6 / 119.0 ms | 32.4 / 51.7 ms | **25.2 / 39.3 ms** | |
+| File length after the fill / at the end | 2.0 / 4.0 GiB | 2.8 / 2.8 GiB | **2.0 / 4.0 GiB** | |
+| Database directory at the end (`du`) | 2.73 GB | 2.97 GB | **2.61 GB** | |
+
+- **Format 3 writes 6.8 times fewer pages than format 2 in the fill and 6.0
+  times fewer in the mixed phase**, and runs 2.3 and 2.8 times as many
+  operations per second. Against the prototype it writes 2.9% and 4.9%
+  more pages, close to the proposal's estimate of what no sharing and the
+  locators would add: it stores every reference (18 objects a commit more
+  in the fill, 56 in the mixed phase, the repeats the prototype shared)
+  and 8 bytes per reference in each stored form (object bytes 290 KB
+  against 262 KB a fill commit, 619 KB against 492 KB a mixed one).
+- **It is faster than the prototype** (10% more operations per second in
+  the fill, 20% in the mixed phase): the prototype kept a map of every
+  object id in memory and counted references; format 3 finds what died by
+  the release walk over paths the commit has just loaded (279 objects a
+  fill commit and 650 a mixed one, all listed, none from the release list
+  in this workload) and keeps nothing per object.
+- **Collection keeps up** with a window of 1,000: at the end 1,001 dead
+  lists hold 293,398 objects after the fill and 652,934 after the mixed
+  phase, which is the window's worth of deaths, and every list older than
+  the window was deleted.
+- The file length is format 2's (2.0 GiB after the fill, 4.0 at the end);
+  the prototype's was 2.8 GiB throughout. The directory holds 2.61 GB at the
+  end against 2.73 GB for format 2.
+
+Times vary by 5% to 25% between runs of one build (earlier pages); these
+three ran one after the other on a machine with two node containers, a
+ClickHouse and an indexer stack running.
+
+At scale (`scripts/write-order/scale-2m.toml`, the proposal's
+[scale run](proposals/2026-12-08-state-store-write-order.md#scale): records
+of 1 to 4 KiB, a window of 256, filled in blocks of 2,000 creates to 0.5, 1
+and 2 million records with 600 blocks of 17 creates after each, of which the
+last 300 are measured, and 400 mixed blocks at 2 million, the last 350
+measured). Format 3 ran alone on the same loop device; the format 2 and
+prototype columns are the proposal's runs, which ran side by side, so only
+their page counts compare with format 3's, not their times. Every query
+matched and returned the same records in the three runs (15 of 15).
+
+Per commit of 17 creates (26 operations in the mixed window):
+
+| | 0.5 M records | 1 M | 2 M | 2 M, mixed |
+| --- | ---: | ---: | ---: | ---: |
+| Format 2 and prototype: objects stored / deleted | 335 / 311 | 330 / 319 | 426 / 404 | 885 / 602 |
+| Format 3: objects stored / deleted | 353 / 329 | 348 / 337 | 458 / 436 | 1,013 / 673 |
+| Format 2: page writes | 2,453 | 2,598 | 3,468 | 6,231 |
+| Prototype: page writes | 395 | 435 | 451 | 896 |
+| **Format 3: page writes** | **401** | **460** | **457** | **994** |
+| Format 3: page writes per object | 1.14 | 1.32 | 1.00 | 0.98 |
+| Format 2 / format 3 | 6.1 | 5.6 | 7.6 | 6.3 |
+| Format 3: bytes written (store) | 2.06 MiB | 2.54 MiB | 3.28 MiB | 5.38 MiB |
+| Format 3: bytes to the device | 1.88 MiB | 2.36 MiB | 3.24 MiB | 4.74 MiB |
+| Format 3: block p50 / p99 | 28 / 51 ms | 36 / 52 ms | 30 / 54 ms | 52 / 75 ms |
+| File length: format 2 / format 3 | 6.0 / 4.0 GiB | 8.0 / 6.0 GiB | 14.0 / 12.0 GiB | 14.0 / 12.0 GiB |
+
+The fills, per block of 2,000 creates:
+
+| | 0 → 0.5 M | 0.5 → 1 M | 1 → 2 M |
+| --- | ---: | ---: | ---: |
+| Format 2: page writes | 27,945 | 55,611 | 97,131 |
+| Prototype: page writes | 3,861 | 4,124 | 10,275 |
+| **Format 3: page writes** | **3,847** | **4,101** | **9,966** |
+| Format 3: bytes written | 16.4 MiB | 17.7 MiB | 41.3 MiB |
+| Format 3: block p50 | 0.83 s | 0.90 s | 1.08 s |
+
+At the end the database directory held 11.8 GB (the prototype's 11.8, format
+2's 14.2). Format 3 stays within 1% to 6% of the prototype's page writes in
+the 17-create windows and 11% above it in the mixed window, where the
+existence postings every record shares are stored once per term (14% more
+objects); its fills write 0.4% to 3% fewer pages than the prototype's
+(whose binary also stored a 4-byte length per object). The cost per object
+does not grow with the table (1.0 to 1.3 page writes), as the prototype
+showed.
+
+The main chain's size (16.8 million records, 82 GiB) was not measured with
+format 3: `scripts/write-order/main-chain-prefill.sh` builds its prefill
+and runs a producer under the imitated traffic of 2026-11-30 (ready to run;
+several hours and about 160 GB of disk).
 
 ## What was added
 

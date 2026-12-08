@@ -8,7 +8,7 @@ use arkiv_db::{
     B256, EngineError, PriceSchedule,
     durable::{
         DurableEngine, DurableError, EngineGenesis, Initialization, Options, Publication,
-        Retention, gc,
+        Retention, collect,
         records::{RecordFloor, inclusion_list_key},
         simulator::{SimulatorIdentity, SimulatorInclusion, SimulatorPacket},
     },
@@ -39,7 +39,7 @@ fn options(w: u64, k: u64, budget: u64) -> Options {
         record_delete_budget: budget,
         gc_delete_budget: 2,
         gc_release_budget: 2,
-        gc_release_per_object: 0,
+        verify_collection: true,
         ..Options::default()
     }
 }
@@ -165,7 +165,6 @@ fn records_expire_at_the_window_boundary_and_survive_reopen() {
     let store = disk_store(&disk);
     let (w, k) = (3, 5);
     let mut engine = create(store.clone(), options(w, k, 1));
-    engine.enable_gc(None).unwrap();
     let mut expected = 0;
     for _ in 0..30 {
         let height = engine.head().sequence() + 1;
@@ -182,7 +181,7 @@ fn records_expire_at_the_window_boundary_and_survive_reopen() {
             let found = engine.simulator_inclusion(&identity_key(h)).unwrap();
             assert_eq!(found.is_some(), h >= expected, "inclusion {h} at {height}");
         }
-        gc::verify(store.as_ref()).unwrap();
+        collect::verify(store.clone()).unwrap();
     }
     let floor = engine.record_floor();
     // A budget of one keeps up with a floor that rises one height a block.
@@ -317,7 +316,6 @@ fn a_record_expiring_commit_cut_at_every_mutating_call_reopens_consistently() {
     let disk = CrashDisk::new();
     let store = disk_store(&disk);
     let mut engine = create(store.clone(), options(2, 2, 2));
-    engine.enable_gc(None).unwrap();
     for height in 1..=10 {
         produce(&mut engine, &keys_at(height));
     }
@@ -361,7 +359,7 @@ fn a_record_expiring_commit_cut_at_every_mutating_call_reopens_consistently() {
             let store = disk_store(&disk);
             let engine = open(store.clone(), options(2, 2, 2));
             check(&engine, store.as_ref());
-            gc::verify(store.as_ref()).unwrap_or_else(|e| panic!("cut {cut} {mode:?}: {e}"));
+            collect::verify(store.clone()).unwrap_or_else(|e| panic!("cut {cut} {mode:?}: {e}"));
             if engine.head().sequence() == 11 {
                 assert_eq!(engine.record_floor(), after);
                 assert_eq!(

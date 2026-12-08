@@ -22,16 +22,17 @@ use crate::trie_support::reference;
 use alloy_primitives::B256;
 use alloy_trie::EMPTY_ROOT_HASH;
 use arkiv_db::{
-    BlockNumber, Branch, Budget, Engine, EngineError, Limits, MapKind, OwnerId, PriceSchedule,
-    Projection, Query, Snapshot, StagedObject, StateHeader, StorageError, StorageErrorKind, Term,
+    BlockNumber, Branch, Budget, Engine, EngineError, Limits, MapKind, NamespaceId, OwnerId,
+    PriceSchedule, Projection, Query, Snapshot, StateHeader, StorageError, StorageErrorKind, Term,
     TypeTag, Value, WriteOp, try_expire_records,
 };
 use arkiv_db_storage::{
     testing::ReadScope,
-    versioned::{SpaceId, VersionedStore},
+    versioned::{Locator, SpaceId, VersionedStore},
 };
 
 use crate::support::{
+    located::Located,
     object_store::{ObjectStore, reopen, stage},
     vocab::{
         ALICE, BOB, add_namespace, apply, attr, begin, create_namespace, create_record, delete,
@@ -76,7 +77,7 @@ fn memory_engine() -> Engine {
 fn reopened() -> (Engine, Engine, Arc<ObjectStore>) {
     let memory = memory_engine();
     let head = memory.head_snapshot();
-    let (store, engine) = reopen(&head.state_header(), head.staged_objects());
+    let (store, engine) = reopen(&head.state_header(), head.staged_state(1));
     (memory, engine, store)
 }
 
@@ -232,13 +233,14 @@ fn snapshot_reads_fail_with_storage_errors_and_recover_after_the_store_heals() {
 fn missing_and_corrupt_objects_are_availability_errors() {
     let memory = memory_engine();
     let head = memory.head_snapshot();
-    let objects = head.staged_objects();
+    let objects = head.staged_state(1);
     let header = head.state_header();
     // Namespace 2's objects: its row map is one leaf (one record).
     let ns2: Vec<_> = objects
+        .objects
         .iter()
         .filter(|object| object.space == SpaceId::Namespace(2))
-        .map(|object| (object.space, object.id, object.bytes.clone()))
+        .map(|object| (object.space, object.locator, object.bytes.clone()))
         .collect();
     assert!(!ns2.is_empty());
     for (space, id, bytes) in ns2 {
@@ -439,43 +441,77 @@ fn a_storage_error_poisons_the_branch_and_records_nothing() {
     );
 }
 
-/// The map of one entry, `value` under the 8-byte key `id`, built by the
-/// independent reference trie: a bucket of one entry and, for a value of
-/// more than 64 bytes, its value object. Returns the root and the objects,
-/// staged under `space` and `map`.
-fn single_entry(space: SpaceId, map: MapKind, id: u64, value: &[u8]) -> (B256, Vec<StagedObject>) {
+/// The map of one entry, `value` under the 8-byte key `id`, naming the
+/// nested roots at `nested`, stored after `store`'s objects under `space`
+/// and `map`; its canonical objects are checked against the independent
+/// reference trie. Returns the root and its locator.
+fn single_entry(
+    store: &ObjectStore,
+    space: SpaceId,
+    map: MapKind,
+    id: u64,
+    value: &[u8],
+    nested: Vec<Locator>,
+) -> (B256, Locator) {
     let entries = std::collections::BTreeMap::from([(id.to_be_bytes().to_vec(), value.to_vec())]);
-    let objects = reference::object_bytes(&entries)
-        .into_iter()
-        .map(|(object, bytes)| StagedObject {
-            space,
-            map,
-            id: object.0,
-            bytes,
-        })
-        .collect();
-    (reference::root(&entries), objects)
+    let mut located = Located::starting_at(store.next_locator().unwrap());
+    let root = located
+        .map(space, map, &entries, |_| nested.clone())
+        .unwrap();
+    stage(store, &located.state(None, None));
+    (reference::root(&entries), root)
 }
 
-/// A catalog leaf for namespace `descriptor_id` with the given map handles.
-fn catalog_value(descriptor_id: u64, next_record: u64, handles: [(B256, u64); 4]) -> Vec<u8> {
+/// A namespace's four map handles with their root locators, from a stored
+/// snapshot.
+fn handles(snapshot: &Snapshot, namespace: NamespaceId) -> [(B256, u64, Option<Locator>); 4] {
+    let roots = snapshot.try_namespace_roots(namespace).unwrap().unwrap();
+    let at = snapshot
+        .try_namespace_root_locators(namespace)
+        .unwrap()
+        .unwrap();
+    let pairs = [roots.records, roots.keys, roots.rows, roots.terms];
+    std::array::from_fn(|index| (pairs[index].0, pairs[index].1, at[index]))
+}
+
+/// A catalog leaf for namespace `descriptor_id` with the given map handles,
+/// and the locators it names.
+fn catalog_value(
+    descriptor_id: u64,
+    next_record: u64,
+    handles: [(B256, u64, Option<Locator>); 4],
+) -> (Vec<u8>, Vec<Locator>) {
     let mut leaf = descriptor_id.to_be_bytes().to_vec();
     leaf.extend(5u32.to_be_bytes());
     leaf.extend(b"alpha");
     leaf.extend(ALICE.as_bytes());
     leaf.extend(0u64.to_be_bytes());
     leaf.extend(next_record.to_be_bytes());
-    for (root, len) in handles {
+    let mut nested = Vec::new();
+    for (root, len, locator) in handles {
         leaf.extend(root.0);
         leaf.extend(len.to_be_bytes());
+        if len > 0 {
+            nested.extend(locator);
+        }
     }
-    leaf
+    (leaf, nested)
 }
 
 /// A state with one catalog entry under key `id` holding `value`.
-fn crafted(store: &Arc<ObjectStore>, id: u64, value: Vec<u8>) -> Result<Engine, StorageError> {
-    let (root, objects) = single_entry(SpaceId::Catalog, MapKind::Catalog, id, &value);
-    stage(store, objects);
+fn crafted(
+    store: &Arc<ObjectStore>,
+    id: u64,
+    (value, nested): (Vec<u8>, Vec<Locator>),
+) -> Result<Engine, StorageError> {
+    let (root, at) = single_entry(
+        store,
+        SpaceId::Catalog,
+        MapKind::Catalog,
+        id,
+        &value,
+        nested,
+    );
     let header = StateHeader {
         format: arkiv_db::STATE_FORMAT,
         catalog_root: root,
@@ -485,7 +521,11 @@ fn crafted(store: &Arc<ObjectStore>, id: u64, value: Vec<u8>) -> Result<Engine, 
         host_root: EMPTY_ROOT_HASH,
         host_len: 0,
     };
-    Engine::from_state(&header, Limits::DEFAULT, store.clone())
+    let roots = arkiv_db::RootLocators {
+        catalog: Some(at),
+        host: None,
+    };
+    Engine::from_state(&header, roots, Limits::DEFAULT, store.clone())
 }
 
 /// One namespace where `first` is created and deleted again, so `survivor`
@@ -507,17 +547,21 @@ fn leaves_that_contradict_their_keys_are_corrupt() {
     // `a` bound to id 2 in one state; id 2's row holds `b` in another.
     let with_a = one_survivor(b"x", b"a");
     let with_b = one_survivor(b"x", b"b");
-    let roots_a = with_a.try_namespace_roots(ns(1)).unwrap().unwrap();
-    let roots_b = with_b.try_namespace_roots(ns(1)).unwrap().unwrap();
-    let (store, _) = reopen(&with_a.state_header(), with_a.staged_objects());
-    stage(&store, with_b.staged_objects());
+    let (store, stored_a) = reopen(&with_a.state_header(), with_a.staged_state(1));
+    let staged_b = with_b.staged_state(store.next_locator().unwrap());
+    stage(&store, &staged_b);
+    let stored_b = Engine::from_state(
+        &with_b.state_header(),
+        staged_b.roots,
+        Limits::DEFAULT,
+        store.clone(),
+    )
+    .unwrap();
+    let roots_a = handles(&stored_a.head_snapshot(), ns(1));
+    let roots_b = handles(&stored_b.head_snapshot(), ns(1));
 
     // A catalog leaf describing namespace 1, stored under key 2.
-    let honest = catalog_value(
-        1,
-        3,
-        [roots_a.records, roots_a.keys, roots_a.rows, roots_a.terms],
-    );
+    let honest = catalog_value(1, 3, roots_a);
     let engine = crafted(&store, 2, honest.clone()).unwrap();
     let snapshot = engine.head_snapshot();
     for error in [
@@ -541,11 +585,7 @@ fn leaves_that_contradict_their_keys_are_corrupt() {
 
     // `a`'s binding (id 2) from one state, the rows (id 2 holds `b`) from
     // the other: the row read by key holds another key.
-    let mixed = catalog_value(
-        1,
-        3,
-        [roots_a.records, roots_a.keys, roots_b.rows, roots_a.terms],
-    );
+    let mixed = catalog_value(1, 3, [roots_a[0], roots_a[1], roots_b[2], roots_a[3]]);
     let engine = crafted(&store, 1, mixed).unwrap();
     let error = engine
         .head_snapshot()
@@ -554,12 +594,8 @@ fn leaves_that_contradict_their_keys_are_corrupt() {
     assert_eq!(error.kind, StorageErrorKind::Corrupt, "{error}");
 
     // A leaf whose key and row counts differ does not decode.
-    let (root, _) = roots_a.keys;
-    let uneven = catalog_value(
-        1,
-        3,
-        [roots_a.records, (root, 2), roots_a.rows, roots_a.terms],
-    );
+    let (root, _, at) = roots_a[1];
+    let uneven = catalog_value(1, 3, [roots_a[0], (root, 2, at), roots_a[2], roots_a[3]]);
     let engine = crafted(&store, 1, uneven).unwrap();
     let error = engine
         .head_snapshot()
@@ -610,19 +646,21 @@ fn rows_whose_attributes_cannot_be_indexed_are_corrupt() {
         ("long str attribute", 1, long_str, false),
     ];
     for (what, kind, value, readable) in cases {
-        let (store, _) = reopen(&honest.state_header(), honest.staged_objects());
+        let (store, stored) = reopen(&honest.state_header(), honest.staged_state(1));
+        let roots = handles(&stored.head_snapshot(), ns(1));
         // A row map of one entry: id 1 → the crafted row.
-        let (rows_root, objects) = single_entry(
+        let (rows_root, rows_at) = single_entry(
+            &store,
             SpaceId::Namespace(1),
             MapKind::Rows,
             1,
             &row_value(kind, &value),
+            Vec::new(),
         );
-        stage(&store, objects);
         let leaf = catalog_value(
             1,
             2,
-            [roots.records, roots.keys, (rows_root, 1), roots.terms],
+            [roots[0], roots[1], (rows_root, 1, Some(rows_at)), roots[3]],
         );
         let engine = crafted(&store, 1, leaf).unwrap();
         let snapshot = engine.head_snapshot();
@@ -658,18 +696,28 @@ fn rows_whose_attributes_cannot_be_indexed_are_corrupt() {
 #[test]
 fn invalid_state_headers_are_refused() {
     let head = memory_engine().head_snapshot();
-    let (store, _) = reopen(&head.state_header(), head.staged_objects());
+    let staged = head.staged_state(1);
+    let roots = staged.roots;
+    let (store, _) = reopen(&head.state_header(), staged);
     let mut header = head.state_header();
     header.format = 999;
-    let error = Engine::from_state(&header, Limits::DEFAULT, store.clone()).unwrap_err();
+    let error = Engine::from_state(&header, roots, Limits::DEFAULT, store.clone()).unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Incompatible);
     let mut header = head.state_header();
     header.host_len = 0;
-    let error = Engine::from_state(&header, Limits::DEFAULT, store.clone()).unwrap_err();
+    let error = Engine::from_state(&header, roots, Limits::DEFAULT, store.clone()).unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Corrupt);
     let mut header = head.state_header();
     header.catalog_root = EMPTY_ROOT_HASH;
-    let error = Engine::from_state(&header, Limits::DEFAULT, store).unwrap_err();
+    let error = Engine::from_state(&header, roots, Limits::DEFAULT, store.clone()).unwrap_err();
+    assert_eq!(error.kind, StorageErrorKind::Corrupt);
+    // A stored map without its root's locator.
+    let header = head.state_header();
+    let unlocated = arkiv_db::RootLocators {
+        catalog: None,
+        ..roots
+    };
+    let error = Engine::from_state(&header, unlocated, Limits::DEFAULT, store).unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Corrupt);
     // The header codec refuses the same shapes.
     let mut header = head.state_header();

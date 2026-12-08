@@ -213,12 +213,18 @@ impl Default for ArkivOptions {
 /// `C,commit,file bytes,backend writes,backend bytes written,syncs,records
 /// written,entries removed,` then `objects written,object bytes` for the
 /// catalog, host and namespace spaces, all cumulative since the open; then
-/// for this commit the objects staged and those the staging walk met more
-/// than once; then, cumulative, backend reads and bytes read, and the
-/// collector's born, died, deleted, deleted bytes and resurrected objects;
-/// then its stored objects, stored bytes and shared counts now; then, for
-/// this commit, the bytes of the objects met more than once.
+/// for this commit the objects staged and those whose canonical bytes
+/// another object of the commit has too (each stored on its own: what
+/// sharing would have saved); then, cumulative, backend reads and bytes
+/// read, and the collector's born, died, deleted and deleted bytes; then
+/// its dead objects, stored objects, stored bytes and dead lists now;
+/// then, for this commit, the bytes of the repeated objects, the objects
+/// its release walk listed from the replaced paths and from the release
+/// list, and the release-list entries now.
 /// `T,commit,table,entries,stored bytes,page bytes`.
+///
+/// The store's object-lifetime trace (`ARKIV_STATE_OBJECT_TRACE`, see
+/// `arkiv_db_redb::TRACE_ENV`) is the store's own, beside this log.
 fn stats_log(d: &Durable) {
     use std::io::Write;
     static LOG: std::sync::OnceLock<Option<(Mutex<std::fs::File>, u64)>> =
@@ -273,10 +279,10 @@ fn stats_log(d: &Durable) {
     }
     let engine = d.engine.stats();
     let preparation = &engine.last_preparation;
-    let gc = engine.gc.unwrap_or_default();
+    let gc = engine.collector.unwrap_or_default();
     line.push_str(&format!(
         ",{},{},{},{},{},{},{},{},{},{},{},{}",
-        preparation.unique_objects,
+        preparation.objects,
         preparation.repeated_objects,
         backend.reads,
         backend.read_bytes,
@@ -284,12 +290,18 @@ fn stats_log(d: &Durable) {
         gc.died_total,
         gc.deleted_total,
         gc.deleted_bytes_total,
-        gc.resurrected_total,
+        gc.dead_objects,
         gc.stored_objects,
         gc.stored_bytes,
-        gc.shared,
+        gc.dead_lists,
     ));
-    line.push_str(&format!(",{}", preparation.repeated_bytes));
+    line.push_str(&format!(
+        ",{},{},{},{}",
+        preparation.repeated_bytes,
+        engine.release.last_replaced,
+        engine.release.last_released,
+        gc.release_entries,
+    ));
     line.push('\n');
     if commit.is_multiple_of(*every)
         && let Ok(tables) = d.store.table_stats()
@@ -790,21 +802,16 @@ impl ArkivDb {
                 engine_options.clone(),
             )
             .map_err(|e| open_existing(store.as_ref(), &engine_genesis, e))?;
-            let mut engine = match initialized {
+            // With a retention window every commit lists what leaves the
+            // head and the store deletes it once no retained commit reaches
+            // it, as the node's does, from this genesis on. A file created
+            // under archive retention and reopened with a window collects
+            // from its first such commit and keeps its older history.
+            let engine = match initialized {
                 Initialization::Committed(engine) => engine,
                 Initialization::NotCommitted { error, .. }
                 | Initialization::Indeterminate { error, .. } => return Err(open_storage(error)),
             };
-            // With a retention window the store deletes what no retained
-            // commit reaches, as the node's does. It is turned on here, on
-            // the empty state, because turning it on later means a scan of
-            // every object; a file created under archive retention and
-            // reopened with a window keeps everything, like the node's.
-            if engine_options.retention.window().is_some() {
-                engine
-                    .enable_gc(None)
-                    .map_err(|e| open_existing(store.as_ref(), &engine_genesis, e))?;
-            }
             let backend = Backend::Durable(Box::new(Durable {
                 engine,
                 store: store.clone(),

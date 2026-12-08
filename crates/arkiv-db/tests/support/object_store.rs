@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_primitives::keccak256;
-use arkiv_db::{Engine, Limits, StagedObject, StateHeader};
+use arkiv_db::{Engine, Limits, StagedState, StateHeader};
 use arkiv_db_memory::MemoryVersionedStore;
 use arkiv_db_storage::{
     testing::FaultyStore,
@@ -16,28 +16,37 @@ use arkiv_db_storage::{
 /// (`override_object`).
 pub type ObjectStore = FaultyStore<MemoryVersionedStore>;
 
-/// Adds `objects` to `store`.
-pub fn stage(store: &ObjectStore, objects: Vec<StagedObject>) {
-    let objects: Vec<_> = objects
-        .into_iter()
+/// Adds the objects of `staged` to `store`, whose counter must be where
+/// they start (`staged_state(store.next_locator())`).
+pub fn stage(store: &ObjectStore, staged: &StagedState) {
+    let Some(first) = staged.objects.first().map(|object| object.locator) else {
+        return;
+    };
+    let objects: Vec<_> = staged
+        .objects
+        .iter()
         .map(|object| {
+            let canonical = arkiv_db_trie::split_stored(&object.bytes).unwrap().0;
             assert_eq!(
-                keccak256(&object.bytes).0,
+                keccak256(canonical).0,
                 object.id,
-                "objects are content addressed"
+                "ids hash the canonical part"
             );
-            (object.space, object.id, object.bytes)
+            (object.space, object.locator, object.bytes.clone())
         })
         .collect();
-    assert_eq!(store.stage_objects(&objects), CommitOutcome::Committed);
+    assert_eq!(
+        store.stage_objects(first, &objects),
+        CommitOutcome::Committed
+    );
 }
 
-/// A store holding `objects`, and an engine reading the state `header`
-/// names from it.
-pub fn reopen(header: &StateHeader, objects: Vec<StagedObject>) -> (Arc<ObjectStore>, Engine) {
+/// A store holding the objects of `staged`, and an engine reading the
+/// state `header` names from it, its roots where `staged` says.
+pub fn reopen(header: &StateHeader, staged: StagedState) -> (Arc<ObjectStore>, Engine) {
     let store = Arc::new(FaultyStore::new(MemoryVersionedStore::new()));
-    stage(&store, objects);
-    let engine = Engine::from_state(header, Limits::DEFAULT, store.clone())
+    stage(&store, &staged);
+    let engine = Engine::from_state(header, staged.roots, Limits::DEFAULT, store.clone())
         .expect("the header names a readable state");
     (store, engine)
 }

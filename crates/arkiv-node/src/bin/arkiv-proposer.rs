@@ -824,8 +824,9 @@ fn genesis_command() -> Result<()> {
     Ok(())
 }
 
-/// `state gc-enable|gc-status|gc-verify|compact --run-dir DIR`: offline
-/// garbage collection tooling for a stopped node's `node.redb`.
+/// `state gc-status|gc-verify|table-stats --run-dir DIR` and `state
+/// copy-retained --run-dir DIR --state-retention N`: offline tools for a
+/// stopped node's `node.redb`.
 fn state_command() -> Result<()> {
     let mut args = std::env::args().skip(2);
     let sub = args.next().unwrap_or_default();
@@ -839,40 +840,15 @@ fn state_command() -> Result<()> {
     let flags = Flags(flags).only(&[&["--run-dir", "--state-retention"]])?;
     let run_dir = PathBuf::from(flags.required("--run-dir")?);
     let path = run_dir.join("node.redb");
-    if sub == "migrate" {
-        return migrate_state(&run_dir, &flags);
+    if sub == "copy-retained" {
+        return copy_retained(&run_dir, &flags);
     }
     if flags.contains_key("--state-retention") {
         return Err(ErrorCode::InvalidRequest.into());
     }
     // Opening takes the file lock: refused while a node runs on it.
     let store = Arc::new(RedbStore::open(&path, RedbConfig::default())?);
-    let report = |state: &arkiv_db_storage::gc::GcState| {
-        serde_json::json!({
-            "suspended": state.suspended,
-            "epoch": state.epoch,
-            "storedObjects": state.stored_objects,
-            "storedBytes": state.stored_bytes,
-            "liveObjects": state.live_objects(),
-            "deadObjects": state.dead_objects,
-            "pendingRelease": state.pending,
-            "queued": state.queued,
-            "sharedRows": state.shared,
-            "phantomRows": state.phantoms,
-            "deletedTotal": state.deleted_total,
-        })
-    };
     match sub.as_str() {
-        "gc-enable" => {
-            let spill = run_dir.join("gc-seed");
-            let _ = std::fs::remove_dir_all(&spill);
-            let started = std::time::Instant::now();
-            let state = arkiv_db::durable::gc::enable(store.as_ref(), Some(&spill))?;
-            let _ = std::fs::remove_dir_all(&spill);
-            let mut out = report(&state);
-            out["seconds"] = serde_json::json!(started.elapsed().as_secs_f64());
-            println!("{out}");
-        }
         "table-stats" => {
             let file = std::fs::metadata(&path).map_err(unavailable(&path))?;
             let tables: Vec<_> = store
@@ -888,20 +864,52 @@ fn state_command() -> Result<()> {
                 serde_json::json!({"fileBytes": file.len(), "tables": tables})
             );
         }
-        "gc-status" => match store.gc_state()? {
-            Some(state) => println!("{}", report(&state)),
-            None => println!("{}", serde_json::json!({"stateGc": "off"})),
-        },
+        "gc-status" => {
+            use arkiv_db_storage::versioned::VersionedStore as _;
+            let collects_from = arkiv_db::durable::collect::collects_from(store.as_ref())?;
+            let state = store.collector()?;
+            let census = store.census()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "stateGc": if collects_from.is_some() { "on" } else { "off" },
+                    "collectsFrom": collects_from.map(|height| height.to_string()),
+                    "storedObjects": state.stored_objects,
+                    "storedBytes": state.stored_bytes,
+                    "liveObjects": state.live_objects(),
+                    "deadObjects": state.dead_objects,
+                    "deadLists": state.dead_lists,
+                    "releaseEntries": state.release_entries,
+                    "bornTotal": state.born_total,
+                    "diedTotal": state.died_total,
+                    "deletedTotal": state.deleted_total,
+                    "absentDeletesTotal": state.absent_deletes_total,
+                    "nextLocator": store.next_locator()?,
+                    "countersAgree": census.agrees(&state),
+                })
+            );
+        }
         "gc-verify" => {
-            arkiv_db::durable::gc::verify(store.as_ref()).map_err(|detail| {
+            let verified = arkiv_db::durable::collect::verify(store.clone()).map_err(|detail| {
                 ErrorCode::StorageUnavailable.caused_by(format_args!("gc verify: {detail}"))
             })?;
-            println!("{}", serde_json::json!({"verified": true}));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "verified": true,
+                    "states": verified.states,
+                    "reachable": verified.reachable,
+                    "dead": verified.dead,
+                    "released": verified.released,
+                })
+            );
         }
         _ => {
             eprintln!(
-                "state gc-enable|gc-status|gc-verify|table-stats --run-dir DIR | \
-                 state migrate --run-dir DIR --state-retention N"
+                "state gc-status|gc-verify|table-stats --run-dir DIR | \
+                 state copy-retained --run-dir DIR --state-retention N \
+                 (gc-verify reads the whole store and walks every retained state: \
+                 small stores only)"
             );
             return Err(ErrorCode::InvalidRequest.into());
         }
@@ -1056,7 +1064,7 @@ async fn snapshot_command() -> Result<()> {
                     "mode": if mode == InstallMode::Move { "move" } else { "copy" },
                     "peer": peer.map(|peer| peer.json()),
                     "verifiedState": installed.verified_state,
-                    "rebuiltGc": installed.rebuilt_gc,
+                    "collection": installed.collection,
                     "seconds": installed.seconds,
                 })
             );
@@ -1065,44 +1073,63 @@ async fn snapshot_command() -> Result<()> {
     Ok(())
 }
 
-/// `state migrate --run-dir DIR --state-retention N`: copies `node.redb`
-/// into a new file holding every record but only the objects the snapshots
-/// from the new floor to the head reach, counts it, and swaps it in. The
-/// old file is kept as `node.redb.archive` for the operator to delete.
-fn migrate_state(run_dir: &Path, flags: &Flags) -> Result<()> {
+/// `state copy-retained --run-dir DIR --state-retention N`: copies
+/// `node.redb` into a new file holding every record but only the objects
+/// the states from the new floor to the head reach (each once, under its
+/// locator), and swaps it in. The copy lists what the head does not reach
+/// dead at the head's height and collects from then on, so it is never
+/// opened as an archive again. It turns an archive into a window file and
+/// shrinks a window file (redb reuses the pages of deleted objects but
+/// never returns them to the file system). The old file is kept as
+/// `node.redb.previous` for the operator to delete.
+fn copy_retained(run_dir: &Path, flags: &Flags) -> Result<()> {
+    use arkiv_db::durable::collect;
+    use arkiv_db_storage::versioned::ObjectReader;
     let window = match flags.required("--state-retention")?.parse() {
         Ok(arkiv_db::durable::Retention::Window(window)) => window,
         _ => return Err(ErrorCode::InvalidRequest.into()),
     };
     let path = run_dir.join("node.redb");
-    let copy = run_dir.join("node.redb.migrate");
-    let archive = run_dir.join("node.redb.archive");
-    if archive.exists() {
-        eprintln!("{} exists; remove it first", archive.display());
+    let copy = run_dir.join("node.redb.copy");
+    let previous = run_dir.join("node.redb.previous");
+    if previous.exists() {
+        eprintln!("{} exists; remove it first", previous.display());
         return Err(ErrorCode::InvalidRequest.into());
     }
     let started = std::time::Instant::now();
-    let retained = {
-        let store = RedbStore::open(&path, RedbConfig::default())?;
-        arkiv_db::durable::gc::retained(&store, window)?
-    };
+    // A cut copy is thrown away and made again.
     let _ = std::fs::remove_file(&copy);
-    let overrides: Vec<_> = retained.floor_record.iter().cloned().collect();
-    let report = arkiv_db_redb::copy_reachable(
-        &path,
-        &copy,
-        &retained.snapshots,
-        &arkiv_db::durable::gc::EngineGraph,
-        &overrides,
-    )?;
-    let spill = run_dir.join("gc-seed");
-    let _ = std::fs::remove_dir_all(&spill);
-    let state = {
-        let store = RedbStore::open(&copy, RedbConfig::default())?;
-        arkiv_db::durable::gc::enable(&store, Some(&spill))?
+    let (retained, report) = {
+        let store = Arc::new(RedbStore::open(&path, RedbConfig::default())?);
+        let retained = collect::retained(store.as_ref(), window)?;
+        let reader: Arc<dyn ObjectReader> = store.clone();
+        let report = store.copy_retained(
+            &copy,
+            retained.head,
+            &retained.meta_overrides(),
+            &mut |sink| {
+                let sink = std::cell::RefCell::new(sink);
+                collect::walk_retained(
+                    reader.clone(),
+                    &retained,
+                    &mut |space, locator, bytes| sink.borrow_mut().copy(space, locator, bytes),
+                    &mut || sink.borrow_mut().head_done(),
+                )
+            },
+        )?;
+        (retained, report)
     };
-    let _ = std::fs::remove_dir_all(&spill);
-    std::fs::rename(&path, &archive).map_err(unavailable(&path))?;
+    {
+        use arkiv_db_storage::versioned::VersionedStore as _;
+        let store = RedbStore::open(&copy, RedbConfig::default())?;
+        let state = store.collector()?;
+        if !store.census()?.agrees(&state) || state.stored_objects != report.objects {
+            return Err(ErrorCode::StorageCorrupt
+                .caused_by("the copy's collection counters disagree with its tables")
+                .into());
+        }
+    }
+    std::fs::rename(&path, &previous).map_err(unavailable(&path))?;
     std::fs::rename(&copy, &path).map_err(unavailable(&copy))?;
     std::fs::File::open(run_dir)
         .and_then(|dir| dir.sync_all())
@@ -1116,8 +1143,8 @@ fn migrate_state(run_dir: &Path, flags: &Flags) -> Result<()> {
             "records": report.records,
             "objectsCopied": report.objects,
             "objectBytesCopied": report.object_bytes,
-            "deadAtHead": state.dead_objects,
-            "fileBytesBefore": size(&archive),
+            "deadAtHead": report.dead,
+            "fileBytesBefore": size(&previous),
             "fileBytesAfter": size(&path),
             "seconds": started.elapsed().as_secs_f64(),
         })
@@ -1280,9 +1307,9 @@ fn help() {
         "--request-id 0xHEX64 --to 0xADDRESS --amount-wei DECIMAL --out FILE [--gas-limit ",
         "21000]\n",
         "arkiv-proposer submit --peer URL --transaction-file FILE\n",
-        "arkiv-proposer state gc-enable|gc-status|gc-verify|table-stats --run-dir DIR ",
+        "arkiv-proposer state gc-status|gc-verify|table-stats --run-dir DIR ",
         "(node stopped)\n",
-        "arkiv-proposer state migrate --run-dir DIR --state-retention N (node stopped)\n",
+        "arkiv-proposer state copy-retained --run-dir DIR --state-retention N (node stopped)\n",
         "arkiv-proposer snapshot create --run-dir DIR --out SNAPSHOT [--no-pin | --keep-pin] ",
         "(node stopped)\n",
         "arkiv-proposer snapshot install --from SNAPSHOT --run-dir DIR --genesis-hash 0xHEX ",
@@ -1319,11 +1346,12 @@ fn help() {
         "(balances, proofs, queries, receipts/logs) only for the head and the N snapshots ",
         "before it and refuses older heights with HistoryPruned; archive serves every ",
         "height. Without the flag a new node keeps 256, and a node whose state file has ",
-        "always been an archive stays one. A pruned floor never moves back. A window node that creates or ",
-        "adopts its state turns on garbage collection in node.redb: objects no snapshot ",
-        "from the floor up (or open reader) reaches are deleted inside block commits, so ",
-        "the file stays bounded. An archive given a window later keeps everything until ",
-        "`state gc-enable` counts it offline. ",
+        "always been an archive stays one. A pruned floor never moves back. A window node ",
+        "collects garbage in node.redb: each block commit lists the objects that left the ",
+        "head and deletes them once no snapshot from the floor up (or open reader) reaches ",
+        "them, so the file stays bounded. An archive given a window collects from then on ",
+        "and keeps its older history until `state copy-retained` drops it (which also ",
+        "shrinks a window file). ",
         "A window node also expires its per-height records with the state (feeds, ",
         "blocks, receipts, request inclusions, transaction and block hash lookups): ",
         "below the record floor they answer HistoryPruned (hash lookups: null), and ",
@@ -1571,7 +1599,7 @@ const DEFAULT_WINDOW: u64 = 256;
 /// `--state-retention` when not given: a window of [`DEFAULT_WINDOW`] for a
 /// producer or full node's new state, or for one that already prunes. A
 /// state file that has always been an archive stays one: turning it into a
-/// window is irreversible, so it takes the flag (or `state migrate`).
+/// window is irreversible, so it takes the flag (or `state copy-retained`).
 fn default_retention(run_dir: &Path, command: &str) -> Result<arkiv_db::durable::Retention> {
     use arkiv_db::durable::Retention;
     if command == "light" {
@@ -1584,8 +1612,8 @@ fn default_retention(run_dir: &Path, command: &str) -> Result<arkiv_db::durable:
     };
     log_slow_open(&run_dir.join("node.redb"), &store);
     let archive = store.head()?.is_some()
-        && store.gc_state()?.is_none()
-        && arkiv_db::durable::gc::durable_floor(&store)? == 0;
+        && arkiv_db::durable::collect::collects_from(&store)?.is_none()
+        && arkiv_db::durable::collect::durable_floor(&store)? == 0;
     Ok(if archive {
         Retention::Archive
     } else {
@@ -2023,7 +2051,6 @@ fn producer_node(env: &NodeEnv<'_>, adopt: bool) -> Result<Node> {
     } else {
         launch_producer(env, state, signer, adopt)?
     };
-    arkiv_node::retention::collect_new_state(&mut host.engine, path)?;
     // The snapshot pin is read here only: a change needs a restart.
     host.set_body_pin(arkiv_node::signed::snapshot::read_pin(path)?);
     host.prune_bodies(env.prune_bodies)?;
@@ -2341,7 +2368,6 @@ async fn follower_node(env: &NodeEnv<'_>, light: bool) -> Result<Node> {
         if host.identity != identity {
             return Err(ErrorCode::IdentityMismatch.into());
         }
-        arkiv_node::retention::collect_new_state(&mut host.engine, path)?;
         // The snapshot pin is read here only: a change needs a restart.
         host.set_body_pin(arkiv_node::signed::snapshot::read_pin(path)?);
         host.prune_bodies(env.prune_bodies)?;

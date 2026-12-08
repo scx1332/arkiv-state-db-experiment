@@ -5,10 +5,12 @@
 //!
 //! - `generate`: builds `objects.redb` through the store API
 //!   ([`VersionedStore::stage_objects`]) with `--gib` GiB of objects in one
-//!   namespace table: 32-byte keccak ids and a size mix like the node's
-//!   (about 20% 40-byte extension nodes, 55% 300-600-byte branches and
-//!   buckets, 20% 1-4 KB rows, 4.5% 4-16 KB and 0.5% 16-100 KB), and writes
-//!   their ids and sizes to `ids.bin`; it stops early once the file reaches
+//!   namespace table under consecutive locators, with a size mix like the
+//!   node's (about 20% 40-byte extension nodes, 55% 300-600-byte branches
+//!   and buckets, 20% 1-4 KB rows, 4.5% 4-16 KB and 0.5% 16-100 KB), and
+//!   writes their locators, keccak ids and sizes to `ids.bin` (the id is
+//!   what a reader checks the bytes against); it stops early once the file
+//!   reaches
 //!   `--max-file-gib`. It ends with one empty block commit, so the file has
 //!   a head the writer of `read` can build on.
 //! - `read`: opens the store with `--cache-mib` MiB of page cache and reads
@@ -23,7 +25,8 @@
 //! - `steps`: opens the same file as a plain redb database (same cache size,
 //!   same counting backend) and times each step of one object read the way
 //!   the store makes it: `begin_read`, the table name, `open_table`, the
-//!   B-tree lookup (`get`), the value copy, the keccak, dropping the table
+//!   B-tree lookup (`get`), the value copy, the keccak (the reader's check
+//!   of the bytes against the id its parent names), dropping the table
 //!   and the transaction. `--reuse N` keeps one transaction and table for
 //!   `N` reads instead.
 //!
@@ -71,7 +74,7 @@ use arkiv_db::{
 };
 use arkiv_db_redb::{CountingBackend, IoProbe, RedbConfig, RedbStore};
 use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, Head, ObjectId, ObjectReader, SpaceId, StatsRecorder,
+    CommitBatch, CommitOutcome, Head, Locator, ObjectId, ObjectReader, SpaceId, StatsRecorder,
     VersionedStore,
 };
 use redb::{Builder, ReadableDatabase, TableDefinition, backends::FileBackend};
@@ -244,19 +247,22 @@ fn generate(args: &Args) -> Res<()> {
     let (mut total, mut count) = (0u64, 0u64);
     let started = Instant::now();
     while total < target && std::fs::metadata(&path)?.len() < max_file {
+        let first = store.next_locator()?;
         let mut batch = Vec::new();
+        let mut hashes = Vec::new();
         let mut bytes = 0u64;
         while bytes < batch_bytes && total + bytes < target {
             let (id, value) = object(&mut rng);
             bytes += value.len() as u64;
-            batch.push((SPACE, id, value));
+            batch.push((SPACE, first + batch.len() as u64, value));
+            hashes.push(id);
         }
-        batch.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-        match store.stage_objects(&batch) {
+        match store.stage_objects(first, &batch) {
             CommitOutcome::Committed => {}
             other => return Err(format!("staging failed: {other:?}").into()),
         }
-        for (_, id, value) in &batch {
+        for ((_, locator, value), id) in batch.iter().zip(&hashes) {
+            ids.write_all(&locator.to_le_bytes())?;
             ids.write_all(id)?;
             ids.write_all(&(value.len() as u32).to_le_bytes())?;
         }
@@ -289,7 +295,7 @@ fn first_head(store: &RedbStore) -> Res<Head> {
         height: 0,
         hash: [0x11; 32],
     };
-    match store.commit(&CommitBatch::new(None, head)) {
+    match store.commit(&CommitBatch::new(None, head, store.next_locator()?)) {
         CommitOutcome::Committed => Ok(head),
         other => Err(format!("head commit failed: {other:?}").into()),
     }
@@ -313,20 +319,24 @@ fn report_layout(store: &RedbStore, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn load_ids(dir: &Path) -> Res<Vec<(ObjectId, u32)>> {
+/// One generated object: its locator, id and length.
+type Generated = (Locator, ObjectId, u32);
+
+fn load_ids(dir: &Path) -> Res<Vec<Generated>> {
     let mut input = BufReader::new(File::open(dir.join(IDS))?);
     let mut ids = Vec::new();
-    let mut record = [0u8; 36];
+    let mut record = [0u8; 44];
     loop {
         match input.read_exact(&mut record) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         }
+        let locator = u64::from_le_bytes(record[..8].try_into()?);
         let mut id = [0u8; 32];
-        id.copy_from_slice(&record[..32]);
-        let len = u32::from_le_bytes(record[32..].try_into()?);
-        ids.push((id, len));
+        id.copy_from_slice(&record[8..40]);
+        let len = u32::from_le_bytes(record[40..].try_into()?);
+        ids.push((locator, id, len));
     }
     if ids.is_empty() {
         return Err("no ids".into());
@@ -584,7 +594,7 @@ fn read(args: &Args) -> Res<()> {
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     store: &RedbStore,
-    ids: &[(ObjectId, u32)],
+    ids: &[Generated],
     stop: &AtomicBool,
     measuring: &AtomicBool,
     barrier: &Barrier,
@@ -645,9 +655,9 @@ fn read_loop(
                 }
             }
         }
-        let (id, len) = ids[rng.below(ids.len() as u64) as usize];
+        let (locator, _, len) = ids[rng.below(ids.len() as u64) as usize];
         let started = Instant::now();
-        let found = store.read_object_bounded(SPACE, &id, usize::MAX)?;
+        let found = store.read_object_bounded(SPACE, locator, usize::MAX)?;
         let ns = started.elapsed().as_nanos() as u64;
         if now_measuring {
             result.reads += 1;
@@ -675,10 +685,10 @@ fn write_blocks(store: &RedbStore, stop: &AtomicBool, blocks: &AtomicU64, args: 
             height: head.height + 1,
             hash: keccak256(head.hash).0,
         };
-        let mut batch = CommitBatch::new(Some(head), next);
+        let mut batch = CommitBatch::new(Some(head), next, store.next_locator()?);
         for _ in 0..args.block_objects {
-            let (id, value) = object(&mut rng);
-            batch.put_object(SPACE, id, value);
+            let (_, value) = object(&mut rng);
+            batch.push_object(SPACE, value);
         }
         match store.commit(&batch) {
             CommitOutcome::Committed => {}
@@ -807,7 +817,7 @@ fn steps(args: &Args) -> Res<()> {
 /// read transaction and table per `reuse` reads.
 fn step_reads(
     db: &redb::Database,
-    ids: &[(ObjectId, u32)],
+    ids: &[Generated],
     stats: &StatsRecorder,
     rng: &mut Rng,
     reads: u64,
@@ -823,15 +833,15 @@ fn step_reads(
         // As the store names a namespace table: one `String` per read.
         let name = format!("objects_ns_{:016x}", 1u64);
         let t2 = Instant::now();
-        let table = txn.open_table(TableDefinition::<&[u8; 32], &[u8]>::new(&name))?;
+        let table = txn.open_table(TableDefinition::<u64, &[u8]>::new(&name))?;
         let t3 = Instant::now();
         ns[0] += elapsed(t0, t1);
         ns[1] += elapsed(t1, t2);
         ns[2] += elapsed(t2, t3);
         for _ in 0..reuse {
-            let (id, _) = ids[rng.below(ids.len() as u64) as usize];
+            let (locator, id, _) = ids[rng.below(ids.len() as u64) as usize];
             let t3 = Instant::now();
-            let guard = table.get(&id)?;
+            let guard = table.get(locator)?;
             let t4 = Instant::now();
             let bytes = guard.as_ref().map(|value| value.value().to_vec());
             let t5 = Instant::now();

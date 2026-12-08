@@ -872,14 +872,14 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use arkiv_db_storage::versioned::{ObjectId, ObjectReader, SpaceId, StorageErrorKind};
+    use arkiv_db_storage::versioned::{Locator, ObjectReader, SpaceId, StorageErrorKind};
 
     use super::*;
     use crate::{engine::Engine, namespace::NamespaceName, record::Cell};
 
     /// Committed objects, failing every read after `allowance` reads.
     struct Reader {
-        objects: HashMap<(SpaceId, ObjectId), Vec<u8>>,
+        objects: HashMap<(SpaceId, Locator), Vec<u8>>,
         allowance: AtomicU64,
         reads: AtomicU64,
     }
@@ -888,7 +888,7 @@ mod tests {
         fn read_object(
             &self,
             space: SpaceId,
-            id: &ObjectId,
+            locator: Locator,
         ) -> Result<Option<Vec<u8>>, StorageError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let left = self.allowance.load(Ordering::SeqCst);
@@ -896,16 +896,16 @@ mod tests {
                 return Err(StorageError::new(StorageErrorKind::Io, "injected"));
             }
             self.allowance.store(left - 1, Ordering::SeqCst);
-            Ok(self.objects.get(&(space, *id)).cloned())
+            Ok(self.objects.get(&(space, locator)).cloned())
         }
 
         fn read_object_bounded(
             &self,
             space: SpaceId,
-            id: &ObjectId,
+            locator: Locator,
             _max_bytes: usize,
         ) -> Result<Option<Vec<u8>>, StorageError> {
-            self.read_object(space, id)
+            self.read_object(space, locator)
         }
     }
 
@@ -954,17 +954,23 @@ mod tests {
         }
         memory.publish(&branch.seal()).unwrap();
         let head = memory.head_snapshot();
+        let staged = head.staged_state(1);
         let reader = Arc::new(Reader {
-            objects: head
-                .staged_objects()
+            objects: staged
+                .objects
                 .into_iter()
-                .map(|object| ((object.space, object.id), object.bytes))
+                .map(|object| ((object.space, object.locator), object.bytes))
                 .collect(),
             allowance: AtomicU64::new(u64::MAX),
             reads: AtomicU64::new(0),
         });
-        let engine =
-            Engine::from_state(&head.state_header(), Limits::DEFAULT, reader.clone()).unwrap();
+        let engine = Engine::from_state(
+            &head.state_header(),
+            staged.roots,
+            Limits::DEFAULT,
+            reader.clone(),
+        )
+        .unwrap();
 
         // The operation under test, after one earlier applied write (to the
         // raw map, so the typed maps stay stored) so the working state

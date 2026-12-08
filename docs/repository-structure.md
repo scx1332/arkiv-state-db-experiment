@@ -59,7 +59,8 @@ another store means writing one more implementation of the contract, not
 touching the engine.
 
 **It is a contract with several implementations.** `arkiv-db-storage`
-defines what a durable store promises: immutable content-addressed objects,
+defines what a durable store promises: immutable objects under locators from
+one counter, collection by dead lists,
 insert-only records, one head moved by compare-and-set, and three commit
 outcomes (`Committed`, `NotCommitted`, `Indeterminate`). It is its own crate
 so that the engine, the memory store and the redb store all depend on the

@@ -178,8 +178,9 @@ fn host_publication_is_atomic_lazy_and_profile_separated() {
     .unwrap();
     let delta = store.stats().since(&before);
     assert_eq!(delta.object_reads(), 0);
-    // Includes the state-floor and record-floor records of the head.
-    assert_eq!(delta.record_reads, 11);
+    // Includes the state-floor and record-floor records of the head, the
+    // collection record and the head's root locators.
+    assert_eq!(delta.record_reads, 13);
     assert_eq!(delta.head_reads, 1);
     assert_eq!(e.head_info(), info);
     assert_eq!(e.simulator_block(0).unwrap().bytes, [0; 8]);
@@ -366,8 +367,9 @@ fn long_history_keeps_one_manifest_and_reopens_without_trie_reads() {
     )
     .unwrap();
     let delta = store.stats().since(&before);
-    // Includes the state-floor and record-floor records of the head.
-    assert_eq!(delta.record_reads, 11);
+    // Includes the state-floor and record-floor records of the head, the
+    // collection record and the head's root locators.
+    assert_eq!(delta.record_reads, 13);
     assert_eq!(delta.object_reads(), 0);
     assert_eq!(e.head(), snapshot_id(1000));
     for h in [0, 1, 17, 999, 1000] {
@@ -484,8 +486,9 @@ fn prefilled_genesis_has_distinct_encoding_and_one_complete_height_zero_commit()
         committed(initialize_prefilled(store.clone(), g.clone(), c, Options::default()).unwrap());
     assert_prefilled(&engine);
     assert_eq!(store.stats().committed, 1);
-    assert_eq!(store.stats().records_written, 6);
-    assert!(engine.stats().last_preparation.unique_objects > 0);
+    // With the root locators of height zero.
+    assert_eq!(store.stats().records_written, 7);
+    assert!(engine.stats().last_preparation.objects > 0);
     assert!(engine.stats().last_preparation.preflight_visits > 0);
     assert!(engine.stats().last_preparation.payload_bytes > 0);
     let before = store.stats();
@@ -653,7 +656,7 @@ fn prefilled_genesis_preparation_inclusive_caps_and_packet_association() {
     let stats = engine.stats().last_preparation;
     let exact = Options {
         prepare_bytes: stats.payload_bytes,
-        prepare_objects: stats.unique_objects,
+        prepare_objects: stats.objects,
         ..Options::default()
     };
     assert!(matches!(

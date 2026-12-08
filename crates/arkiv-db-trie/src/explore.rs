@@ -106,7 +106,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                         let (value, value_hash) = match &entry.value {
                             Held::Inline { value, .. } => (Some(value.encode()), None),
                             Held::Object(object) => (None, Some(object.id())),
-                            Held::Stored(id) => (None, Some(*id)),
+                            Held::Stored(at) => (None, Some(at.id)),
                         };
                         described.push(ExploreEntry {
                             key: nibbles::pack(&nibbles),
@@ -150,7 +150,7 @@ impl<K: TrieKey, V: TrieValue> MerkleMap<K, V> {
                     let child = |slot, link: &Link<V>| {
                         let (hash, inline) = match link {
                             Link::Empty => (None, None),
-                            Link::Stored(id) => (Some(*id), None),
+                            Link::Stored(at) => (Some(at.id), None),
                             Link::Mem(n) => {
                                 let mut b = Vec::new();
                                 n.encode(&mut b);

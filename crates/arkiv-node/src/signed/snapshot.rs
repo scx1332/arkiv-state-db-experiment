@@ -414,10 +414,12 @@ fn entry_of(name: &str, bytes: &[u8]) -> FileEntry {
 }
 
 /// The retention a stopped node's state file is opened with: an archive
-/// when it has always been one, else a window. The file's own recorded
-/// floors stand: opening with it prunes nothing.
+/// when it has always been one (it never collected and never pruned), else
+/// a window. The file's own recorded floors stand: opening with it prunes
+/// nothing.
 fn stored_retention(store: &RedbStore) -> Result<Retention> {
-    let archive = store.gc_state()?.is_none() && arkiv_db::durable::gc::durable_floor(store)? == 0;
+    use arkiv_db::durable::collect;
+    let archive = collect::collects_from(store)?.is_none() && collect::durable_floor(store)? == 0;
     Ok(if archive {
         Retention::Archive
     } else {
@@ -861,9 +863,9 @@ pub enum InstallMode {
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub head: Head,
-    /// The garbage-collection state rebuilt by `verify_state`, when the
-    /// state file collects garbage.
-    pub rebuilt_gc: Option<Json>,
+    /// The collection counters `verify_state` checked against the state
+    /// file's tables, when the file collects.
+    pub collection: Option<Json>,
     pub verified_state: bool,
     pub seconds: f64,
 }
@@ -1006,9 +1008,9 @@ impl Snapshot {
     /// trusted: every object the head state reaches is read and checked
     /// (content hash, trie structure, entry counts, namespace association,
     /// row admission, object and host value bounds), with the walk genesis
-    /// adoption uses, and the garbage-collection counts are rebuilt from
-    /// the objects (a state file that collects garbage; an archive has no
-    /// counts). Not covered: the states of the heights before the head that
+    /// adoption uses, and the collection counters of a file that collects
+    /// are checked against its tables (object table lengths, dead lists,
+    /// release list). Not covered: the states of the heights before the head that
     /// the window still serves (their objects are checked by hash when
     /// read), the bodies (checked against the proposer's certificates when
     /// read), and the feed and inclusion records of the heights still in
@@ -1045,7 +1047,7 @@ impl Snapshot {
             keep: false,
         };
         self.place(mode, &mut placed)?;
-        let (head, rebuilt_gc) = self.check(run_dir, verify_state)?;
+        let (head, collection) = self.check(run_dir, verify_state)?;
         placed.keep = true;
         if mode == InstallMode::Move {
             // Its bodies are in the run directory's history now.
@@ -1054,7 +1056,7 @@ impl Snapshot {
         }
         Ok(Installed {
             head,
-            rebuilt_gc,
+            collection,
             verified_state: verify_state,
             seconds: started.elapsed().as_secs_f64(),
         })
@@ -1187,25 +1189,30 @@ impl Snapshot {
         }
         drop(node);
         let counting = Instant::now();
-        let spill = run_dir.join("gc-seed");
-        let _ = std::fs::remove_dir_all(&spill);
-        let state = {
-            let store = open_store(&run_dir.join(DATABASE_FILES[0]))?;
-            arkiv_db::durable::gc::enable(store.as_ref(), Some(&spill))
-        };
-        let _ = std::fs::remove_dir_all(&spill);
-        let state = state?;
+        let store = open_store(&run_dir.join(DATABASE_FILES[0]))?;
+        let state = store.collector()?;
+        let census = store.census()?;
+        drop(store);
+        if !census.agrees(&state) {
+            return Err(refuse(
+                ErrorCode::StorageCorrupt,
+                format_args!(
+                    "the state file's collection counters {state:?} disagree with its \
+                     tables {census:?}"
+                ),
+            ));
+        }
         let report = json!({
             "storedObjects": state.stored_objects,
             "storedBytes": state.stored_bytes,
             "liveObjects": state.live_objects(),
             "deadObjects": state.dead_objects,
-            "sharedRows": state.shared,
+            "deadLists": state.dead_lists,
+            "releaseEntries": state.release_entries,
             "seconds": counting.elapsed().as_secs_f64(),
         });
-        event(json!({"event": "snapshot_verify", "stage": "counted", "gc": report}));
-        // The rebuilt file is the one the node will open.
-        Ok((open()?.head(), Some(report)))
+        event(json!({"event": "snapshot_verify", "stage": "counted", "collection": report}));
+        Ok((head, Some(report)))
     }
 }
 
@@ -1240,7 +1247,6 @@ impl Drop for Placed<'_> {
         for path in &self.dirs {
             let _ = std::fs::remove_dir_all(path);
         }
-        let _ = std::fs::remove_dir_all(self.run_dir.join("gc-seed"));
     }
 }
 

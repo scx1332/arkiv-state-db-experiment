@@ -189,17 +189,17 @@ fn atomicity(scale: &Scale) {
             tally.not_committed_outcomes,
         );
     };
-    let (tally, time) = timed(|| crash::run(true, crash::HEAVY_SEEDS));
+    let (tally, time) = timed(|| crash::run(true, crash::HEAVY_SEEDS, false));
     row(
         "ten tables after a restart, quick repair, 2 + 128 torn modes",
         &tally,
     );
-    let tally_off = crash::run(false, crash::SEEDS);
+    let tally_off = crash::run(false, crash::SEEDS, false);
     row(
         "ten tables after a restart, no quick repair, 2 + 16 torn modes",
         &tally_off,
     );
-    let steady = crash::run_steady(true, crash::HEAVY_SEEDS);
+    let steady = crash::run_steady(true, crash::HEAVY_SEEDS, false);
     row(
         "ten tables in steady state, quick repair, 2 + 128 torn modes",
         &steady,
@@ -213,11 +213,11 @@ fn atomicity(scale: &Scale) {
     let select = (!scale.growing_all_points).then_some(&select as crash::Select<'_>);
     row(
         &format!("spilling, growing commit after a restart ({points}), 2 + 1 torn modes"),
-        &crash::run_growing(select, 1),
+        &crash::run_growing(select, 1, false),
     );
     row(
         &format!("spilling, growing commit in steady state ({points}), 2 + 1 torn modes"),
-        &crash::run_growing_steady(select, 1),
+        &crash::run_growing_steady(select, 1, false),
     );
     println!(
         "\nC/I/N: Committed / Indeterminate / NotCommitted outcomes of the cut-off commit. Every image also passed redb's integrity check, before and after one more block committed on top. First run: {} s.",
@@ -374,7 +374,7 @@ fn latching() {
     disk.fail(DiskOp::Read, 0, io::ErrorKind::Other);
     let error = store.head().unwrap_err();
     let refused = store
-        .read_object(SpaceId::Namespace(1), &genesis.objects[0].1)
+        .read_object(SpaceId::Namespace(1), genesis.objects[0].1)
         .unwrap_err()
         == error;
     let (head, recover_time) = timed(|| store.recover());

@@ -4,28 +4,30 @@
 //! An archive keeps every object any snapshot ever reached. Deleting them in
 //! place lets redb reuse the pages but never shrinks the file; copying what
 //! the retained snapshots reach into a fresh file does, at the cost of one
-//! walk of the live state and one sequential write of about its size. The
-//! caller then turns garbage collection on in the copy (one scan), so the
-//! objects reached only by snapshots below the head die at once and are
-//! deleted when the retention floor passes the head.
+//! walk of the live state and one write of about its size. Objects keep
+//! their locators (a stored form names its children's locators, so copying
+//! the bytes copies the references), and the counter is copied, so the copy
+//! continues the source's numbering.
+//!
+//! The walk is the caller's: it knows the maps' types, which say which
+//! locators of a stored form name objects of which space. It hands every
+//! object it reaches to a [`CopySink`], head first: an object first reached
+//! from a snapshot below the head is not part of the head, so the copy lists
+//! it dead at the head's height, to be deleted once the horizon passes the
+//! head. The source's dead lists and release list are not copied (what they
+//! name is either gone from the copy or listed again that way), so the copy
+//! collects completely from its head on, whatever the source did.
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use arkiv_db_storage::{
-    gc::{Edge, ObjectGraph},
-    versioned::{ObjectId, SpaceId, StorageError, StorageErrorKind},
+    collect::{self, COLLECTOR_KEY, CollectorState, NEXT_LOCATOR_KEY},
+    versioned::{Locator, SpaceId, StorageError, StorageErrorKind},
 };
-use redb::{
-    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
-};
+use redb::{Database, Durability, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::{
     error::Fault,
-    gc as tables,
     store::{META, object_table, object_table_name},
 };
 
@@ -33,6 +35,8 @@ const BLOCKS: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const MANIFESTS: TableDefinition<u64, &[u8]> = TableDefinition::new("manifests");
 const INCLUSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("inclusions");
 const BLOCK_INDEX: TableDefinition<&[u8; 32], u64> = TableDefinition::new("block_index");
+const DEAD: TableDefinition<u64, &[u8]> = TableDefinition::new("dead");
+const RELEASE: TableDefinition<u64, &[u8]> = TableDefinition::new("release");
 
 /// Bytes written per non-durable copy transaction.
 const CHUNK_BYTES: usize = 64 << 20;
@@ -40,13 +44,14 @@ const CHUNK_BYTES: usize = 64 << 20;
 /// What a copy did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyReport {
-    /// Records copied (every table but the object tables).
+    /// Records copied (every table but the object tables and the
+    /// collection tables).
     pub records: u64,
     /// Objects the snapshots reach, copied once each.
     pub objects: u64,
     pub object_bytes: u64,
-    /// Speculative references that named nothing in the source.
-    pub absent_speculative: u64,
+    /// Of them, objects the head does not reach: listed dead at its height.
+    pub dead: u64,
     pub duration: Duration,
 }
 
@@ -102,34 +107,93 @@ impl<'d> Writer<'d> {
     }
 }
 
-/// Copies the store file at `source` into a new file at `target` (which
-/// must not exist): every record of every table, `meta` included (the
-/// database id, format and head stay the same), and each object that one
-/// of `snapshots` reaches through `graph`, once. GC tables of the source
-/// are not copied: the caller seeds the copy. `meta_overrides` replace or
-/// add metadata records in the copy (a raised retention floor, say).
-///
-/// Offline: `source` must not be open anywhere else. A crash leaves a
-/// partial `target` and an untouched `source`.
-pub fn copy_reachable(
-    source: &Path,
-    target: &Path,
-    snapshots: &[Vec<(SpaceId, ObjectId)>],
-    graph: &dyn ObjectGraph,
-    meta_overrides: &[(String, Vec<u8>)],
-) -> Result<CopyReport, StorageError> {
-    let started = Instant::now();
-    if target.exists() {
-        return Err(StorageError::new(
-            StorageErrorKind::Incompatible,
-            format!("{} exists", target.display()),
-        ));
+/// Where the caller's walk puts the objects it reaches.
+pub struct CopySink<'d> {
+    writer: Writer<'d>,
+    /// Locators copied, as a bitmap (locators are dense: one bit each).
+    copied: Vec<u64>,
+    /// Objects first reached from a snapshot below the head.
+    dead: Vec<(SpaceId, Locator)>,
+    head_done: bool,
+    report: CopyReport,
+}
+
+impl CopySink<'_> {
+    /// Whether `locator` was copied already.
+    pub fn copied(&self, locator: Locator) -> bool {
+        let (word, bit) = ((locator / 64) as usize, locator % 64);
+        self.copied
+            .get(word)
+            .is_some_and(|word| word & (1 << bit) != 0)
     }
-    let src = Database::open(source).map_err(storage)?;
-    let dst = Database::create(target).map_err(storage)?;
+
+    /// Copies the object `bytes` stored at `locator` in `space`, unless it
+    /// was copied already; returns whether it was new. A locator names one
+    /// immutable subtree, so a walk that finds it copied skips what is
+    /// below it.
+    pub fn copy(
+        &mut self,
+        space: SpaceId,
+        locator: Locator,
+        bytes: &[u8],
+    ) -> Result<bool, StorageError> {
+        if self.copied(locator) {
+            return Ok(false);
+        }
+        let (word, bit) = ((locator / 64) as usize, locator % 64);
+        if self.copied.len() <= word {
+            self.copied.resize(word + 1, 0);
+        }
+        self.copied[word] |= 1 << bit;
+        let name = object_table_name(space);
+        self.writer
+            .txn()?
+            .open_table(object_table(&name))
+            .map_err(storage)?
+            .insert(locator, bytes)
+            .map_err(storage)?;
+        self.report.objects += 1;
+        self.report.object_bytes += bytes.len() as u64;
+        if self.head_done {
+            self.dead.push((space, locator));
+        }
+        self.writer.wrote(8 + bytes.len())?;
+        Ok(true)
+    }
+
+    /// Called by the walk once it has reached every object of the head:
+    /// from then on a new object is not part of the head.
+    pub fn head_done(&mut self) {
+        self.head_done = true;
+    }
+}
+
+/// Copies the store file `source` (opened as `src`, offline) into the new
+/// database `dst`: every record of every table, `meta` included (the
+/// database id, format, head and counter stay the same), and each object
+/// `walk` hands to the sink, once. `meta_overrides` replace or add metadata
+/// records in the copy (a raised retention floor, say). The copy's dead
+/// list at `head` names the objects the walk reached after
+/// [`CopySink::head_done`].
+pub(crate) fn copy_into(
+    src: &Database,
+    dst: &Database,
+    head: u64,
+    meta_overrides: &[(String, Vec<u8>)],
+    walk: &mut dyn FnMut(&mut CopySink<'_>) -> Result<(), StorageError>,
+) -> Result<CopyReport, StorageError> {
+    use redb::ReadableDatabase as _;
+    let started = Instant::now();
     let read = src.begin_read().map_err(storage)?;
-    let mut report = CopyReport::default();
-    let mut writer = Writer::new(&dst);
+    let mut sink = CopySink {
+        writer: Writer::new(dst),
+        copied: Vec::new(),
+        dead: Vec::new(),
+        head_done: false,
+        report: CopyReport::default(),
+    };
+    let writer = &mut sink.writer;
+    let mut totals = CollectorState::new();
 
     // Records, table by table in key order.
     {
@@ -137,7 +201,8 @@ pub fn copy_reachable(
         for entry in meta.iter().map_err(storage)? {
             let (key, value) = entry.map_err(storage)?;
             let (key, value) = (key.value(), value.value());
-            if key == arkiv_db_storage::gc::GC_STATE_KEY {
+            if key == COLLECTOR_KEY {
+                totals = CollectorState::decode(value)?;
                 continue;
             }
             writer
@@ -146,7 +211,9 @@ pub fn copy_reachable(
                 .map_err(storage)?
                 .insert(key, value)
                 .map_err(storage)?;
-            report.records += 1;
+            if key != NEXT_LOCATOR_KEY {
+                sink.report.records += 1;
+            }
             writer.wrote(key.len() + value.len())?;
         }
         for (key, value) in meta_overrides {
@@ -168,7 +235,7 @@ pub fn copy_reachable(
                 .map_err(storage)?
                 .insert(key.value(), value.value())
                 .map_err(storage)?;
-            report.records += 1;
+            sink.report.records += 1;
             writer.wrote(8 + value.value().len())?;
         }
     }
@@ -182,7 +249,7 @@ pub fn copy_reachable(
                 .map_err(storage)?
                 .insert(key.value(), value.value())
                 .map_err(storage)?;
-            report.records += 1;
+            sink.report.records += 1;
             writer.wrote(key.value().len() + value.value().len())?;
         }
         let table = read.open_table(BLOCK_INDEX).map_err(storage)?;
@@ -194,7 +261,7 @@ pub fn copy_reachable(
                 .map_err(storage)?
                 .insert(key.value(), value.value())
                 .map_err(storage)?;
-            report.records += 1;
+            sink.report.records += 1;
             writer.wrote(40)?;
         }
     }
@@ -206,90 +273,60 @@ pub fn copy_reachable(
         txn.open_table(MANIFESTS).map_err(storage)?;
         txn.open_table(INCLUSIONS).map_err(storage)?;
         txn.open_table(BLOCK_INDEX).map_err(storage)?;
+        txn.open_table(DEAD).map_err(storage)?;
+        txn.open_table(RELEASE).map_err(storage)?;
         for space in [SpaceId::Catalog, SpaceId::Host] {
             let name = object_table_name(space);
             txn.open_table(object_table(&name)).map_err(storage)?;
         }
     }
-
-    // Objects: a depth-first walk from every snapshot's roots. The copy is
-    // the visited set: an object already there was walked.
-    let mut sources = HashMap::new();
-    let mut edges = Vec::new();
-    let mut stack: Vec<Edge> = snapshots
-        .iter()
-        .flatten()
-        .map(|(space, id)| Edge {
-            space: *space,
-            id: *id,
-            strict: true,
-        })
-        .collect();
-    while let Some(edge) = stack.pop() {
-        let name = object_table_name(edge.space);
-        {
-            let copied = writer
-                .txn()?
-                .open_table(object_table(&name))
-                .map_err(storage)?;
-            if copied.get(&edge.id).map_err(storage)?.is_some() {
-                continue;
-            }
-        }
-        if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(edge.space) {
-            match read.open_table(object_table(&name)) {
-                Ok(table) => {
-                    slot.insert(table);
-                }
-                Err(redb::TableError::TableDoesNotExist(_)) if !edge.strict => {
-                    report.absent_speculative += 1;
-                    continue;
-                }
-                Err(error) => return Err(storage(error)),
-            }
-        }
-        let source_table = &sources[&edge.space];
-        let Some(bytes) = source_table.get(&edge.id).map_err(storage)? else {
-            if edge.strict {
-                return Err(StorageError::new(
-                    StorageErrorKind::Missing,
-                    format!(
-                        "a retained snapshot references a missing object in {:?}",
-                        edge.space
-                    ),
-                ));
-            }
-            report.absent_speculative += 1;
-            continue;
-        };
-        let bytes = bytes.value();
-        writer
-            .txn()?
-            .open_table(object_table(&name))
-            .map_err(storage)?
-            .insert(&edge.id, bytes)
-            .map_err(storage)?;
-        report.objects += 1;
-        report.object_bytes += bytes.len() as u64;
-        edges.clear();
-        graph
-            .edges(edge.space, bytes, &mut edges)
-            .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e))?;
-        stack.extend(edges.iter().copied());
-        writer.wrote(32 + bytes.len())?;
-    }
-    drop(sources);
     drop(read);
-    writer.finish()?;
-    // The copy holds no GC table; the format it inherited from an
-    // archive is 1, and a collecting source's format is reset with them.
+
+    walk(&mut sink)?;
+
+    let CopySink {
+        mut writer,
+        dead,
+        report: mut copied,
+        ..
+    } = sink;
+    // The collector's counters of the copy: its objects, its one dead
+    // list; the running totals of the source.
+    let collector = CollectorState {
+        stored_objects: copied.objects,
+        stored_bytes: copied.object_bytes,
+        dead_objects: dead.len() as u64,
+        dead_lists: u64::from(!dead.is_empty()),
+        release_entries: 0,
+        next_release: totals.next_release,
+        ..totals
+    };
     {
-        let mut txn = dst.begin_write().map_err(storage)?;
-        txn.set_durability(Durability::Immediate).map_err(storage)?;
-        txn.set_quick_repair(true);
-        tables::clear(&txn)?;
-        txn.commit().map_err(storage)?;
+        let txn = writer.txn()?;
+        if !dead.is_empty() {
+            txn.open_table(DEAD)
+                .map_err(storage)?
+                .insert(head, collect::encode_dead_list(&dead).as_slice())
+                .map_err(storage)?;
+        }
+        txn.open_table(META)
+            .map_err(storage)?
+            .insert(COLLECTOR_KEY, collector.encode().as_slice())
+            .map_err(storage)?;
     }
-    report.duration = started.elapsed();
-    Ok(report)
+    writer.finish()?;
+    copied.dead = dead.len() as u64;
+    copied.duration = started.elapsed();
+    Ok(copied)
+}
+
+/// Refuses a target that exists.
+pub(crate) fn fresh_target(target: &std::path::Path) -> Result<(), StorageError> {
+    if target.exists() {
+        return Err(StorageError::new(
+            StorageErrorKind::Incompatible,
+            format!("{} exists", target.display()),
+        ));
+    }
+    Ok(())
 }

@@ -1,10 +1,11 @@
 //! Verified adoption of a private staged store as a simulator database.
 //!
-//! [`DurableEngine::initialize_simulator_from_staged`] copies every object
-//! reachable from a staged state into a new store and checks each one on the
-//! way. Adoption keeps the staged store instead: a verify-only walk applies
-//! the same checks to the same objects, without writing them, and one
-//! [`Relabel`] then replaces the store's engine-only records. The walk is
+//! [`DurableEngine::initialize_simulator_from_staged`] checks every object
+//! reachable from a staged state with the walk below and then copies them
+//! into a new store. Adoption keeps the staged store instead: the same
+//! verify-only walk, and one [`Relabel`] then replaces the store's
+//! engine-only records; the objects keep their locators and the store its
+//! counter. The walk is
 //! bound by random object reads, so it runs in parallel over disjoint parts:
 //! whole maps, and key ranges of large maps cut at their first two trie
 //! branch levels. Every stored node lies on the path to some leaf, and each
@@ -23,7 +24,7 @@ use crate::{
     posting::{Container, Directory, id_at},
 };
 use arkiv_db_storage::versioned::{Relabel, SpaceId};
-use arkiv_db_trie::{ExploreNode, MerkleMap, NodeKind, NodeLoader, TrieKey, TrieValue};
+use arkiv_db_trie::{ExploreNode, MerkleMap, NodeKind, NodeLoader, StoredRef, TrieKey, TrieValue};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     sync::{
@@ -118,6 +119,7 @@ struct Queue {
 struct Verifier<'a> {
     source: &'a dyn VersionedStore,
     state: &'a StateHeader,
+    roots: RootLocators,
     genesis: &'a EngineGenesis,
     options: &'a Options,
     object_cap: usize,
@@ -127,9 +129,9 @@ struct Verifier<'a> {
     wake: Condvar,
     failed: AtomicBool,
     error: Mutex<Option<DurableError>>,
-    /// Large postings are scheduled once per (root, namespace), like the
-    /// copier's posting cache does for every posting.
-    split_postings: Mutex<HashMap<([u8; 32], u64), u64>>,
+    /// Large postings are scheduled once per (root locator, namespace),
+    /// like the posting cache does for every posting.
+    split_postings: Mutex<HashMap<(Locator, u64), u64>>,
 }
 
 struct Loader<'a, 'b> {
@@ -138,7 +140,7 @@ struct Loader<'a, 'b> {
 }
 impl<V: TrieValue> NodeLoader<V> for Loader<'_, '_> {
     type Error = WalkError;
-    fn read(&self, id: &crate::B256) -> Result<Option<Vec<u8>>, WalkError> {
+    fn read(&self, at: &StoredRef) -> Result<Option<Vec<u8>>, WalkError> {
         let verifier = self.verifier;
         if verifier.failed.load(Ordering::Acquire) {
             // Another part already failed; its error is the one reported.
@@ -146,7 +148,11 @@ impl<V: TrieValue> NodeLoader<V> for Loader<'_, '_> {
         }
         let bytes = verifier
             .source
-            .read_object_bounded(self.space, &id.0, verifier.object_cap)
+            .read_object_bounded(
+                self.space,
+                at.locator,
+                cache::stored_bound(verifier.object_cap),
+            )
             .map_err(|e| WalkError(e.into()))?;
         if let Some(bytes) = &bytes {
             check_object_size(bytes.len(), verifier.options).map_err(WalkError)?;
@@ -192,6 +198,7 @@ impl<'a> Verifier<'a> {
     fn new(
         source: &'a dyn VersionedStore,
         state: &'a StateHeader,
+        roots: RootLocators,
         genesis: &'a EngineGenesis,
         options: &'a Options,
         split: u64,
@@ -199,6 +206,7 @@ impl<'a> Verifier<'a> {
         Self {
             source,
             state,
+            roots,
             genesis,
             options,
             object_cap: genesis.max_object_bytes as usize,
@@ -212,10 +220,9 @@ impl<'a> Verifier<'a> {
     }
 
     fn run(&self, threads: usize) -> Result<(), DurableError> {
-        let catalog = Catalog::from_root(self.state.catalog_root, self.state.catalog_len)
-            .map_err(|e| WalkError::from(e).0)?;
-        let host = HostMap::from_root(self.state.host_root, self.state.host_len)
-            .map_err(|e| WalkError::from(e).0)?;
+        let stored = crate::engine::WorkingState::stored(self.state, self.roots)
+            .map_err(|error| corrupt(format!("staged roots: {error}")))?;
+        let (catalog, host): (Catalog, HostMap) = (stored.catalog, stored.host);
         for (map, space) in [
             (Map::Catalog(catalog), SpaceId::Catalog),
             (Map::Host(host), SpaceId::Host),
@@ -344,7 +351,8 @@ impl<'a> Verifier<'a> {
             return Ok(());
         };
         if len > self.split {
-            match lock(&self.split_postings).entry((directory.root_hash().0, namespace)) {
+            let root = directory.stored_root().map_or(0, |at| at.locator);
+            match lock(&self.split_postings).entry((root, namespace)) {
                 Entry::Occupied(held) if *held.get() == len => return Ok(()),
                 Entry::Occupied(_) => return Err(corrupt("import map entry count mismatch")),
                 Entry::Vacant(slot) => {
@@ -362,7 +370,7 @@ impl<'a> Verifier<'a> {
         if let Map::Posting(map, _) = &part.map
             && len <= self.split
         {
-            let root = map.root_hash().0;
+            let root = PostingCache::key(map.stored_root().map_or(0, |at| at.locator));
             if postings.contains(&root, namespace, len)? {
                 return Ok(());
             }
@@ -505,22 +513,32 @@ fn branch<K: TrieKey, V: TrieValue>(
 pub(super) fn verify_staged(
     source: &dyn VersionedStore,
     state: &StateHeader,
+    roots: RootLocators,
     genesis: &EngineGenesis,
     options: &Options,
     threads: usize,
 ) -> Result<(), DurableError> {
-    verify_split(source, state, genesis, options, threads, SPLIT_ENTRIES)
+    verify_split(
+        source,
+        state,
+        roots,
+        genesis,
+        options,
+        threads,
+        SPLIT_ENTRIES,
+    )
 }
 
 fn verify_split(
     source: &dyn VersionedStore,
     state: &StateHeader,
+    roots: RootLocators,
     genesis: &EngineGenesis,
     options: &Options,
     threads: usize,
     split: u64,
 ) -> Result<(), DurableError> {
-    Verifier::new(source, state, genesis, options, split).run(threads)
+    Verifier::new(source, state, roots, genesis, options, split).run(threads)
 }
 
 impl DurableEngine {
@@ -535,6 +553,7 @@ impl DurableEngine {
         verify_staged(
             self.context.store.as_ref(),
             &self.manifest.state,
+            self.roots,
             &self.genesis,
             &self.options,
             threads,
@@ -587,8 +606,23 @@ impl DurableEngine {
         identity.validate(&genesis)?;
         packet.check_fits(&options)?;
         let manifest = EngineManifest::genesis(&genesis, self.manifest.state.clone());
-        // The records `initialize_simulator_from_staged` commits.
-        let batch = genesis_batch(&manifest, &genesis, Some(&identity), Some(&packet))?;
+        // The records `initialize_simulator_from_staged` commits; the objects
+        // keep their locators, so the roots are the staged ones.
+        let mut batch = genesis_batch(
+            &manifest,
+            self.roots,
+            store.next_locator()?,
+            &genesis,
+            Some(&identity),
+            Some(&packet),
+        )?;
+        if options.retention.window().is_some() {
+            batch.put_record(
+                Table::Meta,
+                collect::COLLECTS_FROM_KEY,
+                0u64.to_be_bytes().to_vec(),
+            );
+        }
         if batch.logical_bytes() > options.prepare_bytes as u64 {
             return Err(DurableError::ResourceLimit(
                 "genesis metadata exceeds batch cap".into(),
@@ -596,9 +630,14 @@ impl DurableEngine {
         }
         // Exactly the records `initialize_bulk` publishes; the store refuses
         // the relabelling if it holds any other.
-        let retired = vec![
+        let mut retired = vec![
             (Table::Meta, PROFILE_KEY.to_vec(), profile_bytes()),
             (Table::Meta, GENESIS_KEY.to_vec(), self.genesis.envelope()),
+            (
+                Table::Meta,
+                roots_key(0).into_bytes(),
+                self.roots.encode().to_vec(),
+            ),
             (
                 Table::Manifests,
                 0u64.to_be_bytes().to_vec(),
@@ -610,7 +649,21 @@ impl DurableEngine {
                 0u64.to_be_bytes().to_vec(),
             ),
         ];
-        verify_staged(store.as_ref(), &manifest.state, &genesis, &options, threads)?;
+        if let Some(from) = self.collects_from {
+            retired.push((
+                Table::Meta,
+                collect::COLLECTS_FROM_KEY.as_bytes().to_vec(),
+                from.to_be_bytes().to_vec(),
+            ));
+        }
+        verify_staged(
+            store.as_ref(),
+            &manifest.state,
+            self.roots,
+            &genesis,
+            &options,
+            threads,
+        )?;
         let info = info_of(&manifest);
         // Release the staged interpretation and its caches first; `store` is
         // the only handle left.
@@ -639,18 +692,18 @@ mod tests {
     use arkiv_db_memory::MemoryVersionedStore;
     use arkiv_db_storage::{
         testing::FaultyStore,
-        versioned::{ObjectId, ObjectReader},
+        versioned::{Locator, ObjectReader},
     };
     use std::collections::{BTreeMap, HashSet};
 
     /// A wrapper of `store` and the set of objects read through it.
-    type Reads = Arc<Mutex<HashSet<(SpaceId, ObjectId)>>>;
+    type Reads = Arc<Mutex<HashSet<(SpaceId, Locator)>>>;
     fn probe(store: &Arc<MemoryVersionedStore>) -> (FaultyStore<Arc<MemoryVersionedStore>>, Reads) {
         let probe = FaultyStore::new(store.clone());
         let reads = Reads::default();
         let seen = reads.clone();
-        probe.set_object_read_hook(Some(Arc::new(move |space, id: &ObjectId| {
-            lock(&seen).insert((space, *id));
+        probe.set_object_read_hook(Some(Arc::new(move |space, locator: Locator| {
+            lock(&seen).insert((space, locator));
         })));
         (probe, reads)
     }
@@ -717,6 +770,7 @@ mod tests {
     fn partitions_read_every_reachable_object_and_accept_the_state() {
         let (store, engine, genesis) = staged(300);
         let state = engine.head_snapshot().state_header();
+        let roots = engine.roots;
         let reach = engine.reachability(&[1]).unwrap().levels[0]
             .per_space
             .clone();
@@ -728,6 +782,7 @@ mod tests {
             verify_split(
                 &probe,
                 &state,
+                roots,
                 &genesis,
                 &Options::default(),
                 threads,
@@ -754,8 +809,9 @@ mod tests {
     fn a_panicking_part_gives_its_claim_back_and_fails_the_run() {
         let (store, engine, genesis) = staged(1);
         let state = engine.head_snapshot().state_header();
+        let roots = engine.roots;
         let options = Options::default();
-        let verifier = Verifier::new(&*store, &state, &genesis, &options, SPLIT_ENTRIES);
+        let verifier = Verifier::new(&*store, &state, roots, &genesis, &options, SPLIT_ENTRIES);
         lock(&verifier.queue).active = 1;
         let part = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _running = Running(&verifier);
@@ -770,8 +826,18 @@ mod tests {
     fn every_missing_or_changed_object_fails_every_partitioning() {
         let (store, engine, genesis) = staged(120);
         let state = engine.head_snapshot().state_header();
+        let roots = engine.roots;
         let (probe, reads) = probe(&store);
-        verify_split(&probe, &state, &genesis, &Options::default(), 1, u64::MAX).unwrap();
+        verify_split(
+            &probe,
+            &state,
+            roots,
+            &genesis,
+            &Options::default(),
+            1,
+            u64::MAX,
+        )
+        .unwrap();
         let mut objects: Vec<_> = lock(&reads).iter().copied().collect();
         objects.sort();
         let step = (objects.len() / 24).max(1);
@@ -784,7 +850,7 @@ mod tests {
         assert!(sample.iter().any(|(s, _)| *s == SpaceId::Catalog));
         assert!(sample.iter().any(|(s, _)| *s == SpaceId::Host));
         for (space, id) in sample {
-            let mut flipped = store.read_object(space, &id).unwrap().unwrap();
+            let mut flipped = store.read_object(space, id).unwrap().unwrap();
             *flipped.last_mut().unwrap() ^= 1;
             for (flip, replacement) in [(false, None), (true, Some(flipped))] {
                 probe.override_object(space, id, replacement);
@@ -793,6 +859,7 @@ mod tests {
                         verify_split(
                             &probe,
                             &state,
+                            roots,
                             &genesis,
                             &Options::default(),
                             threads,
@@ -805,13 +872,14 @@ mod tests {
             }
         }
         probe.clear_overrides();
-        verify_split(&probe, &state, &genesis, &Options::default(), 4, 4).unwrap();
+        verify_split(&probe, &state, roots, &genesis, &Options::default(), 4, 4).unwrap();
     }
 
     #[test]
     fn split_maps_still_check_their_entry_counts_and_caps() {
         let (store, engine, genesis) = staged(60);
         let state = engine.head_snapshot().state_header();
+        let roots = engine.roots;
         for (split, threads) in SETTINGS {
             for (host, catalog) in [(1, 0), (0, 1)] {
                 let mut wrong = state.clone();
@@ -820,6 +888,7 @@ mod tests {
                 let error = verify_split(
                     &*store,
                     &wrong,
+                    roots,
                     &genesis,
                     &Options::default(),
                     threads,
@@ -836,13 +905,22 @@ mod tests {
                 ..Options::default()
             };
             assert!(matches!(
-                verify_split(&*store, &state, &genesis, &tight, threads, split),
+                verify_split(&*store, &state, roots, &genesis, &tight, threads, split),
                 Err(DurableError::ResourceLimit(_))
             ));
             let mut small = genesis.clone();
             small.max_object_bytes = 40;
             assert!(
-                verify_split(&*store, &state, &small, &Options::default(), threads, split).is_err()
+                verify_split(
+                    &*store,
+                    &state,
+                    roots,
+                    &small,
+                    &Options::default(),
+                    threads,
+                    split
+                )
+                .is_err()
             );
         }
     }

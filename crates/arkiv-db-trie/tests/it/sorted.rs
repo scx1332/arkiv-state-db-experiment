@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use crate::support::{Rng, reference};
 use arkiv_db_trie::{
-    CodecError, EMPTY_ROOT_HASH, MemoryNodeStore, MemoryOnly, MerkleMap, ObjectId, ObjectSink,
-    Probe, SortedTrieBuilder, SortedTrieError, StageError, Staged, TrieKey, TryObjectSink,
+    CodecError, EMPTY_ROOT_HASH, Locator, MemoryNodeStore, MemoryOnly, MerkleMap, ObjectId,
+    ObjectSink, Probe, SortedTrieBuilder, SortedTrieError, StageError, Staged, StoredRef, TrieKey,
+    TryObjectSink,
     order::{ByteKey, encode_bytes},
     walk,
 };
@@ -37,13 +38,12 @@ struct Sink {
 impl TryObjectSink for Sink {
     type Error = StageError;
 
-    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<(), Self::Error> {
+    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<Locator, Self::Error> {
         self.calls += 1;
         if self.fail_at == Some(self.calls) {
             return Err(StageError::VisitLimit);
         }
-        self.staged.record(id, bytes);
-        Ok(())
+        Ok(self.staged.record(id, bytes))
     }
 }
 
@@ -67,39 +67,28 @@ fn check(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Sink {
     let mut builder = SortedTrieBuilder::<Raw>::new();
     let mut actual = Sink::default();
     for (key, value) in model {
-        builder.push(key, value, &mut actual).unwrap();
+        builder.push(key, value, &[], &mut actual).unwrap();
     }
     assert_eq!(builder.len(), model.len() as u64);
-    let (root, len) = builder.finish(&mut actual).unwrap();
+    let (root, locator, len) = builder.finish(&mut actual).unwrap();
     assert_eq!((root, len), (oracle.root_hash(), oracle.len()));
     assert_eq!(root, reference::root(model));
     assert_eq!(
-        actual
-            .staged
-            .objects()
-            .iter()
-            .cloned()
-            .collect::<BTreeMap<_, _>>(),
+        crate::support::canonical_objects(actual.staged.objects()),
         reference::object_bytes(model),
         "streaming emits exactly the reference's objects"
     );
     assert_eq!(
-        actual
-            .staged
-            .objects()
-            .iter()
-            .cloned()
-            .collect::<BTreeMap<_, _>>(),
-        expected
-            .into_objects()
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-        "streaming emits exactly the persistent trie's object set"
+        crate::support::resolved(actual.staged.objects(), &BTreeMap::new()),
+        crate::support::resolved(expected.objects(), &BTreeMap::new()),
+        "streaming emits exactly the persistent trie's stored forms"
     );
 
     let mut store = MemoryNodeStore::new();
     store.commit(&actual.staged);
-    let reopened = MerkleMap::<Raw, Vec<u8>>::from_root(root, len).unwrap();
+    let reopened =
+        MerkleMap::<Raw, Vec<u8>>::from_stored(StoredRef::new(root, locator.unwrap()), len)
+            .unwrap();
     let recovered = reopened
         .iter(&store)
         .map(|entry| entry.map(|(key, value)| (key.0, value)))
@@ -120,7 +109,7 @@ fn empty_single_inline_root_and_inline_children() {
     let mut sink = Sink::default();
     let empty = SortedTrieBuilder::<Raw>::new();
     assert!(empty.is_empty());
-    assert_eq!(empty.finish(&mut sink), Ok((EMPTY_ROOT_HASH, 0)));
+    assert_eq!(empty.finish(&mut sink), Ok((EMPTY_ROOT_HASH, None, 0)));
     assert_eq!(sink.calls, 0);
 
     // Both an empty encoded key and an ordinary key are valid singleton maps.
@@ -128,7 +117,7 @@ fn empty_single_inline_root_and_inline_children() {
         let sink = check(&BTreeMap::from([(key, vec![1])]));
         assert_eq!(sink.staged.len(), 1);
         assert!(
-            sink.staged.objects()[0].1.len() < 32,
+            sink.staged.objects()[0].stored.len() < 32,
             "inline roots are emitted"
         );
     }
@@ -232,8 +221,12 @@ fn random_sorted_streams_match_merkle_map_objects() {
 fn input_errors_preserve_frontier_and_allow_corrected_input() {
     let mut builder = SortedTrieBuilder::<Raw>::new();
     let mut sink = Sink::default();
-    builder.push(&[0x12, 0x34], &[1; 40], &mut sink).unwrap();
-    builder.push(&[0x12, 0x35], &[2; 40], &mut sink).unwrap();
+    builder
+        .push(&[0x12, 0x34], &[1; 40], &[], &mut sink)
+        .unwrap();
+    builder
+        .push(&[0x12, 0x35], &[2; 40], &[], &mut sink)
+        .unwrap();
     let calls = sink.calls;
     for (key, value, error) in [
         (vec![0x12, 0x35], vec![3], SortedTrieError::OutOfOrder),
@@ -254,12 +247,12 @@ fn input_errors_preserve_frontier_and_allow_corrected_input() {
             },
         ),
     ] {
-        assert_eq!(builder.push(&key, &value, &mut sink), Err(error));
+        assert_eq!(builder.push(&key, &value, &[], &mut sink), Err(error));
         assert_eq!(builder.len(), 2);
         assert_eq!(sink.calls, calls, "invalid input must not emit anything");
     }
-    builder.push(&[0x13], &[3; 40], &mut sink).unwrap();
-    let (root, len) = builder.finish(&mut sink).unwrap();
+    builder.push(&[0x13], &[3; 40], &[], &mut sink).unwrap();
+    let (root, _, len) = builder.finish(&mut sink).unwrap();
     let model = BTreeMap::from([
         (vec![0x12, 0x34], vec![1; 40]),
         (vec![0x12, 0x35], vec![2; 40]),
@@ -268,7 +261,8 @@ fn input_errors_preserve_frontier_and_allow_corrected_input() {
     let expected = check(&model);
     let mut store = MemoryNodeStore::new();
     store.commit(&expected.staged);
-    let reopened = MerkleMap::<Raw, Vec<u8>>::from_root(root, len).unwrap();
+    let root = StoredRef::new(root, expected.staged.objects().last().unwrap().locator);
+    let reopened = MerkleMap::<Raw, Vec<u8>>::from_stored(root, len).unwrap();
     let recovered = reopened
         .iter(&store)
         .map(|entry| entry.map(|(key, value)| (key.0, value)))
@@ -296,16 +290,20 @@ fn sink_errors_abort_immediately_and_poison_the_builder() {
             fail_at: Some(fail_at),
             ..Sink::default()
         };
-        builder.push(&key(0x12, 0x30), &[1; 10], &mut sink).unwrap();
-        builder.push(&key(0x12, 0x31), &[2; 10], &mut sink).unwrap();
+        builder
+            .push(&key(0x12, 0x30), &[1; 10], &[], &mut sink)
+            .unwrap();
+        builder
+            .push(&key(0x12, 0x31), &[2; 10], &[], &mut sink)
+            .unwrap();
         assert_eq!(sink.calls, 1);
         assert_eq!(
-            builder.push(&key(0x22, 0), &[3; 10], &mut sink),
+            builder.push(&key(0x22, 0), &[3; 10], &[], &mut sink),
             Err(SortedTrieError::Sink(StageError::VisitLimit))
         );
         assert_eq!(sink.calls, fail_at);
         assert_eq!(
-            builder.push(&[0x23], &[3], &mut sink),
+            builder.push(&[0x23], &[3], &[], &mut sink),
             Err(SortedTrieError::Failed)
         );
         assert_eq!(builder.finish(&mut sink), Err(SortedTrieError::Failed));
@@ -321,11 +319,45 @@ fn finish_propagates_inline_and_hashed_root_sink_errors() {
             fail_at: Some(1),
             ..Sink::default()
         };
-        builder.push(&[0x12], &vec![1; size], &mut sink).unwrap();
+        builder
+            .push(&[0x12], &vec![1; size], &[], &mut sink)
+            .unwrap();
         assert_eq!(
             builder.finish(&mut sink),
             Err(SortedTrieError::Sink(StageError::VisitLimit))
         );
         assert_eq!(sink.calls, 1);
     }
+}
+
+/// Locators passed with a value follow its value object, or the bucket
+/// holding it inline after the values held by hash; a node shorter than a
+/// hash reference cannot carry them.
+#[test]
+fn nested_locators_follow_their_value() {
+    let mut builder = SortedTrieBuilder::<Raw>::new();
+    let mut sink = Sink::default();
+    builder.push(&[0x10], &[1; 40], &[], &mut sink).unwrap();
+    builder.push(&[0x20], &[2; 40], &[7], &mut sink).unwrap();
+    builder.push(&[0x30], &[3; 70], &[9], &mut sink).unwrap();
+    builder.push(&[0x40], &[4; 70], &[], &mut sink).unwrap();
+    let (_, root, _) = builder.finish(&mut sink).unwrap();
+    let objects = sink.staged.objects();
+    // The two value objects, then the bucket (the root).
+    assert_eq!(objects.len(), 3);
+    assert_eq!(objects[0].locators(), vec![9]);
+    assert_eq!(objects[1].locators(), Vec::<Locator>::new());
+    assert_eq!(root, Some(objects[2].locator));
+    assert_eq!(
+        objects[2].locators(),
+        vec![objects[0].locator, objects[1].locator, 7]
+    );
+
+    let mut builder = SortedTrieBuilder::<Raw>::new();
+    let mut sink = Sink::default();
+    builder.push(&[0x10], &[1; 3], &[5], &mut sink).unwrap();
+    assert_eq!(
+        builder.finish(&mut sink),
+        Err(SortedTrieError::InlineNested)
+    );
 }

@@ -70,8 +70,8 @@ State history is served according to the node's `--state-retention`
 (a window of 256 for new state by default; a state file that has always been
 an archive stays one). `status` reports `stateRetention`,
 `stateRetentionWindow`, `stateFloor`, `receiptFloor` and `stateGc` (`on` when
-the state file deletes what no retained snapshot reaches, `suspended` after a
-failed count check, `off` when it keeps everything). State reads below
+the node deletes what no retained snapshot reaches, a window; `off` when it
+keeps everything, an archive). State reads below
 `stateFloor`, and logs, receipts and block JSON (which carries `logsBloom`)
 below `receiptFloor`, are refused: REST answers `410 Gone` with
 `{"error":"HistoryPruned","requestedHeight":"N","stateFloor":"F"}`, JSON-RPC

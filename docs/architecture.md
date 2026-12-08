@@ -62,8 +62,10 @@ arkiv-node
 ```
 
 - `arkiv-db-storage` owns the versioned storage contract (`versioned`):
-  content-addressed immutable objects per space (catalog, host, one space
-  per namespace), insert-only block/manifest/inclusion/index/metadata records and one head,
+  immutable objects per space (catalog, host, one space per namespace)
+  under write-order locators from one counter (store format 3; a parent's
+  stored form names its children's hashes and locators, and readers check
+  the hashes), insert-only block/manifest/inclusion/index/metadata records and one head,
   committed atomically by compare-and-set with the outcomes `Committed`,
   `NotCommitted` or `Indeterminate`, store health that latches failures
   until `recover()`, and `reconcile` for indeterminate commits. Its
@@ -321,7 +323,7 @@ hidden `Engine::from_state(header, limits, reader)` test aid opens a state
 from its header over an `arkiv_db_storage::versioned::ObjectReader`,
 reading nothing at open and every node lazily on use, and the hidden
 `Snapshot::staged_objects` returns the nodes a state holds only in memory
-(`SealedCandidate::hashed_nodes` counts them per map before deduplication, for
+(`SealedCandidate::hashed_nodes` counts them per map, for
 the rehash measurements); together they let tests commit a state, reopen it
 and inject storage failures. `DurableEngine` adds the store context,
 bounded decoded-node cache, manifests and durable head through a separate
@@ -674,12 +676,12 @@ a structure. See [metering](metering.md) for the charge table.
 - Proofs exist for complete equality pages and bounded single-attribute
   ranges. Other query shapes are answered by a full node without a proof,
   and completeness is always relative to the authenticated index.
-- Pruning deletes trie objects only. With `--state-retention N`,
-  `arkiv-proposer` turns on garbage collection in a `node.redb` it creates or
-  adopts, and objects no snapshot from the floor up reaches are deleted inside
-  block commits. Blocks, bodies, manifests and the history are kept; an
-  archive given a window later keeps everything until `state gc-enable` or
-  `state migrate` (see the
+- Pruning deletes trie objects only. With `--state-retention N` every
+  commit lists the objects that left the head (a dead list) and deletes them
+  inside a later block commit, once no snapshot from the floor up and no
+  open reader reaches them. Blocks, bodies, manifests and the history are
+  kept; an archive given a window later collects from then on and keeps its
+  older history until `state copy-retained` (see the
   [pruning design](pruning-design.md)). The default for new producer and
   full state is a window of 256; an existing archive file stays an archive.
 - Corruption of a stored object is found when the object is read, not at

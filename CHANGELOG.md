@@ -2,20 +2,107 @@
 
 ## Unreleased
 
-**Upgrade note: not a drop-in upgrade.** The block bodies of a producer or
-full node and the headers of a light node are kept in append-only stores,
-`history/` and `headers/`, instead of the redb files `history.redb` and
-`headers.redb` ([design](docs/proposals/2026-12-08-append-only-history.md)).
-Run directories of 0.2.0-alpha.2 and earlier are not converted: a node of
-this version refuses one at start, naming `history.redb` or `headers.redb`,
-and is started again on an empty run directory, or (a full node) installed
-from a snapshot. Snapshots keep their format: one made by 0.2.0-alpha.2
-installs with this version and one made by this version with 0.2.0-alpha.2.
-The state database, the state root, the block, transaction and header
+**Upgrade note: not a drop-in upgrade. Every node starts again from
+genesis.** Two stores changed format, and nothing converts the old ones:
+
+- The state database (`node.redb`, and the golem-api adapter's file) is
+  store format 3: state objects under write-order locators, collected by
+  dead lists ([design](docs/proposals/2026-12-08-state-store-write-order.md)).
+  A state file of an earlier version (store format 1, or 2 with reference
+  counts) or of the write-order prototype is refused at open with a message
+  that names its format and says to start from genesis.
+- The block bodies of a producer or full node and the headers of a light
+  node are kept in append-only stores, `history/` and `headers/`, instead
+  of the redb files `history.redb` and `headers.redb`
+  ([design](docs/proposals/2026-12-08-append-only-history.md)). A run
+  directory of 0.2.0-alpha.2 or earlier is refused at start, naming
+  `history.redb` or `headers.redb`.
+
+So a node of this version starts on an empty run directory: a producer
+from its bundle (prebuilt genesis states are built again with this
+version), a full node or light client by syncing from a peer. Snapshots do
+not move between versions either: one made by 0.2.0-alpha.2 does not
+install with this version, and the reverse (both refuse, naming the store
+format). The state root, genesis hashes, the block, transaction and header
 formats, proofs and the protocol between nodes are unchanged: nodes of
-either version follow the other's chain. Going back: 0.2.0-alpha.2 refuses
-a run directory of this version (`history.redb` and `headers.redb` are
-text files there that it cannot open; it exits with `IdentityMismatch`).
+either version follow the other's chain from genesis. Going back:
+0.2.0-alpha.2 refuses a run directory and a snapshot of this version.
+
+- **State objects in write order, collected by dead lists** (store format
+  3; [design](docs/proposals/2026-12-08-state-store-write-order.md),
+  [pruning design](docs/pruning-design.md#physical-deletion-phase-2-dead-lists)).
+  Every state object is stored under a locator from one counter, handed out
+  in the order a commit writes its objects (children before parents), so a
+  commit's objects are appended at the right edge of each table instead of
+  inserted at random hash positions. A parent's stored form is its
+  canonical bytes followed by its children's locators; the canonical bytes,
+  the state root, tree shape and proofs are unchanged, and every load checks
+  the canonical part against the hash its parent names. Nothing is shared:
+  equal subtrees in several places are stored apart. Collection keeps no
+  reference counts: each commit's release walk lists the objects that left
+  the head (a dead list, keyed by height), and a later commit deletes the
+  list and its objects once the horizon passes it. On golem-db's load
+  benchmark (`arkiv-10k`, every commit durable) it writes 263 pages per
+  fill commit instead of 1,796 and 657 per mixed commit instead of 3,967,
+  and runs 2.3 and 2.8 times as many operations per second
+  ([write volume](docs/state-write-volume.md#store-format-3-measured)).
+  - Collection follows the retention window: a state created with a window
+    collects from genesis, there is nothing to enable or seed, and a node
+    no longer scans its objects at its first start. An archive given a
+    window collects from then on and keeps its older history until `state
+    copy-retained`; a file that collected never opens as an archive again.
+    An archive writes no dead lists.
+  - `arkiv-proposer state copy-retained --run-dir DIR --state-retention N`
+    (node stopped) replaces `state migrate`: it copies the records and the
+    objects of the retained states into a new file (also to shrink a window
+    file) and keeps the old one as `node.redb.previous`. `state gc-status`
+    reports the collector's counters and whether they agree with the tables;
+    `state gc-verify` checks the store against its retained states (small
+    stores). `snapshot install --verify-state` checks the counters against
+    the tables instead of rebuilding counts (the JSON field `rebuiltGc` is
+    now `collection`); a 106 GiB state no longer needs the 30-minute count.
+  - Removed: `state gc-enable`, `state migrate`, the `gc-seed` spill
+    directory, the GC tables (`gc_shared`, `gc_dead`, `gc_epochs`,
+    `gc_phantom`, `gc_queue`, `gc_release`, `gc_epoch_counts`), suspension
+    of collection, the write-order prototype (`ARKIV_STATE_WRITE_ORDER`,
+    `ARKIV_STATE_WRITE_ORDER_TRACE`, its `dead-lists` mode,
+    `RedbStore::open_write_order`), `copy_reachable` and `EngineGraph`
+    (replaced by `RedbStore::copy_retained` and
+    `durable::collect::walk_retained`), and
+    `ObjectReader::verifies_object_hashes` (the store no longer hashes).
+  - Status: `stateGc` is `on` (a window) or `off`; `suspended` is gone.
+  - Metrics ([metrics](docs/metrics.md#state-pruning)): new
+    `state_gc_dead_lists`, `state_gc_release_entries`,
+    `state_gc_last_born`, `state_gc_last_died`,
+    `state_gc_absent_deletes_total`, `state_gc_last_walk_replaced`,
+    `state_gc_last_walk_released`, `state_gc_walk_seconds_total`;
+    `state_gc_seconds_total` now times the store's dead-list work;
+    `state_gc_*` counters are exported for every state file (an archive's
+    lists stay zero); removed `state_gc_suspended`, `state_gc_epoch`,
+    `state_gc_live_bytes`, `state_gc_pending_release`,
+    `state_gc_queued_objects`, `state_gc_queued_bytes`,
+    `state_gc_shared_entries`, `state_gc_phantom_entries`,
+    `state_gc_last_released`, `state_gc_last_eligible`,
+    `state_gc_released_total`, `state_gc_resurrected_total`.
+    `db_entries_removed_total` now includes the objects collection deleted.
+  - Memory: the decoded-node cache is keyed by space, map, locator and id;
+    the engine records the root locators of every height beside its
+    manifest (`engine/state-roots/…`, 25 bytes a height).
+  - Snapshots stay file copies; `history.redb` in a snapshot keeps the
+    0.2.0-alpha.2 schema, in store format 3 (bodies under locators equal to
+    their entry sequence).
+  - golem-api: a database with a window collects without being enabled;
+    the statistics log's columns changed (objects staged, repeated, dead
+    objects, dead lists, release walk counts; `src/arkiv.rs`);
+    `ARKIV_STATE_OBJECT_TRACE=<file>` records object lifetimes for
+    `scripts/write-order/`. Files of earlier versions are refused.
+- **A state file's first commit (the genesis) is durable by itself**, also
+  with `--state-durable-every N` above 1 (`RedbStore`: a batch without an
+  expected head never shares a durable commit). Before, a window node's
+  genesis became durable through the garbage-collection setup at its first
+  start, and an archive's only with a later durable commit, so a kill
+  before then left `node.redb` without a head beside a history that had
+  blocks.
 
 - **History and headers as logs.** One record per block, synced once before
   the block is committed (the `--state-durable-every` contract is
@@ -38,24 +125,15 @@ text files there that it cannot open; it exits with `IdentityMismatch`).
   records opens in 0.6 ms after a clean stop and 30 ms after a kill.
 - `--body-retention window` keeps its floors and numbers; space comes back a
   64 MiB segment at a time.
-- **A measurement prototype of state objects in write order**
-  (`ARKIV_STATE_WRITE_ORDER=1`, read when a state store is created or opened;
-  `dead-lists` changes only the collector's rows;
-  [proposal](docs/proposals/2026-12-08-state-store-write-order.md)). Off by
-  default, and nothing changes without it. On the golem-db load benchmark it
-  writes 6 to 7 times fewer pages per commit and doubles the throughput. It
-  is not a format: a file made with it is refused without it and the other
-  way round. The golem-api statistics log (`ARKIV_STATS_LOG`) has more
-  columns: the objects the staging walk met more than once and their bytes,
-  backend reads, and the collector's totals.
 - Metrics: `rogue_one_db_*{database="history"|"headers"}` describe the logs
   ([metrics](docs/metrics.md#history-and-headers)): directory sizes, store
   operations `append`, `read`, `checkpoint`, `open`, backend `write`,
   `sync_data`, `read`. The table walk and garbage-collection families are
   not exported for them.
-- `scripts/upgrade-smoke.py` checks the new contract: run directories
-  refused both ways, unchanged; followers and light clients of each version
-  on the other's chain; snapshots installed both ways.
+- `scripts/upgrade-smoke.py` checks the new contract: run directories and
+  snapshots refused both ways, run directories unchanged; a state file
+  alone refused by its store format; followers and light clients of each
+  version on the other's chain.
   `scripts/state-durable-every-smoke.py` also kills a light client and
   checks that transactions acknowledged as included keep their heights.
 - Benchmark runner: `crates/bench/suites.toml` and a `Justfile` give

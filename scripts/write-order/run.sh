@@ -6,6 +6,10 @@
 # Runs the benchmark binary $BIN the way
 # conformance/golem-db/ci.sh bench does under BENCH_MEMORY_MAX=8G: in an 8 GiB
 # memory scope without swap, object cache 256 MiB (1/32 of the cap).
+# TRACE=1 also writes the store's object-lifetime trace to $OUT/objects.trace
+# (ARKIV_STATE_OBJECT_TRACE: `I locator bytes height` per stored object,
+# `D locator height` per deleted one), the input of lifetime.py, segsim.py and
+# leafsim.py; it costs a write per object.
 set -euo pipefail
 TAG="$1"; SCEN="$2"; shift 2
 W="${WORK:?set WORK to a scratch directory on the disk to measure}"
@@ -44,8 +48,10 @@ SAMPLER=$!
 fi
 date +%s.%N > "$OUT/start"
 echo "$BIN $(sha256sum "$BIN" | cut -c1-16) $SCEN" > "$OUT/binary"
+TRACE_ENV=()
+[ -n "${TRACE:-}" ] && TRACE_ENV=(ARKIV_STATE_OBJECT_TRACE="$OUT/objects.trace")
 systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 \
-  env "$@" ARKIV_OBJECT_CACHE_MIB=256 GOLEMDB_BACKEND=arkiv \
+  env "$@" "${TRACE_ENV[@]}" ARKIV_OBJECT_CACHE_MIB=256 GOLEMDB_BACKEND=arkiv \
   ARKIV_STATS_LOG="$OUT/stats.log" ARKIV_STATS_EVERY="${STATS_EVERY:-1000}" \
   "$BIN" "$SCEN" --out "$OUT/bench" --db-dir "$MNT/db" > "$OUT/run.log" 2>&1 || echo "FAILED $?" >> "$OUT/run.log"
 date +%s.%N > "$OUT/end"

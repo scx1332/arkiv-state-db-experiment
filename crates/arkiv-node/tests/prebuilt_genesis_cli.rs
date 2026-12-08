@@ -255,20 +255,17 @@ fn an_adopted_prebuilt_state_collects_garbage_by_default() {
     assert_eq!(ready["stateGc"], "on");
     let log = producer.log();
     assert!(log.contains(r#""stage":"adopted""#), "{log}");
-    assert!(log.contains(r#""event":"state_gc_enabled""#), "{log}");
-    assert!(!node.join("gc-seed").exists());
     drop(producer);
-    // Offline: the counts check out against the adopted objects.
+    // Offline: the store agrees with its retained states.
     let verified = Command::new(BIN)
         .args(["state", "gc-verify", "--run-dir"])
         .arg(&node)
         .output()
         .unwrap();
     assert!(verified.status.success(), "{verified:?}");
-    // A restart keeps collecting without a new scan.
+    // A restart keeps collecting.
     let mut restarted = Producer::start(&tmp.0, &node, &bundle, &key, Some(&state), "adopt-again");
     assert_eq!(restarted.ready().unwrap()["stateGc"], "on");
-    assert!(!restarted.log().contains("state_gc_enabled"));
 }
 
 #[test]

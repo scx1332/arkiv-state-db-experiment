@@ -314,6 +314,7 @@ impl Host {
                 options,
                 durable,
                 packet,
+                crate::genesis_adopt::verify_threads(),
             )?,
             (_, Some(candidate)) => DurableEngine::initialize_simulator_prefilled(
                 store,

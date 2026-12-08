@@ -22,6 +22,7 @@ use crate::support::{
 fn options(retention: Retention) -> Options {
     Options {
         retention,
+        verify_collection: retention.window().is_some(),
         ..Options::default()
     }
 }
@@ -162,9 +163,9 @@ fn snapshots_take_their_manifest_from_memory_inside_the_window() {
         DurableEngine::open(store.clone(), genesis(), options(Retention::Window(3))).unwrap();
     assert_eq!(engine.state_floor(), snapshot_id(7));
     assert_eq!(opened(&engine, &store, 10), 0);
-    // A lower height: its manifest and the index entries of it and its
-    // parent, once; then from memory.
-    assert_eq!(opened(&engine, &store, 8), 3);
+    // A lower height: its manifest, the index entries of it and its
+    // parent and its root locators, once; then from memory.
+    assert_eq!(opened(&engine, &store, 8), 4);
     assert_eq!(opened(&engine, &store, 8), 0);
     // A commit keeps the old head's manifest.
     advance(&mut engine, 1);
@@ -172,7 +173,7 @@ fn snapshots_take_their_manifest_from_memory_inside_the_window() {
     for sequence in [11, 10, 8] {
         assert_eq!(opened(&engine, &store, sequence), 0);
     }
-    assert_eq!(opened(&engine, &store, 9), 3);
+    assert_eq!(opened(&engine, &store, 9), 4);
     // The floor is checked first: a cached height below it is refused, and
     // a refusal reads nothing.
     advance(&mut engine, 1);
@@ -188,7 +189,7 @@ fn snapshots_take_their_manifest_from_memory_inside_the_window() {
     let engine =
         DurableEngine::open(store.clone(), genesis(), options(Retention::Window(3))).unwrap();
     assert_eq!(opened(&engine, &store, 12), 0);
-    assert_eq!(opened(&engine, &store, 10), 3);
+    assert_eq!(opened(&engine, &store, 10), 4);
     assert_eq!(opened(&engine, &store, 10), 0);
 }
 
@@ -201,13 +202,13 @@ fn the_manifest_cache_is_bounded_and_keeps_the_recently_used() {
     // The commits cached the old heads, the newest MANIFEST_CACHE of them.
     let oldest = heights - MANIFEST_CACHE as u64;
     assert_eq!(opened(&engine, &store, oldest), 0);
-    assert_eq!(opened(&engine, &store, oldest - 1), 3);
+    assert_eq!(opened(&engine, &store, oldest - 1), 4);
     // That read pushed out the least recently used: `oldest + 1` (`oldest`
     // was just used).
     assert_eq!(opened(&engine, &store, oldest), 0);
     assert_eq!(opened(&engine, &store, oldest - 1), 0);
-    assert_eq!(opened(&engine, &store, oldest + 1), 3);
-    assert_eq!(opened(&engine, &store, 1), 3);
+    assert_eq!(opened(&engine, &store, oldest + 1), 4);
+    assert_eq!(opened(&engine, &store, 1), 4);
     assert_eq!(opened(&engine, &store, heights), 0);
 }
 
@@ -254,13 +255,17 @@ fn floor_persists_and_never_moves_backwards_across_reopen() {
 }
 
 #[test]
-fn archive_reopens_a_window_database_that_never_pruned() {
+fn archive_is_refused_on_a_window_database_even_before_it_pruned() {
+    // A window database collects from its genesis: its dead lists are
+    // deleted once the window passes them, so it never becomes an archive
+    // again, even while the floor is still zero.
     let store = Arc::new(MemoryVersionedStore::new());
     let mut engine = initialize(store.clone(), options(Retention::Window(10)));
     advance(&mut engine, 5);
+    assert_eq!(engine.state_floor(), snapshot_id(0));
     drop(engine);
-    let engine = DurableEngine::open(store, genesis(), options(Retention::Archive)).unwrap();
-    engine.snapshot(snapshot_id(0)).unwrap();
+    let error = DurableEngine::open(store, genesis(), options(Retention::Archive)).unwrap_err();
+    assert!(error.to_string().contains("collection"), "{error}");
 }
 
 #[test]
@@ -306,7 +311,7 @@ fn reachability_counts_head_and_recent_unions() {
     let store = Arc::new(MemoryVersionedStore::new());
     let mut engine = initialize(store.clone(), options(Retention::Archive));
     advance(&mut engine, 20);
-    let report = reachability(store.as_ref(), &[1, 5, 1_000]).unwrap();
+    let report = reachability(store.clone(), &[1, 5, 1_000]).unwrap();
     assert_eq!(report.head, 20);
     assert_eq!(report.levels.len(), 3);
     let [head, five, all] = [0, 1, 2].map(|i| report.levels[i].clone());
@@ -338,7 +343,7 @@ fn reachability_is_clamped_to_the_floor_and_pins_its_oldest_level() {
     let oldest: Vec<_> = live.levels.iter().map(|l| l.oldest).collect();
     assert_eq!(oldest, [12, 10, 8]);
     // The offline report uses the durable floor recorded with the head.
-    let offline = reachability(store.as_ref(), &[1, 3, 100]).unwrap();
+    let offline = reachability(store.clone(), &[1, 3, 100]).unwrap();
     assert_eq!(offline, live);
     // The walk released its pin.
     assert_eq!(engine.retention_status().lowest_pinned, Some(12));

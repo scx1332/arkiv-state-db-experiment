@@ -136,10 +136,11 @@ fn insert_all<'a>(entries: impl Iterator<Item = &'a (Vec<u8>, Vec<u8>)>) -> Map 
     map
 }
 
-fn objects(map: &Map) -> BTreeMap<ObjectId, Vec<u8>> {
+/// The objects one staging walk writes, with their references resolved.
+fn objects(map: &Map) -> Vec<(ObjectId, Vec<u8>, Vec<ObjectId>)> {
     let mut staged = Staged::new();
     map.stage(&mut staged);
-    staged.into_objects().into_iter().collect()
+    crate::support::resolved(staged.objects(), &BTreeMap::new())
 }
 
 struct Sink(Staged);
@@ -147,9 +148,8 @@ struct Sink(Staged);
 impl TryObjectSink for Sink {
     type Error = StageError;
 
-    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<(), Self::Error> {
-        arkiv_db_trie::ObjectSink::record(&mut self.0, id, bytes);
-        Ok(())
+    fn record(&mut self, id: ObjectId, bytes: &[u8]) -> Result<u64, Self::Error> {
+        Ok(arkiv_db_trie::ObjectSink::record(&mut self.0, id, bytes))
     }
 }
 
@@ -207,20 +207,14 @@ fn every_construction_matches_the_second_implementation() {
         // The same through a store, one committed version per pass, so that
         // merges and collapses load committed siblings and value objects.
         let mut store = MemoryNodeStore::new();
-        let mut staged = Staged::new();
-        forward.stage(&mut staged);
-        store.commit(&staged);
-        let mut stored = forward.to_stored();
+        let mut stored = store.commit_map(&forward);
         for (key, _) in unique.iter().skip(1).step_by(2) {
             stored = stored
                 .remove(&Raw(key.clone()), &store, &mut Probe::new())
                 .unwrap()
                 .0;
         }
-        let mut staged = Staged::new();
-        stored.stage(&mut staged);
-        store.commit(&staged);
-        let mut stored = stored.to_stored();
+        let mut stored = store.commit_map(&stored);
         for (key, value) in unique.iter().skip(1).step_by(2).rev() {
             stored = stored
                 .insert(&Raw(key.clone()), value.clone(), &store, &mut Probe::new())
@@ -232,15 +226,15 @@ fn every_construction_matches_the_second_implementation() {
         let mut builder = SortedTrieBuilder::<Raw>::new();
         let mut sink = Sink(Staged::new());
         for (key, value) in &model {
-            builder.push(key, value, &mut sink).unwrap();
+            builder.push(key, value, &[], &mut sink).unwrap();
         }
-        let (built, len) = builder.finish(&mut sink).unwrap();
+        let (built, _, len) = builder.finish(&mut sink).unwrap();
         assert_eq!(
             (built, len),
             (root, model.len() as u64),
             "{name}: sorted builder"
         );
-        let built_objects: BTreeMap<_, _> = sink.0.into_objects().into_iter().collect();
+        let built_objects = crate::support::resolved(sink.0.objects(), &BTreeMap::new());
         assert_eq!(
             built_objects, forward_objects,
             "{name}: sorted builder objects"

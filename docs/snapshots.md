@@ -22,8 +22,8 @@ A directory with five files:
 
 | File | Content |
 | --- | --- |
-| `node.redb` | state and node records, head `N` |
-| `history.redb` | the block bodies the node kept, up to `N`, in the format of 0.2.0-alpha.2 (below) |
+| `node.redb` | state and node records, head `N` (store format 3) |
+| `history.redb` | the block bodies the node kept, up to `N`, in the schema of 0.2.0-alpha.2 in store format 3 (below) |
 | `genesis.bin`, `certificate.bin` | the public genesis and its certificate, as every node exports them |
 | `snapshot.json` | which chain and head this is, and the size and SHA-256 of the four files |
 
@@ -38,7 +38,17 @@ bodies from `bodyFloor` up, the observed headers above the last body, the
 floor), and `snapshot install` reads that file, without changing it, into
 the new node's `history/`, then reads every body, certificate and
 observation back and compares counts and a digest with the file before the
-directory is used. A snapshot of either version installs with both.
+directory is used.
+
+Since store format 3 (objects under write-order locators, collected by dead
+lists, [pruning design](pruning-design.md#physical-deletion-phase-2-dead-lists))
+both database files of a snapshot are format 3 files: `history.redb` keeps
+the 0.2.0-alpha.2 schema, with each body stored under the locator equal to
+its entry's sequence (the bodies are the file's only objects, written in
+entry order) and still checked against its hash. Snapshots of earlier
+versions do not install (their files are refused by format, with what to
+do), and older versions refuse these. A snapshot is a copy of the files,
+so nothing in it is converted: objects keep their locators.
 
 ```json
 {
@@ -227,7 +237,7 @@ If any step fails the run directory is emptied again.
 | `--move` | check the SHA-256 of each database file first, then rename `node.redb` into the run directory instead of copying it, and remove the snapshot's `history.redb` once the install succeeded (its bodies are in `history/`). Same file system only. The snapshot directory loses its database files. If the node then refuses the files (step 5) `node.redb` is moved back, but opening has changed it: it no longer matches its recorded hash. |
 | `--peer URL` | refuse a snapshot that node cannot continue |
 | `--allow-http-peers true` | accept an `http://` peer beyond loopback, as on `full` |
-| `--verify-state` | read every object of the head state and rebuild the garbage-collection counts (below) |
+| `--verify-state` | read every object of the head state and check the collection counters against the file's tables (below) |
 
 The switches `--move` and `--verify-state` (and `--no-pin`, `--keep-pin` of
 `create`) take no value.
@@ -303,19 +313,22 @@ not make a snapshot authentic.
 | The chain is the pinned one | genesis hash, proposer, chain ID, run ID, source ID | install and every start |
 | The head is a block of that chain | the head record's certificate, signed by the pinned proposer | install and every start |
 | The state belongs to the head | the head manifest has the certificate's state root | install and every start |
-| Each state object | stored under the hash of its bytes, linked to the state root, checked on every read | when read; all of the head state with `--verify-state` |
+| Each state object | its canonical bytes hash to what its parent names, linked to the state root, checked on every read | when read; all of the head state with `--verify-state` |
 | States of the heights before the head that the window still serves | the same hashes | when read; not by `--verify-state` |
 | Each header and body | proposer signature and input digest, by the node that reads or imports it | when read |
-| Garbage-collection counts | rebuilt from the objects | only with `--verify-state` |
+| Collection state (dead lists, release list, counters) | counters against the tables' lengths and the dead lists | only with `--verify-state` |
 | Feed and request-inclusion records of the heights in the record window (256 blocks) | nothing | never |
 
 A tampered snapshot can therefore make a node fail a read or stop. It
 cannot make it answer a state read or a proof wrongly, serve a block the
 proposer did not sign, or accept one. Two things are bound to nothing:
 
-- the garbage-collection counts. A wrong count or a missing object shows
-  only later, when the node stops on it. `--verify-state` rebuilds the
-  counts and finds a missing object of the head state;
+- the collection state. A dead list that names an object a retained state
+  still reaches would delete it once the horizon passes, and the node
+  would stop on the missing object later. `--verify-state` finds a missing
+  object of the head state and counters that disagree with the tables, but
+  does not compare the dead lists with the retained states (`arkiv-proposer
+  state gc-verify` does, on a small store);
 - the feed metadata and request statuses of the last 256 heights before
   the snapshot. From an untrusted snapshot they can be wrong until those
   heights leave the record window, 256 blocks after the install.
@@ -327,17 +340,16 @@ the files are opened it:
    [genesis adoption](genesis-adoption.md) uses: content hash, trie
    structure, entry counts, namespace association, row admission, object
    and host value bounds;
-2. on a state file that collects garbage, rebuilds the counts from the
-   objects (`state gc-enable` does the same). Objects the head does not
-   reach are scheduled for deletion. An archive state file has no counts.
+2. on a state file that collects, checks the collector's counters
+   (stored objects, dead lists and their objects, release entries) against
+   the lengths of the object tables, the dead lists and the release list:
+   one pass over the table directory and the dead lists, no object read.
 
 It does not read the states before the head, the records or the bodies (see
-the table). It reads the whole state once and scans every object once more
-for the counts, and writes about 42 bytes per object and per reference to
-`RUN/gc-seed` while it counts. On Kenobi's file (106 GiB, 138.6 M objects,
-6 cores with 12 threads, NVMe) the walk took 30 minutes and the count another 30 minutes,
-so an install with `--verify-state` took 65 minutes against about 2 minutes
-without
+the table). It reads the whole state once. On Kenobi's file (106 GiB, 138.6
+M objects, 6 cores with 12 threads, NVMe, store format 2) the walk took 30
+minutes, and the count of the garbage-collection state that format 2 needed
+another 30 minutes, which format 3 does not need
 ([measurements](proposals/2026-11-24-snapshot-sync.md#kenobi-with-the-snapshot-commands-2026-11-24)).
 
 ## The timing limit of a stopped snapshot node

@@ -396,18 +396,18 @@ fn stored_maps_reopen_walk_and_prove_identically() {
         model.insert(raw, value);
     }
     let mut staged = Staged::new();
-    map.stage(&mut staged);
+    let root = map.stage(&mut staged);
     let mut store = MemoryNodeStore::new();
     store.commit(&staged);
     assert_eq!(
         staged
             .objects()
             .iter()
-            .map(|(id, _)| *id)
+            .map(|object| object.id)
             .collect::<std::collections::BTreeSet<_>>(),
         reference::objects(&encoded(&model))
     );
-    let reopened = Map::from_root(map.root_hash(), map.len()).unwrap();
+    let reopened = map.to_stored(root);
     let all: Vec<_> = reopened
         .iter(&store)
         .map(|entry| entry.map(|(key, value)| (key.0, value)))

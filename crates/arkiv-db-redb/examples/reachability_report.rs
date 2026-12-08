@@ -13,9 +13,9 @@
 //!     --demo 2000 --recent 1,16,128,1024
 //! ```
 //!
-//! "objects/bytes" are distinct `(space, id)` objects and their encoded value
+//! "objects/bytes" are distinct `(space, locator)` objects and their stored
 //! bytes. Stored "bytes" are redb's key+value bytes of the space's table, so
-//! the reachable figure adds the 32-byte key per object for comparison.
+//! the reachable figure adds the 8-byte key per object for comparison.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -119,14 +119,14 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let store = RedbStore::open(&path, RedbConfig::with_cache_size(64 << 20)).unwrap();
+    let store = Arc::new(RedbStore::open(&path, RedbConfig::with_cache_size(64 << 20)).unwrap());
     let start = Instant::now();
-    let report = reachability(&store, &recent).unwrap();
+    let report = reachability(store.clone(), &recent).unwrap();
     let elapsed = start.elapsed();
     let layout = store.layout(&report.spaces()).unwrap();
     let file = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     println!(
-        "# Reachability report\n\n- File: `{}` ({:.1} MiB)\n- Head: {}; durable state floor: {}; walk took {elapsed:?}\n- Stored = redb table entries and key+value bytes; reachable = distinct objects (and encoded bytes + 32-byte keys) reachable from the newest N snapshots.\n",
+        "# Reachability report\n\n- File: `{}` ({:.1} MiB)\n- Head: {}; durable state floor: {}; walk took {elapsed:?}\n- Stored = redb table entries and key+value bytes; reachable = distinct objects (and encoded bytes + 8-byte keys) reachable from the newest N snapshots.\n",
         path.display(),
         file as f64 / (1 << 20) as f64,
         report.head,
@@ -158,11 +158,11 @@ fn main() {
         for (i, level) in report.levels.iter().enumerate() {
             let reach = level.per_space.get(&space).copied().unwrap_or_default();
             totals.2[i].objects += reach.objects;
-            totals.2[i].bytes += reach.bytes + 32 * reach.objects;
+            totals.2[i].bytes += reach.bytes + 8 * reach.objects;
             row.push_str(&format!(
                 " {} / {} B | {:.1} |",
                 reach.objects,
-                reach.bytes + 32 * reach.objects,
+                reach.bytes + 8 * reach.objects,
                 percent(reach.objects, table.entries)
             ));
         }

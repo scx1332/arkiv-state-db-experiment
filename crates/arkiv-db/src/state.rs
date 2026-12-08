@@ -20,7 +20,7 @@
 //! Computing it hashes only the trie nodes built since they were last
 //! hashed (each node caches its hash), and never reads storage.
 
-use arkiv_db_storage::versioned::{ObjectId, SpaceId};
+use arkiv_db_storage::versioned::{Locator, ObjectId, SpaceId};
 
 use crate::{
     codec::{B256, Decode, DecodeError, Decoder, Encode, Encoder, digest, encode},
@@ -202,16 +202,65 @@ impl MapKind {
     }
 }
 
-/// One object of a state that exists only in memory: a trie node a commit
-/// must write. Returned by the hidden test aid `Snapshot::staged_objects`.
+/// Where the roots of a committed state are stored: the locators of the
+/// catalog's and the host map's root nodes (`None` for an empty map). The
+/// state root names the roots by hash; these say where a store keeps them.
+/// Store-local: they are kept per height beside the manifest and enter no
+/// hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RootLocators {
+    pub catalog: Option<Locator>,
+    pub host: Option<Locator>,
+}
+
+impl RootLocators {
+    /// Length of [`Self::encode`].
+    pub const ENCODED_LEN: usize = 16;
+
+    /// The two locators, big-endian, zero for an empty map.
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[..8].copy_from_slice(&self.catalog.unwrap_or(0).to_be_bytes());
+        out[8..].copy_from_slice(&self.host.unwrap_or(0).to_be_bytes());
+        out
+    }
+
+    /// Decodes [`Self::encode`]; `None` for another length.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; Self::ENCODED_LEN] = bytes.try_into().ok()?;
+        let word = |at: usize| {
+            let locator = u64::from_be_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            (locator != 0).then_some(locator)
+        };
+        Some(Self {
+            catalog: word(0),
+            host: word(8),
+        })
+    }
+}
+
+/// One object of a state that exists only in memory: a trie node or value
+/// object a commit must write, in its stored form. Returned by the hidden
+/// test aid `Snapshot::staged_objects`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedObject {
     /// The object space: `Catalog`, `Host` or the namespace's.
     pub space: SpaceId,
     /// The map the node belongs to.
     pub map: MapKind,
-    /// `keccak256(bytes)`.
+    /// Where the staging walk placed it.
+    pub locator: Locator,
+    /// `keccak256` of its canonical part.
     pub id: ObjectId,
-    /// The node's encoding.
+    /// Its stored form: the canonical bytes and the locators of what it
+    /// references.
     pub bytes: Vec<u8>,
+}
+
+/// The objects and root locators of a state staged in memory
+/// (`Snapshot::staged_objects`), from locator 1.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedState {
+    pub objects: Vec<StagedObject>,
+    pub roots: RootLocators,
 }

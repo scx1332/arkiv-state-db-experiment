@@ -119,6 +119,7 @@ fn adoption_equals_the_copy_and_reopens() {
                     Options::default(),
                     identity.clone(),
                     packet.clone(),
+                    threads,
                 )
                 .unwrap(),
         );
@@ -231,10 +232,15 @@ fn only_a_single_exact_bulk_publication_is_eligible() {
     // relabelling and stays staged.
     let extra_store = Arc::new(MemoryVersionedStore::new());
     build(extra_store.clone(), "extra");
-    let mut publication = CommitBatch::new(None, bulk_store.head().unwrap().unwrap());
+    let mut publication = CommitBatch::new(
+        None,
+        bulk_store.head().unwrap().unwrap(),
+        extra_store.next_locator().unwrap(),
+    );
     for (table, key) in [
         (Table::Meta, b"engine/profile".to_vec()),
         (Table::Meta, b"engine/genesis".to_vec()),
+        (Table::Meta, b"engine/state-roots/0000000000000000".to_vec()),
         (Table::Manifests, 0u64.to_be_bytes().to_vec()),
         (Table::BlockIndex, bulk.head_info().commit_id.to_vec()),
     ] {
@@ -322,8 +328,14 @@ fn failures_before_the_relabelling_commit_leave_the_staged_store_unchanged() {
     drop(engine);
 
     // A missing reachable object fails the verification walk: no relabelling.
-    let root = staged_genesis.initial_header().catalog_root;
-    store.override_object(SpaceId::Catalog, root.0, None);
+    let roots = arkiv_db::RootLocators::decode(
+        &inner
+            .read_record(Table::Meta, b"engine/state-roots/0000000000000000")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    store.override_object(SpaceId::Catalog, roots.catalog.unwrap(), None);
     assert!(adopt(reopen()).is_err());
     assert!(is_staged());
     store.clear_overrides();

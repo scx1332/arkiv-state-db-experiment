@@ -79,13 +79,6 @@ fn node(retention: Retention) -> (Shared, String) {
     )
     .unwrap();
     // A window node collects garbage in the state it creates.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "signed-retention-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    arkiv_node::retention::collect_new_state(&mut host.engine, &scratch).unwrap();
     assert_eq!(
         host.engine.collects_garbage(),
         retention != Retention::Archive
@@ -102,8 +95,8 @@ fn node(retention: Retention) -> (Shared, String) {
     }
     assert_eq!(host.head.height, 6);
     if host.engine.collects_garbage() {
-        arkiv_db::durable::gc::verify(store.as_ref()).unwrap();
-        let state = host.engine.gc_state().unwrap().unwrap();
+        arkiv_db::durable::collect::verify(store.clone()).unwrap();
+        let state = host.engine.collector().unwrap();
         assert!(state.deleted_total > 0, "{state:?}");
     }
     (

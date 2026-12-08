@@ -6,10 +6,10 @@ use alloy_primitives::{B256, keccak256};
 use alloy_trie::nodes::RlpNode;
 
 use crate::{
-    EMPTY_ROOT_HASH, ObjectId, TrieKey, TryObjectSink, nibbles,
+    EMPTY_ROOT_HASH, Locator, ObjectId, TrieKey, TryObjectSink, nibbles,
     node::{
         BUCKET_WEIGHT, INLINE_VALUE_MAX, RawValue, encode_branch, encode_bucket, encode_entry,
-        encode_extension, encode_value_object, entry_weight, stored_len,
+        encode_extension, encode_stored, encode_value_object, entry_weight, stored_len,
     },
 };
 
@@ -30,6 +30,9 @@ pub enum SortedTrieError<E> {
     Sink(E),
     /// A previous sink failure makes this builder unusable.
     Failed,
+    /// A value naming nested roots would sit in a node shorter than a hash
+    /// reference, which cannot carry locators.
+    InlineNested,
 }
 
 impl<E: fmt::Display> fmt::Display for SortedTrieError<E> {
@@ -44,6 +47,9 @@ impl<E: fmt::Display> fmt::Display for SortedTrieError<E> {
             Self::LengthOverflow => formatter.write_str("sorted trie entry count overflow"),
             Self::Sink(error) => write!(formatter, "sorted trie sink failed: {error}"),
             Self::Failed => formatter.write_str("sorted trie construction already failed"),
+            Self::InlineNested => {
+                formatter.write_str("a value naming nested roots in an inline node")
+            }
         }
     }
 }
@@ -58,7 +64,8 @@ impl<E: std::error::Error + 'static> std::error::Error for SortedTrieError<E> {
 }
 
 /// An entry the builder still holds: its whole key in nibbles, its value
-/// (inline, or the id of its value object, already emitted) and its weight.
+/// (inline with the locators of its nested roots, or the id and locator of
+/// its value object, already emitted) and its weight.
 #[derive(Debug)]
 struct Held {
     key: Vec<u8>,
@@ -68,26 +75,27 @@ struct Held {
 
 #[derive(Debug)]
 enum Value {
-    Inline(Vec<u8>),
-    Hash(B256),
+    Inline(Vec<u8>, Vec<Locator>),
+    Hash(B256, Locator),
 }
 
 impl Value {
     fn raw(&self) -> RawValue<'_> {
         match self {
-            Self::Inline(bytes) => RawValue::Inline(bytes),
-            Self::Hash(id) => RawValue::Hash(*id),
+            Self::Inline(bytes, _) => RawValue::Inline(bytes),
+            Self::Hash(id, _) => RawValue::Hash(*id),
         }
     }
 }
 
 /// A complete subtree: its entries, while they may still end up in a bucket
 /// (the subtree weighs at most `W` or is one entry), or the reference to the
-/// node it was sealed into.
+/// node it was sealed into, with its locator when it is an object of its
+/// own.
 #[derive(Debug)]
 enum Sealed {
     Entries(Vec<Held>),
-    Node(RlpNode),
+    Node(RlpNode, Option<Locator>),
 }
 
 #[derive(Debug)]
@@ -111,9 +119,10 @@ struct Branch {
 /// Builds the same canonical trie as [`crate::MerkleMap`] from sorted entries.
 ///
 /// Input consists of encoded, strictly increasing, prefix-free keys of at most
-/// `K::MAX_LEN` bytes and nonempty encoded values. This builder does not invoke
-/// either codec's decoder or stage maps referenced by encoded values: callers
-/// validate their encodings and emit nested maps separately.
+/// `K::MAX_LEN` bytes and nonempty encoded values, each with the locators of
+/// the nested roots it names. This builder does not invoke either codec's
+/// decoder or stage maps referenced by encoded values: callers validate
+/// their encodings, emit nested maps first and pass their roots' locators.
 ///
 /// Completed objects are emitted through a [`TryObjectSink`] as soon as their
 /// shape is decided: a value of more than
@@ -127,7 +136,7 @@ struct Branch {
 /// rightmost path (sixteen child references or held subtrees each) remain in
 /// memory. Memory therefore depends on `W`, the longest allowed key and the
 /// largest value, not the number of entries. No recursion or whole-trie node
-/// set is used. The sink owns deduplication and any storage buffering.
+/// set is used. The sink hands out locators and owns any storage buffering.
 ///
 /// All objects of at least 32 bytes and all value objects are emitted, and
 /// [`finish`](Self::finish) also emits an inline root as its own object.
@@ -179,7 +188,10 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
     }
 
     /// Accepts the next encoded entry, emitting its value object (when the
-    /// value is held by hash) and the objects it completes.
+    /// value is held by hash) and the objects it completes. `nested` are
+    /// the locators of the nested map roots the value names, in the value's
+    /// order (empty for a value without nested maps); they follow the value
+    /// object, or the bucket that holds the value inline.
     ///
     /// The sink must address the same object space on every call, including
     /// `finish`. Changing a sink's transaction/buffer is fine provided earlier
@@ -188,6 +200,7 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         &mut self,
         encoded_key: &[u8],
         encoded_value: &[u8],
+        nested: &[Locator],
         sink: &mut S,
     ) -> Result<(), SortedTrieError<S::Error>> {
         if self.failed {
@@ -244,11 +257,12 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
             self.encoding.clear();
             encode_value_object(encoded_value, &mut self.encoding);
             let id = keccak256(&self.encoding);
-            sink.record(id, &self.encoding)
-                .map_err(SortedTrieError::Sink)?;
-            Value::Hash(id)
+            let mut stored = Vec::new();
+            encode_stored(&self.encoding, nested, &mut stored);
+            let locator = sink.record(id, &stored).map_err(SortedTrieError::Sink)?;
+            Value::Hash(id, locator)
         } else {
-            Value::Inline(encoded_value.to_vec())
+            Value::Inline(encoded_value.to_vec(), nested.to_vec())
         };
         let weight = entry_weight(next.len(), stored_len(encoded_value.len()));
         self.pending = Some(Held {
@@ -263,30 +277,34 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         Ok(())
     }
 
-    /// Emits the remaining frontier and returns `(root_hash, entry_count)`.
-    /// Empty input returns [`EMPTY_ROOT_HASH`] without emitting an object.
+    /// Emits the remaining frontier and returns `(root_hash,
+    /// root_locator, entry_count)`. Empty input returns [`EMPTY_ROOT_HASH`]
+    /// and no locator without emitting an object.
     pub fn finish<S: TryObjectSink + ?Sized>(
         mut self,
         sink: &mut S,
-    ) -> Result<(ObjectId, u64), SortedTrieError<S::Error>> {
+    ) -> Result<(ObjectId, Option<Locator>, u64), SortedTrieError<S::Error>> {
         if self.failed {
             return Err(SortedTrieError::Failed);
         }
         if self.len == 0 {
-            return Ok((EMPTY_ROOT_HASH, 0));
+            return Ok((EMPTY_ROOT_HASH, None, 0));
         }
         let child = self.seal_down_to(0, sink)?;
-        let root = self.seal(child, 0, sink)?;
-        let root = match root.as_hash() {
-            Some(id) => id, // Already emitted by `emit`.
-            None => {
+        let (root, locator) = self.seal(child, 0, sink)?;
+        let (root, locator) = match (root.as_hash(), locator) {
+            (Some(id), Some(locator)) => (id, locator), // Already emitted by `emit`.
+            _ => {
+                // An inline root holds no reference: its stored form is its
+                // canonical encoding alone.
                 let id = keccak256(root.as_ref());
-                sink.record(id, root.as_ref())
+                let locator = sink
+                    .record(id, root.as_ref())
                     .map_err(SortedTrieError::Sink)?;
-                id
+                (id, locator)
             }
         };
-        Ok((root, self.len))
+        Ok((root, Some(locator), self.len))
     }
 
     /// Completes the subtree of the pending entry and of every branch at
@@ -393,7 +411,7 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         } = branch;
         let held = children.iter().flatten().all(|child| match child.sealed {
             Sealed::Entries(_) => true,
-            Sealed::Node(_) => false,
+            Sealed::Node(..) => false,
         });
         debug_assert!(weight > BUCKET_WEIGHT || held);
         if weight <= BUCKET_WEIGHT && held {
@@ -409,22 +427,25 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
             });
         }
         let mut references: [Option<RlpNode>; 16] = std::array::from_fn(|_| None);
+        let mut locators = Vec::new();
         for (slot, child) in children.into_iter().enumerate() {
             if let Some(child) = child {
-                references[slot] = Some(self.seal(child, depth + 1, sink)?);
+                let (reference, locator) = self.seal(child, depth + 1, sink)?;
+                references[slot] = Some(reference);
+                locators.extend(locator);
             }
         }
         debug_assert!(references.iter().flatten().count() >= 2);
         self.encoding.clear();
         encode_branch(&references, weight, &mut self.encoding);
-        let mut reference = self.emit(sink)?;
+        let (mut reference, mut locator) = self.emit(&locators, sink)?;
         if start < depth {
             self.encoding.clear();
             encode_extension(&self.previous[start..depth], &reference, &mut self.encoding);
-            reference = self.emit(sink)?;
+            (reference, locator) = self.emit(&Vec::from_iter(locator), sink)?;
         }
         Ok(Child {
-            sealed: Sealed::Node(reference),
+            sealed: Sealed::Node(reference, locator),
             weight,
         })
     }
@@ -437,23 +458,25 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         sink: &mut S,
     ) -> Result<Child, SortedTrieError<S::Error>> {
         let weight = child.weight;
+        let (reference, locator) = self.seal(child, depth, sink)?;
         Ok(Child {
-            sealed: Sealed::Node(self.seal(child, depth, sink)?),
+            sealed: Sealed::Node(reference, locator),
             weight,
         })
     }
 
     /// Seals a completed subtree positioned at nibble `depth` into a node:
     /// held entries become one bucket over their longest common prefix; a
-    /// sealed node is returned as is.
+    /// sealed node is returned as is. Returns the node's reference and, for
+    /// an object of its own, its locator.
     fn seal<S: TryObjectSink + ?Sized>(
         &mut self,
         child: Child,
         depth: usize,
         sink: &mut S,
-    ) -> Result<RlpNode, SortedTrieError<S::Error>> {
+    ) -> Result<(RlpNode, Option<Locator>), SortedTrieError<S::Error>> {
         let entries = match child.sealed {
-            Sealed::Node(reference) => return Ok(reference),
+            Sealed::Node(reference, locator) => return Ok((reference, locator)),
             Sealed::Entries(entries) => entries,
         };
         let (first, last) = (&entries[0].key, &entries[entries.len() - 1].key);
@@ -462,21 +485,42 @@ impl<K: TrieKey> SortedTrieBuilder<K> {
         for entry in &entries {
             encode_entry(&entry.key[at..], entry.value.raw(), &mut payload);
         }
+        // Values held by hash first, then the nested roots of inline values.
+        let mut locators: Vec<Locator> = entries
+            .iter()
+            .filter_map(|entry| match &entry.value {
+                Value::Hash(_, locator) => Some(*locator),
+                Value::Inline(..) => None,
+            })
+            .collect();
+        for entry in &entries {
+            if let Value::Inline(_, nested) = &entry.value {
+                locators.extend_from_slice(nested);
+            }
+        }
         self.encoding.clear();
         encode_bucket(&first[depth..at], &payload, &mut self.encoding);
-        self.emit(sink)
+        self.emit(&locators, sink)
     }
 
+    /// Emits the encoding in `self.encoding` with `locators` when it is an
+    /// object of its own (32 bytes or more); an inline node must hold none.
     fn emit<S: TryObjectSink + ?Sized>(
         &self,
+        locators: &[Locator],
         sink: &mut S,
-    ) -> Result<RlpNode, SortedTrieError<S::Error>> {
+    ) -> Result<(RlpNode, Option<Locator>), SortedTrieError<S::Error>> {
         let reference = RlpNode::from_rlp(&self.encoding);
-        if let Some(id) = reference.as_hash() {
-            sink.record(id, &self.encoding)
-                .map_err(SortedTrieError::Sink)?;
+        match reference.as_hash() {
+            Some(id) => {
+                let mut stored = Vec::new();
+                encode_stored(&self.encoding, locators, &mut stored);
+                let locator = sink.record(id, &stored).map_err(SortedTrieError::Sink)?;
+                Ok((reference, Some(locator)))
+            }
+            None if locators.is_empty() => Ok((reference, None)),
+            None => Err(SortedTrieError::InlineNested),
         }
-        Ok(reference)
     }
 }
 
@@ -493,9 +537,9 @@ mod tests {
     impl TryObjectSink for Discard {
         type Error = StageError;
 
-        fn record(&mut self, _: ObjectId, _: &[u8]) -> Result<(), StageError> {
+        fn record(&mut self, _: ObjectId, _: &[u8]) -> Result<u64, StageError> {
             self.calls += 1;
-            Ok(())
+            Ok(self.calls)
         }
     }
 
@@ -503,8 +547,8 @@ mod tests {
         std::mem::size_of::<Held>()
             + held.key.capacity()
             + match &held.value {
-                Value::Inline(bytes) => bytes.capacity(),
-                Value::Hash(_) => 0,
+                Value::Inline(bytes, nested) => bytes.capacity() + 8 * nested.capacity(),
+                Value::Hash(..) => 0,
             }
     }
 
@@ -538,7 +582,7 @@ mod tests {
         let mut maximum = 0;
         for index in 0_u64..100_000 {
             builder
-                .push(&index.to_be_bytes(), &[0x55; 64], &mut sink)
+                .push(&index.to_be_bytes(), &[0x55; 64], &[], &mut sink)
                 .unwrap();
             assert!(builder.branches.len() <= 16);
             let (bytes, weight) = retained(&builder);
@@ -554,7 +598,7 @@ mod tests {
             sink.calls >= 100_000 / 56,
             "completed buckets must stream before finish"
         );
-        assert_eq!(builder.finish(&mut sink).unwrap().1, 100_000);
+        assert_eq!(builder.finish(&mut sink).unwrap().2, 100_000);
     }
 
     #[test]
@@ -562,10 +606,10 @@ mod tests {
         let mut builder = SortedTrieBuilder::<[u8; 128]>::new();
         let mut sink = Discard::default();
         let mut key = [0; 128];
-        builder.push(&key, &[0x55; 64], &mut sink).unwrap();
+        builder.push(&key, &[0x55; 64], &[], &mut sink).unwrap();
         for depth in 0..256 {
             key[depth / 2] |= if depth % 2 == 0 { 0x10 } else { 0x01 };
-            builder.push(&key, &[0x55; 64], &mut sink).unwrap();
+            builder.push(&key, &[0x55; 64], &[], &mut sink).unwrap();
             assert_eq!(builder.branches.len(), depth + 1);
             let (_, weight) = retained(&builder);
             // An entry weighs 128 + 64 + 2 = 194 bytes.
@@ -573,17 +617,19 @@ mod tests {
         }
         let (bytes, _) = retained(&builder);
         assert!(bytes < 256 * std::mem::size_of::<Branch>() + 24 * 1024);
-        assert_eq!(builder.finish(&mut sink).unwrap().1, 257);
+        assert_eq!(builder.finish(&mut sink).unwrap().2, 257);
     }
 
     #[test]
     fn count_overflow_does_not_emit_or_mutate() {
         let mut builder = SortedTrieBuilder::<u64>::new();
         let mut sink = Discard::default();
-        builder.push(&0_u64.to_be_bytes(), &[1], &mut sink).unwrap();
+        builder
+            .push(&0_u64.to_be_bytes(), &[1], &[], &mut sink)
+            .unwrap();
         builder.len = u64::MAX;
         assert_eq!(
-            builder.push(&1_u64.to_be_bytes(), &[1], &mut sink),
+            builder.push(&1_u64.to_be_bytes(), &[1], &[], &mut sink),
             Err(SortedTrieError::LengthOverflow)
         );
         assert_eq!(builder.len(), u64::MAX);

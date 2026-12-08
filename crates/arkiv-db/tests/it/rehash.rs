@@ -50,6 +50,8 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use arkiv_db_storage::versioned::VersionedStore;
+
 use crate::trie_support::Rng;
 use arkiv_db::{
     Budget, Cell, CellName, Engine, Limits, MapKind, OperationClass, OwnerId, PriceSchedule,
@@ -167,7 +169,7 @@ struct Chain {
 impl Chain {
     fn new() -> Self {
         let genesis = Engine::new(PriceSchedule::FIXTURE).head_snapshot();
-        let (store, engine) = reopen(&genesis.state_header(), Vec::new());
+        let (store, engine) = reopen(&genesis.state_header(), Default::default());
         Self { store, engine }
     }
 
@@ -204,9 +206,11 @@ impl Chain {
     }
 
     fn commit(&mut self, sealed: &SealedCandidate) {
-        stage(&self.store, sealed.staged_objects());
+        let staged = sealed.staged_state(self.store.next_locator().unwrap());
+        stage(&self.store, &staged);
         let header = sealed.state_header();
-        self.engine = Engine::from_state(&header, Limits::DEFAULT, self.store.clone()).unwrap();
+        self.engine =
+            Engine::from_state(&header, staged.roots, Limits::DEFAULT, self.store.clone()).unwrap();
         assert_eq!(
             self.engine.head_snapshot().state_root(),
             sealed.state_root()
@@ -808,7 +812,8 @@ fn rlp_items(mut payload: &[u8]) -> Vec<(bool, &[u8])> {
 /// What kind of object `bytes` is, and the nodes it references by hash
 /// (a branch's slots, an extension's child): not value objects or nested
 /// maps, which are objects of their own whatever the store's unit is.
-fn node_children(bytes: &[u8]) -> (&'static str, Vec<[u8; 32]>) {
+fn node_children(stored: &[u8]) -> (&'static str, Vec<[u8; 32]>) {
+    let bytes = arkiv_db_trie::split_stored(stored).unwrap().0;
     if bytes[0] < 0xc0 {
         return ("value", Vec::new());
     }

@@ -340,7 +340,8 @@ impl DurableEngine {
         options.validate()?;
         identity.validate(&genesis)?;
         let manifest = read_open(store.as_ref(), &genesis, Some(&identity))?;
-        Self::from_manifest(store, genesis, options, manifest, Some(identity))
+        let roots = read_roots(store.as_ref(), manifest.sequence)?;
+        Self::from_manifest(store, genesis, options, manifest, roots, Some(identity))
     }
     pub fn prepare_simulator(
         &mut self,

@@ -31,7 +31,7 @@
 use std::io;
 
 use crate::common::{
-    assert_applied, block, commit, commit_trace, crash_store,
+    assert_applied, block, block_after, commit, commit_trace, crash_store,
     disk_full::{Space, full, sweep},
     durable_image, fail_call, small_cache_config,
 };
@@ -63,12 +63,7 @@ fn an_allocation_quota_also_fails_inside_the_commit_and_the_batch_commits_once_l
 #[test]
 fn storage_full_at_any_commit_call_is_full_and_reconciles() {
     let genesis = block(None, 0, 1, &[(SpaceId::Namespace(1), 20, 300)]);
-    let candidate = block(
-        Some(genesis.new_head),
-        1,
-        1,
-        &[(SpaceId::Namespace(1), 30, 300)],
-    );
+    let candidate = block_after(&genesis, 1, 1, &[(SpaceId::Namespace(1), 30, 300)]);
     let config = small_cache_config();
     let image = durable_image(config, &[genesis]);
     let trace = commit_trace(&image, config, &candidate);

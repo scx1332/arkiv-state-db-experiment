@@ -46,6 +46,13 @@
 //! model firmware that lies about syncs, reordering across a completed sync,
 //! or bit rot.
 //!
+//! Every run is made twice: with plain commits (an archive's), and with
+//! commits that collect: every parent from the second on writes a dead
+//! list, deletes the one below it and pushes or pops a release entry, and
+//! so do the candidate and the follow-up block. Each crash image must then
+//! hold exactly the objects, dead lists and release entries of the parent
+//! or of the candidate (none deleted early, none left behind).
+//!
 //! The `#[ignore]`d heavy runs:
 //! `cargo test -p arkiv-db-redb --release --test it atomicity:: -- --ignored`.
 
@@ -62,41 +69,51 @@ use arkiv_db_storage::versioned::VersionedStore;
 
 #[test]
 fn every_crash_point_is_parent_or_candidate_with_quick_repair() {
-    let tally = run(true, SEEDS);
-    println!("ten-table commit, quick repair: {tally:?}");
-    assert!(tally.parent > 0 && tally.candidate > 0);
-    assert_eq!(tally.full_repairs, 0, "quick repair must avoid full repair");
+    for collecting in [false, true] {
+        let tally = run(true, SEEDS, collecting);
+        println!("ten-table commit, quick repair, collecting {collecting}: {tally:?}");
+        assert!(tally.parent > 0 && tally.candidate > 0);
+        assert_eq!(tally.full_repairs, 0, "quick repair must avoid full repair");
+    }
 }
 
 #[test]
 #[ignore = "heavy: 64 torn subsets per granularity and crash point"]
 fn every_crash_point_is_parent_or_candidate_heavy() {
-    let tally = run(true, HEAVY_SEEDS);
-    assert_eq!(tally.full_repairs, 0);
-    let tally = run(false, HEAVY_SEEDS);
-    assert!(tally.parent > 0 && tally.candidate > 0);
+    for collecting in [false, true] {
+        let tally = run(true, HEAVY_SEEDS, collecting);
+        assert_eq!(tally.full_repairs, 0);
+        let tally = run(false, HEAVY_SEEDS, collecting);
+        assert!(tally.parent > 0 && tally.candidate > 0);
+    }
 }
 
 #[test]
 fn every_crash_point_is_parent_or_candidate_without_quick_repair() {
-    let tally = run(false, SEEDS);
-    println!("ten-table commit, no quick repair: {tally:?}");
-    assert!(tally.parent > 0 && tally.candidate > 0);
+    for collecting in [false, true] {
+        let tally = run(false, SEEDS, collecting);
+        println!("ten-table commit, no quick repair, collecting {collecting}: {tally:?}");
+        assert!(tally.parent > 0 && tally.candidate > 0);
+    }
 }
 
 #[test]
 fn every_crash_point_in_steady_state_is_parent_or_candidate() {
-    let tally = run_steady(true, SEEDS);
-    println!("ten-table commit in steady state, quick repair: {tally:?}");
-    assert!(tally.parent > 0 && tally.candidate > 0);
-    assert_eq!(tally.full_repairs, 0, "quick repair must avoid full repair");
+    for collecting in [false, true] {
+        let tally = run_steady(true, SEEDS, collecting);
+        println!("ten-table commit in steady state, collecting {collecting}: {tally:?}");
+        assert!(tally.parent > 0 && tally.candidate > 0);
+        assert_eq!(tally.full_repairs, 0, "quick repair must avoid full repair");
+    }
 }
 
 /// Sampled crash points of the spilling, growing commit in steady state.
 #[test]
 fn growing_commit_in_steady_state_is_parent_or_candidate() {
-    let tally = run_growing_steady(Some(&sampled(61)), 1);
-    println!("growing, spilling commit in steady state: {tally:?}");
+    for collecting in [false, true] {
+        let tally = run_growing_steady(Some(&sampled(61)), 1, collecting);
+        println!("growing, spilling commit in steady state, collecting {collecting}: {tally:?}");
+    }
 }
 
 #[test]
@@ -104,8 +121,8 @@ fn head_is_parent_until_the_commit_call_returns_into_its_final_phase() {
     // The head a crash leaves depends only on how far the commit got: once a
     // crash image holds the candidate for some crash point, every later
     // crash point's "all unsynced" image holds it too (monotone publication).
-    let (image, parents) = parent_image(config(true));
-    let candidate = candidate(parents.last().unwrap().new_head);
+    let (image, parents) = parent_image(config(true), true);
+    let candidate = candidate(parents.last().unwrap());
     let calls = commit_trace(&image, config(true), &candidate).len() as u64;
 
     let mut seen_candidate = false;
@@ -137,22 +154,28 @@ fn head_is_parent_until_the_commit_call_returns_into_its_final_phase() {
 /// grows the file.
 #[test]
 fn growing_commit_crash_points_are_parent_or_candidate() {
-    let tally = run_growing(Some(&sampled(97)), 1);
-    println!("growing, spilling commit: {tally:?}");
+    for collecting in [false, true] {
+        let tally = run_growing(Some(&sampled(97)), 1, collecting);
+        println!("growing, spilling commit, collecting {collecting}: {tally:?}");
+    }
 }
 
 #[test]
 #[ignore = "heavy: every crash point of a commit with thousands of backend calls"]
 fn growing_commit_every_crash_point_heavy() {
-    run_growing(None, 2);
-    run_growing_steady(None, 2);
+    for collecting in [false, true] {
+        run_growing(None, 2, collecting);
+        run_growing_steady(None, 2, collecting);
+    }
 }
 
 #[test]
 #[ignore = "heavy: 64 torn subsets per granularity and crash point, steady state"]
 fn every_crash_point_in_steady_state_heavy() {
-    let tally = run_steady(true, HEAVY_SEEDS);
-    assert_eq!(tally.full_repairs, 0);
-    let tally = run_steady(false, HEAVY_SEEDS);
-    assert!(tally.parent > 0 && tally.candidate > 0);
+    for collecting in [false, true] {
+        let tally = run_steady(true, HEAVY_SEEDS, collecting);
+        assert_eq!(tally.full_repairs, 0);
+        let tally = run_steady(false, HEAVY_SEEDS, collecting);
+        assert!(tally.parent > 0 && tally.candidate > 0);
+    }
 }

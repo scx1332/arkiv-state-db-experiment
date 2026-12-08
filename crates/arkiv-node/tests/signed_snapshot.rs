@@ -416,8 +416,8 @@ fn create_producer(dir: &Path) -> Host {
         Prefill::None,
     )
     .unwrap();
-    // As the node binary does for a new window state: garbage is collected.
-    arkiv_node::retention::collect_new_state(&mut host.engine, dir).unwrap();
+    // A window state collects garbage from its genesis.
+    assert!(host.engine.collects_garbage());
     host.prune_bodies(true).unwrap();
     host
 }
@@ -874,7 +874,8 @@ fn install_by_move_and_with_state_verification() {
     let out = scratch.path("snapshot");
     snapshot::create(&node, &out, PinMode::Leave).unwrap();
     // The walk reads every object of the head state (created, patched and
-    // deleted rows went into it) and the counts are rebuilt from them.
+    // deleted rows went into it), and the collection counters are checked
+    // against the file's tables.
     let verified = scratch.path("verified");
     let installed = Snapshot::load(&out, &pins())
         .unwrap()
@@ -883,14 +884,15 @@ fn install_by_move_and_with_state_verification() {
     assert!(installed.verified_state);
     assert_eq!(installed.head.hash, head.hash());
     let counts = installed
-        .rebuilt_gc
+        .collection
         .expect("a window state file collects garbage");
     assert!(counts["liveObjects"].as_u64().unwrap() > 0, "{counts}");
-    assert!(!verified.join("gc-seed").exists());
-    // The rebuilt file is a node: its counts agree with its objects, and it
-    // follows the chain while garbage is collected.
-    let store = RedbStore::open(verified.join("node.redb"), RedbConfig::default()).unwrap();
-    arkiv_db::durable::gc::verify(&store).unwrap();
+    // The installed file is a node: its store agrees with its retained
+    // states, and it follows the chain while garbage is collected.
+    let store = std::sync::Arc::new(
+        RedbStore::open(verified.join("node.redb"), RedbConfig::default()).unwrap(),
+    );
+    arkiv_db::durable::collect::verify(store.clone()).unwrap();
     drop(store);
     let mut producer = open_producer(&node);
     producer

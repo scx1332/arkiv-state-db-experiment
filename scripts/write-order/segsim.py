@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """segsim.py TRACE PHASES SEGMENT_MIB THRESHOLD [streams]
 
-Replays the object lifetimes of a write-order run (ARKIV_STATE_WRITE_ORDER_TRACE:
-`I seq bytes height`, `D seq height`) on a simulated append-only segment store:
+Replays a run's object lifetimes (ARKIV_STATE_OBJECT_TRACE, run.sh TRACE=1:
+`I locator bytes height`, `D locator height`) on a simulated append-only segment store:
 objects are appended in write order to the open segment; a deleted object's bytes
 become dead in its segment; a segment with no live bytes is dropped whole; a sealed
 segment whose live fraction falls below THRESHOLD is cleaned at the end of a commit

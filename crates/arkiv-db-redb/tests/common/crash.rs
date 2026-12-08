@@ -6,13 +6,16 @@ use arkiv_db_redb::{
     RedbConfig, RedbStore,
     testing::{CrashDisk, CrashMode, DiskOp, Granularity},
 };
-use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, Head, Reconciliation, SpaceId, StorageErrorKind, Table,
-    VersionedStore, reconcile,
+use arkiv_db_storage::{
+    collect::Collect,
+    versioned::{
+        CommitBatch, CommitOutcome, Reconciliation, SpaceId, StorageErrorKind, Table,
+        VersionedStore, reconcile,
+    },
 };
 
 use super::{
-    Chain, assert_absent, assert_applied, block, commit, config, crash_store, durable_image,
+    Chain, assert_absent, assert_holds, block_after, commit, config, crash_store, durable_image,
 };
 
 /// Torn-subset seeds per granularity in the default runs.
@@ -20,9 +23,20 @@ pub const SEEDS: u64 = 8;
 /// The same in the `#[ignore]`d heavy runs.
 pub const HEAVY_SEEDS: u64 = 64;
 
+/// The chain the parents are built on: plain (an archive), or collecting,
+/// so that every block from the second on writes a dead list, deletes the
+/// one below it, and pushes or pops a release entry.
+fn chain(collecting: bool) -> Chain {
+    if collecting {
+        Chain::collecting(8, 1)
+    } else {
+        Chain::default()
+    }
+}
+
 /// The parent chain: three blocks over the catalog, host and two namespaces.
-pub fn parents() -> Vec<CommitBatch> {
-    let mut chain = Chain::default();
+pub fn parents(collecting: bool) -> Vec<CommitBatch> {
+    let mut chain = chain(collecting);
     (0..3)
         .map(|_| {
             chain.next(&[
@@ -39,8 +53,8 @@ pub fn parents() -> Vec<CommitBatch> {
 /// adds objects to the catalog, host and two namespaces (so each commit
 /// frees the pages of the paths it rewrites) and to one of three more
 /// namespaces.
-pub fn steady_parents() -> Vec<CommitBatch> {
-    let mut chain = Chain::default();
+pub fn steady_parents(collecting: bool) -> Vec<CommitBatch> {
+    let mut chain = chain(collecting);
     (0..12)
         .map(|height| {
             chain.next(&[
@@ -54,12 +68,33 @@ pub fn steady_parents() -> Vec<CommitBatch> {
         .collect()
 }
 
+/// What a block on a collecting `parent` collects: the parent's first ten
+/// objects die, the dead lists below the parent's height are deleted, and
+/// one release entry is pushed. `None` on a plain parent.
+fn collect_after(parent: &CommitBatch, tag: &[u8]) -> Option<Collect> {
+    parent.collect.as_ref()?;
+    Some(Collect {
+        dead: parent
+            .objects
+            .iter()
+            .take(10)
+            .map(|(space, locator, _)| (*space, *locator))
+            .collect(),
+        release_push: vec![tag.to_vec()],
+        horizon: parent.new_head.height,
+        delete_budget: 0,
+        ..Collect::default()
+    })
+}
+
 /// The candidate: ten tables in one transaction, including a new namespace
-/// table, a value larger than a page and a metadata record.
-pub fn candidate(parent: Head) -> CommitBatch {
-    let mut batch = block(
-        Some(parent),
-        parent.height + 1,
+/// table, a value larger than a page and a metadata record; on a collecting
+/// parent it also writes a dead list, deletes one and pushes a release
+/// entry.
+pub fn candidate(parent: &CommitBatch) -> CommitBatch {
+    let mut batch = block_after(
+        parent,
+        parent.new_head.height + 1,
         1,
         &[
             (SpaceId::Catalog, 4, 120),
@@ -71,12 +106,13 @@ pub fn candidate(parent: Head) -> CommitBatch {
         ],
     );
     batch.put_record(Table::Meta, "candidate_marker", b"block 3".to_vec());
+    batch.collect = collect_after(parent, b"candidate");
     batch
 }
 
 /// The parents and the durable image after committing them.
-pub fn parent_image(config: RedbConfig) -> (Vec<u8>, Vec<CommitBatch>) {
-    let parents = parents();
+pub fn parent_image(config: RedbConfig, collecting: bool) -> (Vec<u8>, Vec<CommitBatch>) {
+    let parents = parents(collecting);
     (durable_image(config, &parents), parents)
 }
 
@@ -127,10 +163,10 @@ pub fn assert_integrity(image: &[u8], context: &str) {
 
 /// A block on top of `parent` that touches the parents' tables again, so
 /// its commit reuses pages the earlier commits freed.
-fn follow_up(parent: Head) -> CommitBatch {
-    block(
-        Some(parent),
-        parent.height + 1,
+fn follow_up(parent: &CommitBatch) -> CommitBatch {
+    let mut batch = block_after(
+        parent,
+        parent.new_head.height + 1,
         7,
         &[
             (SpaceId::Catalog, 2, 120),
@@ -138,7 +174,9 @@ fn follow_up(parent: Head) -> CommitBatch {
             (SpaceId::Namespace(1), 20, 180),
             (SpaceId::Namespace(2), 4, 900),
         ],
-    )
+    );
+    batch.collect = collect_after(parent, b"follow-up");
+    batch
 }
 
 /// Checks one crash image and returns whether it holds the candidate.
@@ -165,12 +203,9 @@ pub fn check_image(
         tally.full_repairs += 1;
     }
     let head = store.head().unwrap();
-    for batch in parents {
-        assert_applied(&store, batch);
-    }
     let parent_head = parents.last().unwrap().new_head;
     let holds_candidate = if head == Some(candidate.new_head) {
-        assert_applied(&store, candidate);
+        assert_holds(&store, parents.iter().chain([candidate]), context);
         tally.candidate += 1;
         true
     } else {
@@ -179,6 +214,7 @@ pub fn check_image(
             Some(parent_head),
             "{context}: head is neither parent nor candidate"
         );
+        assert_holds(&store, parents, context);
         assert_absent(&store, candidate);
         tally.parent += 1;
         false
@@ -189,7 +225,7 @@ pub fn check_image(
         Reconciliation::NotCommitted => {
             assert!(!holds_candidate, "{context}");
             commit(&store, candidate);
-            assert_applied(&store, candidate);
+            assert_holds(&store, parents.iter().chain([candidate]), context);
             assert!(matches!(
                 store.commit(candidate),
                 CommitOutcome::NotCommitted(error) if error.kind == StorageErrorKind::HeadMismatch
@@ -198,19 +234,15 @@ pub fn check_image(
         Reconciliation::Diverged { head } => panic!("{context}: diverged at {head:?}"),
     }
 
-    let next = follow_up(candidate.new_head);
+    let next = follow_up(candidate);
     commit(&store, &next);
     let everything: Vec<&CommitBatch> = parents.iter().chain([candidate, &next]).collect();
-    for batch in &everything {
-        assert_applied(&store, batch);
-    }
+    assert_holds(&store, everything.iter().copied(), context);
     let after = disk.crash(store, CrashMode::DurableOnly);
     assert_integrity(&after, &format!("{context}, after the follow-up commit"));
     let reopened = crash_store(&CrashDisk::from_image(after), config);
     assert_eq!(reopened.head().unwrap(), Some(next.new_head), "{context}");
-    for batch in &everything {
-        assert_applied(&reopened, batch);
-    }
+    assert_holds(&reopened, everything.iter().copied(), context);
     tally.images += 1;
     holds_candidate
 }
@@ -329,10 +361,10 @@ pub fn run_crash_points(
     tally
 }
 
-pub fn run(quick_repair: bool, seeds: u64) -> Tally {
+pub fn run(quick_repair: bool, seeds: u64, collecting: bool) -> Tally {
     let config = config(quick_repair);
-    let (image, parents) = parent_image(config);
-    let candidate = candidate(parents.last().unwrap().new_head);
+    let (image, parents) = parent_image(config, collecting);
+    let candidate = candidate(parents.last().unwrap());
     let start = Start::Reopened(&image);
     let tally = run_crash_points(config, &start, &parents, &candidate, &modes(seeds), None);
     // The last crash point is past the end: the commit completed.
@@ -342,10 +374,10 @@ pub fn run(quick_repair: bool, seeds: u64) -> Tally {
 
 /// The ten-table candidate after twelve parents committed in the same
 /// session, at every crash point.
-pub fn run_steady(quick_repair: bool, seeds: u64) -> Tally {
+pub fn run_steady(quick_repair: bool, seeds: u64, collecting: bool) -> Tally {
     let config = config(quick_repair);
-    let parents = steady_parents();
-    let candidate = candidate(parents.last().unwrap().new_head);
+    let parents = steady_parents(collecting);
+    let candidate = candidate(parents.last().unwrap());
     let tally = run_crash_points(
         config,
         &Start::SameSession,
@@ -360,25 +392,26 @@ pub fn run_steady(quick_repair: bool, seeds: u64) -> Tally {
 
 /// A commit larger than the redb cache (so pages spill to the file before
 /// `commit()`) that also grows the file (so length changes occur).
-pub fn growing_candidate(parent: Head) -> CommitBatch {
-    let mut batch = block(
-        Some(parent),
-        parent.height + 1,
+pub fn growing_candidate(parent: &CommitBatch) -> CommitBatch {
+    let mut batch = block_after(
+        parent,
+        parent.new_head.height + 1,
         2,
         &[
             (SpaceId::Catalog, 8, 120),
-            (SpaceId::Namespace(1), 1_200, 400),
-            (SpaceId::Namespace(9), 400, 300),
+            (SpaceId::Namespace(1), 2_400, 400),
+            (SpaceId::Namespace(9), 800, 300),
         ],
     );
     batch.put_record(Table::Meta, "candidate_marker", b"large block 3".to_vec());
+    batch.collect = collect_after(parent, b"large candidate");
     batch
 }
 
-pub fn run_growing(select: Option<Select<'_>>, seeds: u64) -> Tally {
+pub fn run_growing(select: Option<Select<'_>>, seeds: u64, collecting: bool) -> Tally {
     let config = growing_config();
-    let (image, parents) = parent_image(config);
-    let candidate = growing_candidate(parents.last().unwrap().new_head);
+    let (image, parents) = parent_image(config, collecting);
+    let candidate = growing_candidate(parents.last().unwrap());
     run_spilling(
         config,
         &Start::Reopened(&image),
@@ -390,9 +423,9 @@ pub fn run_growing(select: Option<Select<'_>>, seeds: u64) -> Tally {
 }
 
 /// The growing candidate after twelve parents committed in the same session.
-pub fn run_growing_steady(select: Option<Select<'_>>, seeds: u64) -> Tally {
-    let parents = steady_parents();
-    let candidate = growing_candidate(parents.last().unwrap().new_head);
+pub fn run_growing_steady(select: Option<Select<'_>>, seeds: u64, collecting: bool) -> Tally {
+    let parents = steady_parents(collecting);
+    let candidate = growing_candidate(parents.last().unwrap());
     run_spilling(
         growing_config(),
         &Start::SameSession,

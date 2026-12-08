@@ -52,6 +52,7 @@ fn incomplete_copy_is_headless_and_restarts_idempotently() {
             options,
             identity.clone(),
             packet.clone(),
+            2,
         )
     };
     let target = Arc::new(MemoryVersionedStore::new());
@@ -90,7 +91,7 @@ fn incomplete_copy_is_headless_and_restarts_idempotently() {
 }
 
 #[test]
-fn shared_postings_survive_copy_interruptions_and_reopen() {
+fn equal_postings_survive_copy_interruptions_and_reopen() {
     let source = Arc::new(MemoryVersionedStore::new());
     let original = EngineGenesis::new([12; 32], PriceSchedule::FIXTURE);
     let mut stage =
@@ -99,8 +100,8 @@ fn shared_postings_survive_copy_interruptions_and_reopen() {
     for ordinal in 1..=2 {
         let namespace = add_namespace(&mut branch, OWNER, &format!("copy{ordinal}"));
         for i in 0..32u8 {
-            // Both existence and value terms share the same tree, and the
-            // second namespace has identical posting directories.
+            // Existence and value terms have equal directories, and so does
+            // the second namespace: equal trees, each stored on its own.
             let cells = ["first", "second"]
                 .into_iter()
                 .map(|cell| (name(cell), attr(Value::U64(7))))
@@ -124,6 +125,7 @@ fn shared_postings_survive_copy_interruptions_and_reopen() {
             options.clone(),
             identity.clone(),
             packet.clone(),
+            2,
         )
     };
     let complete = counting();

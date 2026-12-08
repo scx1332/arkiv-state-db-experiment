@@ -19,10 +19,13 @@ for line in open(f"{d}/stats.log"):
         C[int(f[1])] = [int(x) for x in f[2:]]
     elif f[0] == "T":
         T.setdefault(int(f[1]), []).append((f[2], int(f[3]), int(f[4]), int(f[5])))
-# C fields (after commit): 0 file,1 writes,2 wbytes,3 syncs,4 records,5 removed,
-# 6 cat obj,7 cat bytes,8 host obj,9 host bytes,10 ns obj,11 ns bytes,
-# 12 staged unique,13 repeated,14 reads,15 read bytes,16 born,17 died,18 deleted,
-# 19 deleted bytes,20 resurrected,21 stored objects,22 stored bytes,23 shared
+# C fields (after commit; golem-api's stats_log): 0 file,1 writes,2 wbytes,
+# 3 syncs,4 records,5 removed,6 cat obj,7 cat bytes,8 host obj,9 host bytes,
+# 10 ns obj,11 ns bytes,12 staged (this commit),13 repeated (this commit),
+# 14 reads,15 read bytes,16 born,17 died,18 deleted,19 deleted bytes,
+# 20 dead objects now,21 stored objects now,22 stored bytes now,23 dead lists
+# now,24 repeated bytes (this commit),25 walked replaced (this commit),
+# 26 walked released (this commit),27 release entries now.
 dev = []
 if os.path.exists(f"{d}/device.log"):
     for line in open(f"{d}/device.log"):
@@ -70,9 +73,14 @@ for name, a, b in phases:
             rep = sum(C[i][13] for i in range(a, b + 1) if i in C)
             if len(c1) > 24:
                 res["repeated_bytes"] = sum(C[i][24] for i in range(a, b + 1) if i in C) / n
+            if len(c1) > 27:
+                res["walked_replaced"] = sum(C[i][25] for i in range(a, b + 1) if i in C) / n
+                res["walked_released"] = sum(C[i][26] for i in range(a, b + 1) if i in C) / n
+                res["release_entries_end"] = c1[27]
             res.update(staged=staged / n, repeated=rep / n, reads=dlt[14] / n, read_bytes=dlt[15] / n,
                        born=dlt[16] / n, died=dlt[17] / n, deleted=dlt[18] / n, deleted_bytes=dlt[19] / n,
-                       resurrected=dlt[20] / n, stored_objects_end=c1[21], stored_bytes_end=c1[22], shared_end=c1[23])
+                       dead_objects_end=c1[20], stored_objects_end=c1[21], stored_bytes_end=c1[22],
+                       dead_lists_end=c1[23])
         res["file_bytes_end"] = c1[0]
     out[name] = res
 # device: map commit numbers to wall time using elapsed_ms and the end of the run

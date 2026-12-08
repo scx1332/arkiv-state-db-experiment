@@ -20,17 +20,29 @@
 //!   rest, so earlier handles stay valid and cheap. A bucket over the weight
 //!   splits; a branch at or under it merges its children into one bucket.
 //! - **Stored and in-memory nodes.** A link is [`Link::Empty`],
-//!   [`Link::Mem`] (a node in memory) or [`Link::Stored`] (the id of a
-//!   committed node). Handles and nodes hold no store; operations take a
-//!   [`NodeLoader`] by reference, load stored nodes and value objects on
-//!   demand, verify `keccak256(bytes) == id`, and are fallible: a failed
-//!   read is an error, never an absent key. [`MerkleMap::from_root`] opens a
-//!   committed map without reading anything.
-//! - **Staging.** [`MerkleMap::stage`] emits the objects to commit: the
-//!   root (stored by hash even when shorter than 32 bytes), every other
-//!   new node of at least 32 bytes and every new value object, stopping at
-//!   stored and already committed nodes, deduplicated per sink. Nested maps
-//!   inside values are staged through [`TrieValue::stage_nested`] or
+//!   [`Link::Mem`] (a node in memory) or [`Link::Stored`] (a committed
+//!   node's [`StoredRef`]: its id and its [`Locator`], where the store keeps
+//!   it). Handles and nodes hold no store; operations take a [`NodeLoader`]
+//!   by reference, load stored nodes and value objects by locator on
+//!   demand, verify `keccak256(canonical) == id` for the id the parent
+//!   names, and are fallible: a failed read is an error, never an absent
+//!   key. [`MerkleMap::from_stored`] opens a committed map without reading
+//!   anything; [`MerkleMap::from_root`] is a handle known by its root hash
+//!   alone (a nested map named in a value's canonical bytes), which cannot
+//!   be read until it gets a locator.
+//! - **Stored form.** An object is stored as its canonical encoding (what
+//!   the hashes, the root and the proofs are made of) followed by the
+//!   locators of everything it references by hash, in the order the
+//!   encoding names them; values that hold nested maps say how many roots
+//!   they name ([`TrieValue::nested_count`]) and take their locators
+//!   ([`TrieValue::locate`]); see [`NodeBox::decode_stored`].
+//! - **Staging.** [`MerkleMap::stage`] emits the objects to commit, children
+//!   before parents, each with the locator the sink hands out: the root
+//!   (stored by hash even when shorter than 32 bytes), every other new node
+//!   of at least 32 bytes and every new value object, stopping at stored
+//!   and already committed nodes, which the sink is told are kept. Nothing
+//!   is shared: an object is emitted once per reference. Nested maps inside
+//!   values are staged through [`TrieValue::stage_nested`] or
 //!   [`MerkleMap::stage_with`]. For bounded durable preparation,
 //!   [`MerkleMap::preflight_with`] checks new objects before encoding/hashing,
 //!   then [`MerkleMap::try_stage_with`] stops on sink or traversal failures.
@@ -52,9 +64,10 @@
 //!   keys with variable-length parts.
 //!
 //! What this crate does not do: it has no durable store (the
-//! [`MemoryNodeStore`] is a test double), assigns no object spaces, keeps
-//! no cache, and meters nothing. The engine supplies those. See
-//! `docs/state-trie.md` for the design and its evidence.
+//! [`MemoryNodeStore`] is a test double), assigns no object spaces or
+//! locators beyond its test sink, keeps no cache, collects nothing, and
+//! meters nothing. The engine supplies those. See `docs/state-trie.md` for
+//! the design and its evidence.
 //!
 //! ```
 //! use arkiv_db_trie::{EMPTY_ROOT_HASH, MemoryNodeStore, MerkleMap, Probe, Staged, walk};
@@ -68,9 +81,9 @@
 //!
 //! // Commit the new nodes and reopen the map from its root alone.
 //! let mut staged = Staged::new();
-//! map.stage(&mut staged);
+//! let root = map.stage(&mut staged);
 //! store.commit(&staged);
-//! let reopened: MerkleMap<[u8; 4], Vec<u8>> = MerkleMap::from_root(map.root_hash(), 2)?;
+//! let reopened = map.to_stored(root);
 //! assert_eq!(reopened.get(b"key2", &store, &mut probe)?, Some(b"two".to_vec()));
 //!
 //! // Prove the entry and verify the proof against the root alone.
@@ -106,8 +119,9 @@ pub use interval::{
 pub use loader::{MemoryNodeStore, MemoryOnly, NodeLoader};
 pub use map::{MerkleMap, Probe};
 pub use node::{
-    BUCKET_WEIGHT, INLINE_VALUE_MAX, Link, NodeBox, NodeKind, ObjectId, ObjectKind,
-    decode_stored_value, decode_verified_value, max_node_len, object_references,
+    BUCKET_WEIGHT, INLINE_VALUE_MAX, LOCATOR_LEN, Link, Locator, NodeBox, NodeKind, ObjectId,
+    ObjectKind, Reference, StoredRef, UNLOCATED, decode_stored_value, encode_stored, max_node_len,
+    split_stored, stored_locators,
 };
 pub use proof::{
     BucketEntry, EntryValue, PathChild, PathNode, PathSource, PathTerminal, ProofError, ProofIter,
@@ -115,4 +129,6 @@ pub use proof::{
 };
 pub use range::{Range, RevRange};
 pub use sorted::{SortedTrieBuilder, SortedTrieError};
-pub use stage::{NestedStageVisitor, ObjectSink, StageBudget, StageError, Staged, TryObjectSink};
+pub use stage::{
+    NestedStageVisitor, ObjectSink, StageBudget, StageError, Staged, StagedObject, TryObjectSink,
+};

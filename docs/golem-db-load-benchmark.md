@@ -174,6 +174,11 @@ page writes (14.8 MiB) with collection off, 8,934 (36.0 MiB) with it on.
   deleted from another random leaf, and its bookkeeping rows (`gc_dead`,
   `gc_queue`, both keyed by the same hash) are written and deleted too.
   With collection on a 400-byte object costs 6.5 page writes at 4 GiB.
+  (Store format 2. Since format 3 objects are keyed by write-order
+  locators, appended at the right edge of the table, and collected by one
+  dead list per commit: [write order
+  proposal](proposals/2026-12-08-state-store-write-order.md) and
+  [measurements](state-write-volume.md#store-format-3-measured).)
 - **It grows with the table**, because fewer branch pages are shared
   between the inserts of one commit. This is why our commit time rises with
   the file while golem-db's stays flat: golem-db keeps record cells and

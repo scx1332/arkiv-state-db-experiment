@@ -4,9 +4,12 @@ use crate::common::BenchDir;
 use crate::engine_support::*;
 use arkiv_db::durable::DurableEngine;
 use arkiv_db_redb::RedbStore;
-use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, DatabaseId, Head, Health, ObjectId, ObjectReader, SpaceId,
-    StorageError, StoreStats, Table, VersionedStore,
+use arkiv_db_storage::{
+    collect::{CollectReport, CollectorState},
+    versioned::{
+        CommitBatch, CommitOutcome, DatabaseId, Head, Health, Locator, ObjectReader, SpaceId,
+        StorageError, StoreDump, StoreStats, Table, VersionedStore,
+    },
 };
 use std::{
     io::{BufRead, BufReader, Write},
@@ -34,16 +37,16 @@ struct BoundaryStore {
     pause_after_commit: AtomicBool,
 }
 impl ObjectReader for BoundaryStore {
-    fn read_object(&self, s: SpaceId, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
-        self.inner.read_object(s, id)
+    fn read_object(&self, s: SpaceId, at: Locator) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.read_object(s, at)
     }
     fn read_object_bounded(
         &self,
         s: SpaceId,
-        id: &ObjectId,
+        at: Locator,
         cap: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        self.inner.read_object_bounded(s, id, cap)
+        self.inner.read_object_bounded(s, at, cap)
     }
 }
 impl VersionedStore for BoundaryStore {
@@ -79,6 +82,21 @@ impl VersionedStore for BoundaryStore {
     }
     fn stats(&self) -> StoreStats {
         self.inner.stats()
+    }
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        self.inner.next_locator()
+    }
+    fn collector(&self) -> Result<CollectorState, StorageError> {
+        self.inner.collector()
+    }
+    fn collect_report(&self) -> Option<CollectReport> {
+        self.inner.collect_report()
+    }
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        self.inner.release_entries(limit)
+    }
+    fn dump(&self) -> Result<StoreDump, StorageError> {
+        self.inner.dump()
     }
 }
 

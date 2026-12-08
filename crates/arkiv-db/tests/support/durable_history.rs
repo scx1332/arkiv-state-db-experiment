@@ -301,7 +301,7 @@ pub fn run_seeded_history(
             "committed head must be stored roots"
         );
         if height % 11 == 0 {
-            assert_eq!(durable.stats().last_preparation.unique_objects, 0);
+            assert_eq!(durable.stats().last_preparation.objects, 0);
         }
     }
     drop(durable);
@@ -320,7 +320,9 @@ pub fn run_seeded_history(
         .unwrap();
         let delta = store.stats().since(&before);
         assert_eq!(delta.object_reads(), 0);
-        assert!(delta.record_reads <= 9);
+        // Profile, genesis, head and manifests, index entries, floors,
+        // the collection record and the head's root locators.
+        assert!(delta.record_reads <= 11, "{}", delta.record_reads);
         for h in [1, 2, 11, 30, 48, 65] {
             let id = SnapshotId::from_sequence(h);
             let before = store.stats();

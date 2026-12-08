@@ -14,9 +14,12 @@ mod signed_support;
 
 use arkiv_db::{CellName, Interrupt, Value as DbValue, durable::Options};
 use arkiv_db_memory::MemoryVersionedStore;
-use arkiv_db_storage::versioned::{
-    CommitBatch, CommitOutcome, DatabaseId, Head, Health, ObjectId, ObjectReader, SpaceId,
-    StorageError, StoreStats, Table, VersionedStore,
+use arkiv_db_storage::{
+    collect::{CollectReport, CollectorState},
+    versioned::{
+        CommitBatch, CommitOutcome, DatabaseId, Head, Health, Locator, ObjectReader, SpaceId,
+        StorageError, StoreDump, StoreStats, Table, VersionedStore,
+    },
 };
 use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
@@ -88,19 +91,19 @@ impl SlowStore {
 }
 
 impl ObjectReader for SlowStore {
-    fn read_object(&self, space: SpaceId, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
+    fn read_object(&self, space: SpaceId, at: Locator) -> Result<Option<Vec<u8>>, StorageError> {
         self.slow(space);
-        self.inner.read_object(space, id)
+        self.inner.read_object(space, at)
     }
 
     fn read_object_bounded(
         &self,
         space: SpaceId,
-        id: &ObjectId,
+        at: Locator,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         self.slow(space);
-        self.inner.read_object_bounded(space, id, max_bytes)
+        self.inner.read_object_bounded(space, at, max_bytes)
     }
 }
 
@@ -130,8 +133,16 @@ impl VersionedStore for SlowStore {
         self.inner.commit(batch)
     }
 
-    fn stage_objects(&self, objects: &[(SpaceId, ObjectId, Vec<u8>)]) -> CommitOutcome {
-        self.inner.stage_objects(objects)
+    fn next_locator(&self) -> Result<Locator, StorageError> {
+        self.inner.next_locator()
+    }
+
+    fn stage_objects(
+        &self,
+        first: Locator,
+        objects: &[(SpaceId, Locator, Vec<u8>)],
+    ) -> CommitOutcome {
+        self.inner.stage_objects(first, objects)
     }
 
     fn health(&self) -> Health {
@@ -144,6 +155,22 @@ impl VersionedStore for SlowStore {
 
     fn stats(&self) -> StoreStats {
         self.inner.stats()
+    }
+
+    fn collector(&self) -> Result<CollectorState, StorageError> {
+        self.inner.collector()
+    }
+
+    fn collect_report(&self) -> Option<CollectReport> {
+        self.inner.collect_report()
+    }
+
+    fn release_entries(&self, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
+        self.inner.release_entries(limit)
+    }
+
+    fn dump(&self) -> Result<StoreDump, StorageError> {
+        self.inner.dump()
     }
 }
 

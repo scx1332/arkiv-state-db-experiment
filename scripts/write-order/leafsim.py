@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """leafsim.py TRACE PHASES [DEFER]
 
-A model of a B-tree keyed by sequence number in write order (the write-order
-prototype's object tables), replayed on its object lifetimes
-(ARKIV_STATE_WRITE_ORDER_TRACE). Leaves are filled in write order up to 4 KiB
+A model of a B-tree keyed by locator in write order (store format 3's object
+tables), replayed on a run's object lifetimes
+(ARKIV_STATE_OBJECT_TRACE, run.sh TRACE=1). Leaves are filled in write order up to 4 KiB
 (an entry costs its stored bytes plus 24 bytes of key and offsets; an entry over a
 page gets a leaf of its own of the next power of two). Per commit it counts the
 leaf pages written: the leaves new objects went to, and every leaf that lost an

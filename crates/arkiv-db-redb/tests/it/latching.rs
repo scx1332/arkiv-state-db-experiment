@@ -34,7 +34,7 @@ use std::{
     time::Duration,
 };
 
-use crate::common::{BenchDir, assert_applied, block, commit, crash_store};
+use crate::common::{BenchDir, assert_applied, block, block_after, commit, crash_store};
 use arkiv_db_redb::{
     RedbConfig, RedbStore,
     testing::{CrashDisk, CrashMode, DiskOp},
@@ -62,20 +62,20 @@ fn a_read_error_latches_every_call_until_recover() {
     let (space, id, _) = genesis.objects[0].clone();
 
     disk.fail(DiskOp::Read, 0, io::ErrorKind::Other);
-    let error = store.read_object(space, &id).unwrap_err();
+    let error = store.read_object(space, id).unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Io);
     assert_eq!(store.health(), Health::Failed(error.clone()));
     // The device works again, but the handle stays failed.
-    assert_eq!(store.read_object(space, &id).unwrap_err(), error);
+    assert_eq!(store.read_object(space, id).unwrap_err(), error);
     assert_eq!(
         store
-            .read_object(SpaceId::Catalog, &genesis.objects[10].1)
+            .read_object(SpaceId::Catalog, genesis.objects[10].1)
             .unwrap_err(),
         error
     );
     assert_eq!(
         store
-            .read_object(SpaceId::Namespace(9), &[0; 32])
+            .read_object(SpaceId::Namespace(9), 1_000_000)
             .unwrap_err(),
         error
     );
@@ -86,12 +86,7 @@ fn a_read_error_latches_every_call_until_recover() {
             .unwrap_err(),
         error
     );
-    let next = block(
-        Some(genesis.new_head),
-        1,
-        1,
-        &[(SpaceId::Namespace(1), 1, 50)],
-    );
+    let next = block_after(&genesis, 1, 1, &[(SpaceId::Namespace(1), 1, 50)]);
     assert_eq!(store.commit(&next), CommitOutcome::NotCommitted(error));
 
     assert_eq!(store.recover().unwrap(), Some(genesis.new_head));
@@ -107,12 +102,7 @@ fn a_write_error_in_a_commit_latches_until_recover() {
     let store = crash_store(&disk, RedbConfig::default());
     let genesis = block(None, 0, 1, &[(SpaceId::Namespace(1), 10, 200)]);
     commit(&store, &genesis);
-    let next = block(
-        Some(genesis.new_head),
-        1,
-        1,
-        &[(SpaceId::Namespace(1), 10, 200)],
-    );
+    let next = block_after(&genesis, 1, 1, &[(SpaceId::Namespace(1), 10, 200)]);
     disk.fail(DiskOp::Write, 2, io::ErrorKind::Other);
     let outcome = store.commit(&next);
     let error = match outcome {
@@ -150,11 +140,11 @@ fn recover_is_retryable_while_the_device_fails() {
             error
         );
         assert_eq!(
-            store.read_object(SpaceId::Host, &[0; 32]).unwrap_err(),
+            store.read_object(SpaceId::Host, 1_000_000).unwrap_err(),
             error
         );
         assert_eq!(
-            store.commit(&block(Some(genesis.new_head), 1, 1, &[])),
+            store.commit(&block_after(&genesis, 1, 1, &[])),
             CommitOutcome::NotCommitted(error)
         );
     }
@@ -175,7 +165,7 @@ fn recover_waits_for_a_read_in_flight() {
 
     disk.hold_reads();
     std::thread::scope(|scope| {
-        let reader = scope.spawn(|| store.read_object(space, &id));
+        let reader = scope.spawn(|| store.read_object(space, id));
         assert!(disk.wait_for_held_readers(1, Duration::from_secs(10)));
         let recovering = scope.spawn(|| {
             let head = store.recover();
@@ -192,7 +182,7 @@ fn recover_waits_for_a_read_in_flight() {
         assert_eq!(recovering.join().unwrap().unwrap(), Some(genesis.new_head));
     });
     assert!(recovered.load(Ordering::SeqCst));
-    assert_eq!(store.read_object(space, &id).unwrap(), Some(bytes));
+    assert_eq!(store.read_object(space, id).unwrap(), Some(bytes));
 }
 
 #[test]
@@ -203,15 +193,18 @@ fn a_killed_handle_fails_every_call() {
     commit(&store, &genesis);
     store.probe().kill();
     let error = store
-        .read_object(SpaceId::Namespace(1), &genesis.objects[0].1)
+        .read_object(SpaceId::Namespace(1), genesis.objects[0].1)
         .unwrap_err();
     assert_eq!(error.kind, StorageErrorKind::Io);
     assert_eq!(store.head().unwrap_err(), error);
     assert!(store.recover().is_err());
 }
 
+/// The store does not know object ids: it returns what it holds under a
+/// locator, damaged or not, and damage that redb does not see does not
+/// latch it. The reader's hash check refuses such bytes (next test).
 #[test]
-fn damaged_object_bytes_are_corrupt_and_do_not_latch() {
+fn damaged_object_bytes_are_returned_as_stored_and_do_not_latch() {
     let disk = CrashDisk::new();
     let store = crash_store(&disk, uncached());
     let genesis = block(None, 0, 1, &[(SpaceId::Namespace(1), 4, 600)]);
@@ -226,21 +219,22 @@ fn damaged_object_bytes_are_corrupt_and_do_not_latch() {
     image[at + 300] ^= 0x40;
 
     let store = crash_store(&CrashDisk::from_image(image), uncached());
-    let error = store.read_object(space, &damaged).unwrap_err();
-    assert_eq!(error.kind, StorageErrorKind::Corrupt);
-    assert_eq!(
-        store.load_object(space, &damaged).unwrap_err().kind,
-        StorageErrorKind::Corrupt
-    );
+    let read = store.read_object(space, damaged).unwrap().unwrap();
+    assert_eq!(read.len(), bytes.len());
+    assert_ne!(read, bytes);
+    assert_eq!(read[300], bytes[300] ^ 0x40);
     assert_eq!(store.health(), Health::Available);
-    for (space, id, bytes) in genesis.objects.iter().filter(|(_, id, _)| *id != damaged) {
-        assert_eq!(store.read_object(*space, id).unwrap().as_ref(), Some(bytes));
+    for (space, at, bytes) in genesis.objects.iter().filter(|(_, at, _)| *at != damaged) {
+        assert_eq!(
+            store.read_object(*space, *at).unwrap().as_ref(),
+            Some(bytes)
+        );
     }
 }
 
-/// The engine no longer hashes what the redb store returns
-/// (`ObjectReader::verifies_object_hashes`): the store's check is the one
-/// that refuses damaged bytes on a decoded-node cache miss.
+/// Every load checks the hash of an object's canonical part against the id
+/// its parent names: damaged bytes are `Corrupt` on a decoded-node cache
+/// miss.
 #[test]
 fn damaged_object_bytes_are_corrupt_through_the_engine() {
     use crate::engine_support::{
@@ -268,7 +262,6 @@ fn damaged_object_bytes_are_corrupt_through_the_engine() {
     assert!(damaged > 0);
 
     let store = disk_store(&CrashDisk::from_image(image));
-    assert!(store.verifies_object_hashes());
     let engine = DurableEngine::open(store.clone(), genesis(), options(0)).unwrap();
     let head = engine.head_snapshot();
     let read = |n| head.try_get_record(ns(1), &key(n), &Projection::ALL, Budget::unlimited());
@@ -291,7 +284,7 @@ fn missing_fixed_tables_are_corrupt_not_absent() {
         let db = redb::Database::open(&path).unwrap();
         let txn = db.begin_write().unwrap();
         for table in ["objects_catalog", "objects_host"] {
-            let definition = redb::TableDefinition::<&[u8; 32], &[u8]>::new(table);
+            let definition = redb::TableDefinition::<u64, &[u8]>::new(table);
             assert!(txn.delete_table(definition).unwrap());
         }
         let manifests = redb::TableDefinition::<u64, &[u8]>::new("manifests");
@@ -300,7 +293,7 @@ fn missing_fixed_tables_are_corrupt_not_absent() {
     }
     let store = RedbStore::open(&path, uncached()).unwrap();
     for space in [SpaceId::Catalog, SpaceId::Host] {
-        let error = store.read_object(space, &[1; 32]).unwrap_err();
+        let error = store.read_object(space, 1).unwrap_err();
         assert_eq!(error.kind, StorageErrorKind::Corrupt, "{space:?}: {error}");
     }
     let error = store
@@ -309,12 +302,12 @@ fn missing_fixed_tables_are_corrupt_not_absent() {
     assert_eq!(error.kind, StorageErrorKind::Corrupt, "{error}");
     // Damage is reported where it is found; everything else still reads.
     assert_eq!(store.health(), Health::Available);
-    assert_eq!(
-        store.read_object(SpaceId::Namespace(2), &[1; 32]).unwrap(),
-        None
-    );
-    for (space, id, bytes) in &genesis.objects {
-        assert_eq!(store.read_object(*space, id).unwrap().as_ref(), Some(bytes));
+    assert_eq!(store.read_object(SpaceId::Namespace(2), 1).unwrap(), None);
+    for (space, at, bytes) in &genesis.objects {
+        assert_eq!(
+            store.read_object(*space, *at).unwrap().as_ref(),
+            Some(bytes)
+        );
     }
 }
 
@@ -340,13 +333,17 @@ fn incompatible_missing_and_foreign_files_are_refused() {
     assert!(created.last_open().initialized);
     drop(created);
 
-    // Another store format version; format 2 (garbage collection) without
-    // its GC state is damage.
-    for (format, kind) in [
-        (3u32, StorageErrorKind::Incompatible),
-        (2, StorageErrorKind::Corrupt),
+    // Earlier store formats (1: objects by hash; 2: by hash with
+    // reference counts), the write-order prototype's files and unknown
+    // formats are refused by name, with what to do; `create` refuses them
+    // too rather than overwrite them.
+    for (format, prototype, says) in [
+        (1u32, false, "store format 1"),
+        (2, false, "store format 2"),
+        (1, true, "write-order measurement prototype"),
+        (4, false, "unknown store format"),
     ] {
-        let other_format = dir.file(&format!("format{format}.redb"));
+        let other_format = dir.file(&format!("format{format}-{prototype}.redb"));
         drop(RedbStore::create(&other_format, RedbConfig::default()).unwrap());
         {
             let db = redb::Database::open(&other_format).unwrap();
@@ -357,6 +354,9 @@ fn incompatible_missing_and_foreign_files_are_refused() {
                     .unwrap();
                 meta.insert("store/format", format.to_be_bytes().as_slice())
                     .unwrap();
+                if prototype {
+                    meta.insert("store/write_order", [1u8].as_slice()).unwrap();
+                }
             }
             txn.commit().unwrap();
         }
@@ -364,7 +364,11 @@ fn incompatible_missing_and_foreign_files_are_refused() {
             RedbStore::open(&other_format, RedbConfig::default()).unwrap_err(),
             RedbStore::create(&other_format, RedbConfig::default()).unwrap_err(),
         ] {
-            assert_eq!(error.kind, kind, "{error}");
+            assert_eq!(error.kind, StorageErrorKind::Incompatible, "{error}");
+            assert!(error.detail.contains(says), "{error}");
+            if format < 4 {
+                assert!(error.detail.contains("from genesis"), "{error}");
+            }
         }
     }
 

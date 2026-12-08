@@ -606,6 +606,42 @@ day's, gave the earlier times (128 s and 130 s). The cause was not found;
 the table has the last run. Our runs between them show no such shift
 against 2026-11-30.
 
+## Under the benchmark runner
+
+golem-db's benchmarks are run by a
+[benchmark runner](https://github.com/scx1332/golem-db-bench-runner): it
+reads `crates/bench/suites.toml` from the commit it measures, builds with
+`just <build>`, runs each scenario with `just <run> <scenario> <out>
+<db_dir>` in a systemd unit under the suite's memory cap, and copies the
+result files into ClickHouse. This repository has the same two files, so the
+same runner measures our engine:
+
+- `crates/bench/suites.toml`: golem-db's load suites under their names
+  (`load-smoke`, `load-standard`, `load-large`) and `load-10k`, the standard
+  scenario cut to 10,000 commits (`conformance/golem-db/scenarios-scaled`).
+  The Criterion suites are not mirrored.
+- `Justfile`: `load_bench_build` checks out golem-db's benchmark at the
+  kit's `BENCH_REV` and builds it on `golem-api`; `load_bench` runs one
+  scenario on the arkiv engine. The kit's files go under `target/`, which
+  the runner keeps between jobs.
+- The build recipe fetches golem-db, so the runner's unit for this
+  repository needs the network (`unit_properties = []` in its config;
+  golem-db's own jobs run with `PrivateNetwork=yes`).
+- The object cache follows the rule for memory-restricted setups from the
+  unit's memory limit (8G: 256 MiB). No other switch is set: every commit
+  is durable, as in the adapter's defaults.
+- Different from golem-db's results: bytes written come from
+  `/proc/self/io` and syncs are 0, `tables.csv` has one line per file, and
+  the compiler the runner records is the checkout's default, not the one
+  golem-db's `rust-toolchain` builds the benchmark with.
+
+First run, 2026-12-08, on the build machine with a local ClickHouse: both
+engines' jobs ran and loaded (`load-smoke`, then `load-10k` on golem-db
+`a6534f7` and on this repository). In `load-10k` all 30 query rows matched
+and returned the same counts on both engines; our throughput was 408
+operations per second against golem-db's 642, and our file 4.1 GiB against
+5.2 GiB. It is one run per engine, so not a measurement to decide from.
+
 ## The longer run, as far as it went
 
 The full `arkiv.toml` (75,000 commits, the file ends at twice the memory

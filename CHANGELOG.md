@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Benchmark runner: `crates/bench/suites.toml` and a `Justfile` give
+  golem-db's load benchmark on the arkiv engine to golem-db's benchmark
+  runner, with the suites named as golem-db's and `load-10k`
+  ([load benchmark](docs/golem-db-load-benchmark.md#under-the-benchmark-runner)).
+  The conformance kit takes the benchmark from golem-db `main` (`a6534f7`,
+  `BENCH_REV`; `setup-bench` needs no argument), has `bench-build`,
+  `CONFORMANCE_WORK` for its work directory, and sizes the object cache
+  from the memory limit of the cgroup it is started in.
+
 ## 0.2.0-alpha.2 — 2026-12-03
 
 The read path. **A drop-in upgrade from 0.2.0-alpha.1**: state layout 3,

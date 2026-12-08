@@ -212,7 +212,12 @@ impl Default for ArkivOptions {
 ///
 /// `C,commit,file bytes,backend writes,backend bytes written,syncs,records
 /// written,entries removed,` then `objects written,object bytes` for the
-/// catalog, host and namespace spaces, all cumulative since the open.
+/// catalog, host and namespace spaces, all cumulative since the open; then
+/// for this commit the objects staged and those the staging walk met more
+/// than once; then, cumulative, backend reads and bytes read, and the
+/// collector's born, died, deleted, deleted bytes and resurrected objects;
+/// then its stored objects, stored bytes and shared counts now; then, for
+/// this commit, the bytes of the objects met more than once.
 /// `T,commit,table,entries,stored bytes,page bytes`.
 fn stats_log(d: &Durable) {
     use std::io::Write;
@@ -266,6 +271,25 @@ fn stats_log(d: &Durable) {
     ] {
         line.push_str(&format!(",{objects},{bytes}"));
     }
+    let engine = d.engine.stats();
+    let preparation = &engine.last_preparation;
+    let gc = engine.gc.unwrap_or_default();
+    line.push_str(&format!(
+        ",{},{},{},{},{},{},{},{},{},{},{},{}",
+        preparation.unique_objects,
+        preparation.repeated_objects,
+        backend.reads,
+        backend.read_bytes,
+        gc.born_total,
+        gc.died_total,
+        gc.deleted_total,
+        gc.deleted_bytes_total,
+        gc.resurrected_total,
+        gc.stored_objects,
+        gc.stored_bytes,
+        gc.shared,
+    ));
+    line.push_str(&format!(",{}", preparation.repeated_bytes));
     line.push('\n');
     if commit.is_multiple_of(*every)
         && let Ok(tables) = d.store.table_stats()

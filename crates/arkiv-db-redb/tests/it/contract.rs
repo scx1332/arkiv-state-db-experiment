@@ -12,7 +12,7 @@
 //! every read.
 
 use crate::common::{BenchDir, crash_store, keccak};
-use arkiv_db_redb::{RedbConfig, RedbStore, testing::CrashDisk};
+use arkiv_db_redb::{RedbConfig, RedbStore, WriteOrderMode, testing::CrashDisk};
 use arkiv_db_storage::{
     testing::{
         FaultyStore,
@@ -36,6 +36,34 @@ fn file_store() -> TestStore {
             let _keep = &dir;
             Box::new(RedbStore::open(&path, config()).expect("reopen store"))
         })),
+    }
+}
+
+/// A store of the write-order prototype (`ARKIV_STATE_WRITE_ORDER`).
+fn write_order_store(mode: WriteOrderMode) -> TestStore {
+    let dir = BenchDir::new("contract-write-order");
+    let path = dir.file("store.redb");
+    let store = RedbStore::open_write_order(&path, config(), true, Some(mode)).expect("create");
+    TestStore {
+        store: Box::new(store),
+        reopen: Some(Box::new(move || {
+            let _keep = &dir;
+            Box::new(
+                RedbStore::open_write_order(&path, config(), false, Some(mode)).expect("reopen"),
+            )
+        })),
+    }
+}
+
+struct RedbWriteOrder(WriteOrderMode);
+
+impl StoreFactory for RedbWriteOrder {
+    fn object_id(&self, bytes: &[u8]) -> ObjectId {
+        keccak(bytes)
+    }
+
+    fn create(&self) -> TestStore {
+        write_order_store(self.0)
     }
 }
 
@@ -98,4 +126,16 @@ mod redb_crash_disk {
 
 mod faulty_redb {
     arkiv_db_storage::versioned_store_contract!(@base super::WrappedRedb);
+}
+
+mod redb_write_order {
+    arkiv_db_storage::versioned_store_contract!(@base super::RedbWriteOrder(
+        arkiv_db_redb::WriteOrderMode::Sequence
+    ));
+}
+
+mod redb_dead_lists {
+    arkiv_db_storage::versioned_store_contract!(@base super::RedbWriteOrder(
+        arkiv_db_redb::WriteOrderMode::Hash
+    ));
 }

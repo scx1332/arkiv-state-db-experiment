@@ -38,6 +38,7 @@ use crate::{
     error::{Fault, latches},
     gc::{self as tables, TxnGc},
     metrics::{OperationTiming, OperationTimingSnapshot},
+    write_order::{self, Mode, Pending, SeqGc, SeqTable, SeqTxn, WriteOrder},
 };
 
 /// The version of this store's table layout, kept under `store/format`.
@@ -160,6 +161,8 @@ struct SessionTxn {
     txn: ReadTransaction,
     /// By space; `None` where the transaction has no such table.
     tables: Vec<(SpaceId, Option<ObjectTable>)>,
+    /// The same for a store in write order ([`write_order`]).
+    seq_tables: Vec<(SpaceId, Option<SeqTable>)>,
 }
 
 impl SessionTxn {
@@ -174,6 +177,23 @@ impl SessionTxn {
             }
         };
         Ok(self.tables[index].1.as_ref())
+    }
+
+    /// [`Self::table`] for a store in write order.
+    fn seq_table(&mut self, space: SpaceId) -> Result<Option<&SeqTable>, Fault> {
+        let index = match self
+            .seq_tables
+            .iter()
+            .position(|(opened, _)| *opened == space)
+        {
+            Some(index) => index,
+            None => {
+                let table = write_order::open_read(&self.txn, space)?;
+                self.seq_tables.push((space, table));
+                self.seq_tables.len() - 1
+            }
+        };
+        Ok(self.seq_tables[index].1.as_ref())
     }
 }
 
@@ -402,6 +422,8 @@ pub struct RedbStore {
     /// ([`Self::session_object`]), so that [`Self::end_sessions`] reaches
     /// them. Dead entries are pruned when a session joins.
     sessions: Mutex<Vec<Weak<Mutex<Option<SessionTxn>>>>>,
+    /// The write-order prototype ([`write_order`]), when switched on.
+    order: Option<Arc<WriteOrder>>,
 }
 
 impl Drop for RedbStore {
@@ -463,6 +485,7 @@ impl RedbStore {
             OpenMode::Create,
             config,
             file_name(path.as_ref()),
+            write_order::requested(),
         )
     }
 
@@ -474,6 +497,30 @@ impl RedbStore {
             OpenMode::Existing,
             config,
             file_name(path.as_ref()),
+            write_order::requested(),
+        )
+    }
+
+    /// [`Self::create`] and [`Self::open`] with the write-order prototype
+    /// ([`write_order`]) on or off, whatever `ARKIV_STATE_WRITE_ORDER` says:
+    /// for tests and measurements.
+    #[doc(hidden)]
+    pub fn open_write_order(
+        path: impl AsRef<Path>,
+        config: RedbConfig,
+        create: bool,
+        write_order: Option<Mode>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with(
+            path_opener(path.as_ref().to_path_buf()),
+            if create {
+                OpenMode::Create
+            } else {
+                OpenMode::Existing
+            },
+            config,
+            file_name(path.as_ref()),
+            write_order,
         )
     }
 
@@ -504,7 +551,7 @@ impl RedbStore {
             let prepared = prepare(&db)?;
             Ok((db, prepared))
         });
-        Self::open_with(opener, OpenMode::Create, config, "backend")
+        Self::open_with(opener, OpenMode::Create, config, "backend", None)
     }
 
     /// `name` is the file name read traces give the store's backend reads.
@@ -513,11 +560,16 @@ impl RedbStore {
         mode: OpenMode,
         config: RedbConfig,
         name: &str,
+        write_order: Option<Mode>,
     ) -> Result<Self, StorageError> {
         let probe = IoProbe::named(name);
         let repairs = Arc::new(AtomicU64::new(0));
         let (db, database_id, report, gc) =
-            open_database(&opener, mode, &config, &probe, &repairs)?;
+            open_database(&opener, mode, &config, &probe, &repairs, write_order)?;
+        let order = match write_order {
+            Some(mode) => Some(Arc::new(WriteOrder::load(&db, mode).map_err(|f| f.0)?)),
+            None => None,
+        };
         Ok(Self {
             opener,
             config,
@@ -542,6 +594,7 @@ impl RedbStore {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             removals: AtomicU64::new(0),
             sessions: Mutex::new(Vec::new()),
+            order,
         })
     }
 
@@ -785,7 +838,7 @@ impl RedbStore {
     fn transact(
         &self,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
     ) -> CommitOutcome {
         let _writer = lock(&self.writer);
         self.stats
@@ -797,7 +850,7 @@ impl RedbStore {
     fn transact_block(
         &self,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
     ) -> CommitOutcome {
         let _writer = lock(&self.writer);
         self.stats
@@ -892,7 +945,7 @@ impl RedbStore {
         if self.undurable.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        match self.transact_locked(|| Ok(()), |_| Ok(Written::default()), false) {
+        match self.transact_locked(|| Ok(()), |_, _| Ok(Written::default()), false) {
             Ok(_) => Ok(()),
             Err(CommitOutcome::NotCommitted(error) | CommitOutcome::Indeterminate(error)) => {
                 Err(error)
@@ -921,7 +974,7 @@ impl RedbStore {
     fn transact_locked(
         &self,
         validate: impl FnOnce() -> Result<(), StorageError>,
-        apply: impl FnOnce(&WriteTransaction) -> Result<Written, Fault>,
+        apply: impl FnOnce(&WriteTransaction, Option<&mut SeqTxn<'_, '_>>) -> Result<Written, Fault>,
         block: bool,
     ) -> Result<Written, CommitOutcome> {
         // A latched failure answers every call, even a malformed batch.
@@ -937,6 +990,7 @@ impl RedbStore {
         let durable = !block
             || self.undurable.load(Ordering::Relaxed).saturating_add(1)
                 >= self.config.durable_every;
+        let mut pending = Pending::default();
         let staged = (|| -> Result<_, Fault> {
             if !durable {
                 self.mark_shared_durability(db)?;
@@ -949,7 +1003,15 @@ impl RedbStore {
             })?;
             txn.set_two_phase_commit(self.config.two_phase_commit);
             txn.set_quick_repair(self.config.quick_repair);
-            let written = apply(&txn)?;
+            let written = match &self.order {
+                Some(order) => {
+                    let mut seq = SeqTxn::new(order, &mut pending, &txn);
+                    let written = apply(&txn, Some(&mut seq))?;
+                    seq.finish()?;
+                    written
+                }
+                None => apply(&txn, None)?,
+            };
             Ok((txn, written))
         })();
         let (txn, written) = match staged {
@@ -966,6 +1028,9 @@ impl RedbStore {
                     self.undurable.store(0, Ordering::Relaxed);
                 } else {
                     self.undurable.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(order) = &self.order {
+                    order.committed(pending);
                 }
                 Ok(written)
             }
@@ -997,12 +1062,23 @@ fn stage(
     objects: &[(SpaceId, ObjectId, Vec<u8>)],
     records: &[(Table, Vec<u8>, Vec<u8>)],
     new_head: Option<Head>,
+    seq: Option<&mut SeqTxn<'_, '_>>,
 ) -> Result<Written, Fault> {
-    stage_removing(txn, expected_head, &[], &[], objects, records, new_head)
+    stage_removing(
+        txn,
+        expected_head,
+        &[],
+        &[],
+        objects,
+        records,
+        new_head,
+        seq,
+    )
 }
 
 /// [`stage`] after removing `remove_objects` and `remove_records` (history
 /// expiry), in the same transaction.
+#[allow(clippy::too_many_arguments)]
 fn stage_removing(
     txn: &WriteTransaction,
     expected_head: Option<Head>,
@@ -1011,7 +1087,11 @@ fn stage_removing(
     objects: &[(SpaceId, ObjectId, Vec<u8>)],
     records: &[(Table, Vec<u8>, Vec<u8>)],
     new_head: Option<Head>,
+    mut seq: Option<&mut SeqTxn<'_, '_>>,
 ) -> Result<Written, Fault> {
+    if let (Some(seq), Some(head)) = (seq.as_deref_mut(), new_head) {
+        seq.set_height(head.height);
+    }
     let mut meta = txn.open_table(META)?;
     let current = match meta.get(HEAD_KEY)? {
         Some(guard) => Some(Head::decode(guard.value())?),
@@ -1027,6 +1107,12 @@ fn stage_removing(
             by_space.entry(*space).or_default().push(id);
         }
         for (space, ids) in by_space {
+            if let Some(seq) = seq.as_deref_mut() {
+                for id in ids {
+                    removed += u64::from(seq.remove(space, id)?);
+                }
+                continue;
+            }
             let name = object_table_name(space);
             let mut table = txn.open_table(object_table(&name))?;
             for id in ids {
@@ -1070,6 +1156,14 @@ fn stage_removing(
     }
     let mut written = Written::default();
     for (space, objects) in by_space {
+        if let Some(seq) = seq.as_deref_mut() {
+            for (id, bytes) in objects {
+                if let Some(len) = seq.put(space, id, bytes)? {
+                    written.objects.push((space, len));
+                }
+            }
+            continue;
+        }
         let name = object_table_name(space);
         let mut table = txn.open_table(object_table(&name))?;
         for (id, bytes) in objects {
@@ -1150,7 +1244,11 @@ fn stage_removing(
 
 /// Checks that the store holds exactly `relabel`'s head and retired records,
 /// removes them all, then stages its batch as a first commit, in `txn`.
-fn stage_relabel(txn: &WriteTransaction, relabel: &Relabel) -> Result<Written, Fault> {
+fn stage_relabel(
+    txn: &WriteTransaction,
+    relabel: &Relabel,
+    seq: Option<&mut SeqTxn<'_, '_>>,
+) -> Result<Written, Fault> {
     {
         let mut meta = txn.open_table(META)?;
         let current = match meta.get(HEAD_KEY)? {
@@ -1232,10 +1330,14 @@ fn stage_relabel(txn: &WriteTransaction, relabel: &Relabel) -> Result<Written, F
     }
     // Every table is empty of caller records and the head is gone, so the
     // replacement stages exactly like an initial commit.
-    stage_batch(txn, &relabel.batch)
+    stage_batch(txn, &relabel.batch, seq)
 }
 
-fn stage_batch(txn: &WriteTransaction, batch: &CommitBatch) -> Result<Written, Fault> {
+fn stage_batch(
+    txn: &WriteTransaction,
+    batch: &CommitBatch,
+    seq: Option<&mut SeqTxn<'_, '_>>,
+) -> Result<Written, Fault> {
     stage_removing(
         txn,
         batch.expected_head,
@@ -1244,6 +1346,7 @@ fn stage_batch(txn: &WriteTransaction, batch: &CommitBatch) -> Result<Written, F
         &batch.objects,
         &batch.records,
         Some(batch.new_head),
+        seq,
     )
 }
 
@@ -1433,6 +1536,7 @@ fn open_database(
     config: &RedbConfig,
     probe: &Arc<IoProbe>,
     repairs: &Arc<AtomicU64>,
+    write_order: Option<Mode>,
 ) -> Result<(Database, DatabaseId, OpenReport, Option<GcState>), StorageError> {
     let started = Instant::now();
     let before = probe.stats();
@@ -1443,7 +1547,7 @@ fn open_database(
     builder.set_repair_callback(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     });
-    let check = |db: &Database| prepare(db, mode, config);
+    let check = |db: &Database| prepare(db, mode, config, write_order);
     let (db, prepared) = opener(mode, &builder, probe, &check)?;
     let report = OpenReport {
         full_repair: repairs.load(Ordering::SeqCst) > repairs_before,
@@ -1457,7 +1561,12 @@ fn open_database(
 
 /// Reads and checks the store metadata, or initializes an empty database in
 /// one durable, quick-repair transaction.
-fn prepare(db: &Database, mode: OpenMode, config: &RedbConfig) -> Result<Prepared, Fault> {
+fn prepare(
+    db: &Database,
+    mode: OpenMode,
+    config: &RedbConfig,
+    write_order: Option<Mode>,
+) -> Result<Prepared, Fault> {
     {
         let read = db.begin_read()?;
         match read.open_table(META) {
@@ -1470,6 +1579,22 @@ fn prepare(db: &Database, mode: OpenMode, config: &RedbConfig) -> Result<Prepare
                     format.as_ref().map(|value| value.value()),
                     id.as_ref().map(|value| value.value()),
                 )?;
+                let mark = meta.get(write_order::MARK_KEY)?;
+                let found = mark
+                    .as_ref()
+                    .and_then(|value| Mode::from_mark(value.value()));
+                if found != write_order {
+                    return Err(Fault::new(
+                        StorageErrorKind::Incompatible,
+                        format!(
+                            "the store was made with {}={} and is opened with {} \
+                             (a measurement prototype)",
+                            write_order::ENV,
+                            found.map_or("<unset>", Mode::name),
+                            write_order.map_or("<unset>", Mode::name),
+                        ),
+                    ));
+                }
                 let gc = if collects {
                     let state = meta.get(GC_STATE_KEY)?.ok_or_else(|| {
                         Fault::new(
@@ -1510,8 +1635,13 @@ fn prepare(db: &Database, mode: OpenMode, config: &RedbConfig) -> Result<Prepare
         txn.open_table(MANIFESTS)?;
         txn.open_table(INCLUSIONS)?;
         txn.open_table(BLOCK_INDEX)?;
-        txn.open_table(object_table(&object_table_name(SpaceId::Catalog)))?;
-        txn.open_table(object_table(&object_table_name(SpaceId::Host)))?;
+        if let Some(mode) = write_order {
+            meta.insert(write_order::MARK_KEY, [mode.mark()].as_slice())?;
+        }
+        if write_order != Some(Mode::Sequence) {
+            txn.open_table(object_table(&object_table_name(SpaceId::Catalog)))?;
+            txn.open_table(object_table(&object_table_name(SpaceId::Host)))?;
+        }
     }
     txn.commit()?;
     Ok(Prepared {
@@ -1599,6 +1729,12 @@ impl ReadOnlyStore {
                 format.as_ref().map(|value| value.value()),
                 id.as_ref().map(|value| value.value()),
             )?;
+            if meta.get(write_order::MARK_KEY)?.is_some() {
+                return Err(Fault::new(
+                    StorageErrorKind::Incompatible,
+                    "a store made with the write-order prototype opens writable only",
+                ));
+            }
             drop((format, id, meta, txn));
             Ok(Self { db, database_id })
         };
@@ -1708,7 +1844,13 @@ impl RedbStore {
         );
         let found = match in_session {
             Some(found) => found,
-            None => self.with_db(|db| fresh_object(db, space, id, max_bytes)),
+            None => match self.order.as_ref().filter(|order| order.by_sequence()) {
+                Some(order) => self.with_db(|db| {
+                    trace::object_transaction();
+                    order.read_in(&db.begin_read()?, space, id, max_bytes)
+                }),
+                None => self.with_db(|db| fresh_object(db, space, id, max_bytes)),
+            },
         }?;
         if let Some(bytes) = &found
             && keccak256(bytes).0 != *id
@@ -1766,9 +1908,37 @@ impl RedbStore {
                             removals,
                             txn: db.begin_read()?,
                             tables: Vec::new(),
+                            seq_tables: Vec::new(),
                         })
                     }
                 };
+                if let Some(order) = self.order.as_ref().filter(|order| order.by_sequence()) {
+                    let Some(seq) = order.lookup(space, id) else {
+                        return Ok(None);
+                    };
+                    if let Some(table) = open.seq_table(space)?
+                        && let Some(found) = write_order::read_table(table, seq, max_bytes)?
+                    {
+                        return Ok(Some(found));
+                    }
+                    trace::object_transaction();
+                    let txn = db.begin_read()?;
+                    let table = write_order::open_read(&txn, space)?;
+                    let found = match &table {
+                        Some(table) => write_order::read_table(table, seq, max_bytes)?,
+                        None => None,
+                    };
+                    if found.is_some() {
+                        *open = SessionTxn {
+                            epoch,
+                            removals,
+                            txn,
+                            tables: Vec::new(),
+                            seq_tables: vec![(space, table)],
+                        };
+                    }
+                    return Ok(found);
+                }
                 if let Some(table) = open.table(space)?
                     && let Some(value) = table.get(id)?
                 {
@@ -1790,6 +1960,7 @@ impl RedbStore {
                         removals,
                         txn,
                         tables: vec![(space, table)],
+                        seq_tables: Vec::new(),
                     };
                 }
                 Ok::<_, Fault>(found)
@@ -1926,7 +2097,7 @@ impl VersionedStore for RedbStore {
                 true => Err(gc_write_refused("a plain commit")),
                 false => batch.validate(),
             },
-            |txn| stage_batch(txn, batch),
+            |txn, seq| stage_batch(txn, batch, seq),
         );
         if !batch.remove_objects.is_empty() {
             self.removals.fetch_add(1, Ordering::SeqCst);
@@ -1943,7 +2114,7 @@ impl VersionedStore for RedbStore {
                 true => Err(gc_write_refused("object staging")),
                 false => validate_objects(objects),
             },
-            |txn| stage(txn, None, objects, &[], None),
+            |txn, seq| stage(txn, None, objects, &[], None, seq),
         )
     }
 
@@ -1954,7 +2125,7 @@ impl VersionedStore for RedbStore {
                 true => Err(gc_write_refused("relabelling")),
                 false => relabel.validate(),
             },
-            |txn| stage_relabel(txn, relabel),
+            |txn, seq| stage_relabel(txn, relabel, seq),
         );
         if matches!(outcome, CommitOutcome::Committed) {
             timing.success();
@@ -1986,6 +2157,7 @@ impl VersionedStore for RedbStore {
             &self.config,
             &self.probe,
             &self.repairs,
+            self.order.as_ref().map(|order| order.mode()),
         )
         .and_then(|(db, id, report, gc)| {
             if id == self.database_id {
@@ -2002,6 +2174,18 @@ impl VersionedStore for RedbStore {
         });
         match reopened {
             Ok((db, report, gc)) => {
+                let gc = match &self.order {
+                    Some(order) => {
+                        if let Err(fault) = order.rebuild(&db) {
+                            self.set_failure(Some(fault.0.clone()));
+                            return Err(fault.0);
+                        }
+                        // The counts in memory survive a reopen of the file;
+                        // without them the next commit rebuilds them.
+                        gc
+                    }
+                    None => gc,
+                };
                 slot.db = Some(db);
                 slot.epoch += 1;
                 // The reopened file holds durable commits only.
@@ -2038,6 +2222,22 @@ impl VersionedStore for RedbStore {
     ) -> CommitOutcome {
         let mut timing = self.timings[3].start();
         let _writer = lock(&self.writer);
+        if let Some(order) = &self.order
+            && lock(&order.gc).is_none()
+            && lock(&self.gc).is_some_and(|state| !state.suspended)
+        {
+            // A reopened store in write order: its counts were in memory.
+            // Rebuild them from the head this commit replaces, as enabling
+            // garbage collection does; what that head does not reach dies
+            // now and is deleted once the horizon passes.
+            let quick_repair = self.config.quick_repair;
+            match self.with_db(|db| {
+                enable_in_write_order(db, order, &gc.release, graph, None, quick_repair)
+            }) {
+                Ok(state) => *lock(&self.gc) = Some(state),
+                Err(error) => return self.stats.write(Err(CommitOutcome::NotCommitted(error))),
+            }
+        }
         let invariant = std::cell::Cell::new(None::<String>);
         let planned = std::cell::Cell::new(None::<(GcState, GcReport)>);
         let collecting = std::cell::Cell::new(Duration::ZERO);
@@ -2047,7 +2247,18 @@ impl VersionedStore for RedbStore {
         };
         let mut outcome = self.transact_locked(
             validate,
-            |txn| stage_gc(txn, batch, gc, graph, &invariant, &planned, &collecting),
+            |txn, seq| {
+                stage_gc(
+                    txn,
+                    batch,
+                    gc,
+                    graph,
+                    &invariant,
+                    &planned,
+                    &collecting,
+                    seq,
+                )
+            },
             true,
         );
         if let Some(reason) = invariant.take() {
@@ -2056,8 +2267,8 @@ impl VersionedStore for RedbStore {
             eprintln!("garbage collection suspended: {reason}");
             outcome = self.transact_locked(
                 validate,
-                |txn| {
-                    let written = stage_batch(txn, batch)?;
+                |txn, seq| {
+                    let written = stage_batch(txn, batch, seq)?;
                     let mut state = tables::read_state(txn)?.ok_or_else(|| {
                         Fault::new(
                             StorageErrorKind::Incompatible,
@@ -2101,6 +2312,13 @@ impl VersionedStore for RedbStore {
         spill: Option<&Path>,
     ) -> Result<GcState, StorageError> {
         let _writer = lock(&self.writer);
+        if let Some(order) = &self.order {
+            let state = self.with_db(|db| {
+                enable_in_write_order(db, order, roots, graph, spill, self.config.quick_repair)
+            })?;
+            *lock(&self.gc) = Some(state);
+            return Ok(state);
+        }
         let state = self.with_db(|db| {
             let quick_repair = self.config.quick_repair;
             // A rebuild starts from a plain store, so an interrupted one
@@ -2169,6 +2387,22 @@ impl VersionedStore for RedbStore {
         let Some(state) = *lock(&self.gc) else {
             return Ok(None);
         };
+        if let Some(order) = &self.order {
+            return self.with_db(|db| {
+                let read = db.begin_read()?;
+                let mut objects = std::collections::BTreeMap::new();
+                order.for_each_object(&read, |space, id, bytes| {
+                    objects.insert(gc_key(space, id), bytes.to_vec());
+                    Ok(())
+                })?;
+                let tables = lock(&order.gc).clone().unwrap_or_default();
+                Ok(Some(GcDump {
+                    objects,
+                    tables,
+                    state,
+                }))
+            });
+        }
         self.with_db(|db| {
             let read = db.begin_read()?;
             let mut objects = std::collections::BTreeMap::new();
@@ -2198,6 +2432,53 @@ impl VersionedStore for RedbStore {
     }
 }
 
+/// [`VersionedStore::gc_enable`] for a store in write order: the counts
+/// are built in memory from every object; the file records the GC state.
+fn enable_in_write_order(
+    db: &Database,
+    order: &WriteOrder,
+    roots: &[(SpaceId, ObjectId)],
+    graph: &dyn ObjectGraph,
+    spill: Option<&Path>,
+    quick_repair: bool,
+) -> Result<GcState, Fault> {
+    let read = db.begin_read()?;
+    let (head, previous) = {
+        let meta = read.open_table(META)?;
+        let head = meta.get(HEAD_KEY)?;
+        let head = head.map(|value| Head::decode(value.value())).transpose()?;
+        let previous = meta.get(GC_STATE_KEY)?;
+        let previous = previous
+            .map(|value| GcState::decode(value.value()))
+            .transpose()?;
+        (head, previous)
+    };
+    let head = head.ok_or_else(|| {
+        Fault::new(
+            StorageErrorKind::Incompatible,
+            "garbage collection needs a head",
+        )
+    })?;
+    let mut seeder = Seeder::new(graph, roots, spill)?;
+    order.for_each_object(&read, |space, id, bytes| {
+        seeder
+            .object(space, id, bytes)
+            .map_err(|error| seed_fault(error).0)
+    })?;
+    drop(read);
+    let epoch = previous.map_or(1, |state| state.epoch + 1);
+    let mut gc_tables = collect::GcTables::default();
+    let state = seeder.finish(&mut gc_tables, epoch).map_err(seed_fault)?;
+    gc_tables.epochs.insert(head.height, epoch);
+    let mut txn = db.begin_write()?;
+    txn.set_durability(Durability::Immediate)?;
+    txn.set_quick_repair(quick_repair);
+    tables::write_state(&txn, &state)?;
+    txn.commit()?;
+    *lock(&order.gc) = Some(gc_tables);
+    Ok(state)
+}
+
 /// An invariant failure while seeding means the store's objects do not
 /// form the graph: damage.
 fn seed_fault(error: GcError) -> Fault {
@@ -2212,6 +2493,7 @@ fn seed_fault(error: GcError) -> Fault {
 /// Stages a garbage-collecting commit in `txn`: the head check, records and
 /// head as [`stage`] does, then the planned GC changes and the new state.
 /// An invariant failure is reported through `invariant` and aborts.
+#[allow(clippy::too_many_arguments)]
 fn stage_gc(
     txn: &WriteTransaction,
     batch: &CommitBatch,
@@ -2220,6 +2502,7 @@ fn stage_gc(
     invariant: &std::cell::Cell<Option<String>>,
     planned: &std::cell::Cell<Option<(GcState, GcReport)>>,
     collecting: &std::cell::Cell<Duration>,
+    seq: Option<&mut SeqTxn<'_, '_>>,
 ) -> Result<Written, Fault> {
     // `collecting` accumulates the time of the garbage collection work
     // only ([`RedbStore::gc_seconds`]): the spans below that a store
@@ -2234,10 +2517,11 @@ fn stage_gc(
     })?;
     spent(started.elapsed());
     if state.suspended {
-        let written = stage_batch(txn, batch)?;
+        let written = stage_batch(txn, batch, seq)?;
         planned.set(Some((state, GcReport::default())));
         return Ok(written);
     }
+    let mut seq = seq;
     let mut written = stage_removing(
         txn,
         batch.expected_head,
@@ -2246,7 +2530,13 @@ fn stage_gc(
         &[],
         &batch.records,
         Some(batch.new_head),
+        seq.as_deref_mut(),
     )?;
+    if let Some(seq) = seq {
+        return stage_gc_in_write_order(
+            txn, batch, gc, graph, invariant, planned, collecting, seq, state, written,
+        );
+    }
     let started = Instant::now();
     let mut view = TxnGc::open(txn)?;
     let plan = collect::plan(
@@ -2274,6 +2564,63 @@ fn stage_gc(
     drop(view);
     tables::write_state(txn, &plan.state)?;
     spent(started.elapsed());
+    for (space, _, bytes) in &plan.inserts {
+        written.objects.push((*space, bytes.len()));
+    }
+    planned.set(Some((plan.state, plan.report)));
+    Ok(written)
+}
+
+/// [`stage_gc`] for a store in write order ([`write_order`]): the plan is
+/// made against the counts in memory, its object changes go to the
+/// sequence tables, and its other changes are kept for after the commit.
+#[allow(clippy::too_many_arguments)]
+fn stage_gc_in_write_order(
+    txn: &WriteTransaction,
+    batch: &CommitBatch,
+    gc: &GcCommit,
+    graph: &dyn ObjectGraph,
+    invariant: &std::cell::Cell<Option<String>>,
+    planned: &std::cell::Cell<Option<(GcState, GcReport)>>,
+    collecting: &std::cell::Cell<Duration>,
+    seq: &mut SeqTxn<'_, '_>,
+    state: GcState,
+    mut written: Written,
+) -> Result<Written, Fault> {
+    let started = Instant::now();
+    let order = seq.order();
+    let guard = lock(&order.gc);
+    let tables = guard.as_ref().ok_or_else(|| {
+        Fault::new(
+            StorageErrorKind::Incompatible,
+            "write order: garbage collection was not enabled in this process",
+        )
+    })?;
+    let plan = {
+        let mut view = SeqGc::new(seq, tables, state.epoch + 1);
+        let plan = match collect::plan(
+            &mut view,
+            graph,
+            &state,
+            &batch.objects,
+            gc,
+            batch.new_head.height,
+        ) {
+            Ok(plan) => plan,
+            Err(GcError::Storage(error)) => return Err(error.into()),
+            Err(GcError::Invariant(reason)) => {
+                invariant.set(Some(reason.clone()));
+                return Err(Fault::new(StorageErrorKind::Corrupt, reason));
+            }
+        };
+        plan.apply_inserts(&mut view)?;
+        plan.apply_collection(&mut view)?;
+        plan
+    };
+    drop(guard);
+    seq.dead_lists(gc.horizon)?;
+    tables::write_state(txn, &plan.state)?;
+    collecting.set(collecting.get() + started.elapsed());
     for (space, _, bytes) in &plan.inserts {
         written.objects.push((*space, bytes.len()));
     }

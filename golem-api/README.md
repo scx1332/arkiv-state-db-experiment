@@ -91,6 +91,10 @@ Other environment variables, read when a `Database` is opened:
 - `ARKIV_STATS_LOG=<file>`: a diagnostic log of what the store wrote, one
   line per commit, and every table's size every `ARKIV_STATS_EVERY`
   commits (default 500). The columns are in `stats_log` in `src/arkiv.rs`.
+- `ARKIV_STATE_WRITE_ORDER=1` (or `dead-lists`): the store's write-order
+  prototype, read by the store itself
+  ([proposal](../docs/proposals/2026-12-08-state-store-write-order.md)). For
+  measurements only.
 
 A database created with a pruning window (`OpenConfig::with_pruning`, or
 `ARKIV_STATE_RETENTION=<N>`) collects garbage: the store deletes the state

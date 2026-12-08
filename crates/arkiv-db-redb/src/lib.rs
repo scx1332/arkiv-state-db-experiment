@@ -102,6 +102,10 @@ mod migrate;
 mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod write_order;
+
+#[doc(hidden)]
+pub use write_order::Mode as WriteOrderMode;
 
 pub use counting::{CountingBackend, IoProbe};
 pub use metrics::{

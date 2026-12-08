@@ -17,6 +17,12 @@ pub struct PreparationStats {
     pub payload_bytes: usize,
     pub batch_container_bytes: usize,
     pub dedup_entry_bytes: usize,
+    /// Objects the staging walk met again after recording them (identical
+    /// nodes in several places of the new state): what a store without
+    /// sharing would write in addition.
+    pub repeated_objects: usize,
+    /// Their bytes.
+    pub repeated_bytes: usize,
 }
 
 impl From<StageError> for DurableError {
@@ -188,6 +194,8 @@ impl TryObjectSink for Staging {
             if self.objects[*index].2 != bytes {
                 return Err(super::corrupt("conflicting bytes for staged object hash"));
             }
+            self.stats.repeated_objects += 1;
+            self.stats.repeated_bytes += bytes.len();
             return Ok(());
         }
         if self.objects.len() >= self.options.prepare_objects {

@@ -38,6 +38,16 @@ text files there that it cannot open; it exits with `IdentityMismatch`).
   records opens in 0.6 ms after a clean stop and 30 ms after a kill.
 - `--body-retention window` keeps its floors and numbers; space comes back a
   64 MiB segment at a time.
+- **A measurement prototype of state objects in write order**
+  (`ARKIV_STATE_WRITE_ORDER=1`, read when a state store is created or opened;
+  `dead-lists` changes only the collector's rows;
+  [proposal](docs/proposals/2026-12-08-state-store-write-order.md)). Off by
+  default, and nothing changes without it. On the golem-db load benchmark it
+  writes 6 to 7 times fewer pages per commit and doubles the throughput. It
+  is not a format: a file made with it is refused without it and the other
+  way round. The golem-api statistics log (`ARKIV_STATS_LOG`) has more
+  columns: the objects the staging walk met more than once and their bytes,
+  backend reads, and the collector's totals.
 - Metrics: `rogue_one_db_*{database="history"|"headers"}` describe the logs
   ([metrics](docs/metrics.md#history-and-headers)): directory sizes, store
   operations `append`, `read`, `checkpoint`, `open`, backend `write`,

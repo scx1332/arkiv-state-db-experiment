@@ -30,3 +30,4 @@ mod recovery;
 mod relabel;
 mod streaming_import;
 mod write_amplification;
+mod write_order;

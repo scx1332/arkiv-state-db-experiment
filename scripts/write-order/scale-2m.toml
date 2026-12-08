@@ -1,0 +1,58 @@
+# The scale check of docs/proposals/2026-12-08-state-store-write-order.md: arkiv-10k's
+# record shape with 1-4 KiB payloads and a 256-commit window, filled in blocks of 2,000
+# creates to 0.5, 1 and 2 million records, with 600 blocks of 17 creates measured after
+# each, and 400 mixed blocks at the end.
+name = "scale-2m"
+description = "Fill to 0.5, 1 and 2 million records in blocks of 2,000; 600 blocks of 17 creates after each; 400 mixed blocks"
+seed = 6
+
+[database]
+hash = "keccak-256"
+limits = { max_cell_name_len = 32, max_str_len = 64, max_bytes_len = 102400 }
+max_map_size_gib = 256
+pruning_window = 256
+
+[shape]
+attributes = [
+    { name = "project", type = "str", cardinality = 50, distribution = "zipf", len = 16 },     # top ~22%, rank 40 ~0.5%
+    { name = "entityType", type = "str", cardinality = 10, len = 12 },
+    { name = "id", type = "str", distribution = "unique", len = 36 },                          # UUID-sized
+    { name = "created", type = "u64", distribution = "unique" },                               # timestamp
+    { name = "status", type = "str", cardinality = 4, len = 8 },                               # 25% each
+    { name = "ref", type = "str", cardinality = 10000, distribution = "zipf", len = 64 },     # key of another entity
+    { name = "$owner", type = "str", cardinality = 10000, distribution = "zipf", len = 40 },  # wallet: top ~10%
+    { name = "$expiresAt", type = "u64", cardinality = 1000000 },                              # block number, uniform
+]
+fields = [{ name = "payload", type = "bytes", len = [
+    { min = 1024, max = 4096, weight = 100 },
+] }]
+
+[workload]
+blocks = [
+    { ops = 2000, repeat = 250 },
+    { ops = 17, repeat = 600 },
+    { ops = 2000, repeat = 250 },
+    { ops = 17, repeat = 600 },
+    { ops = 2000, repeat = 500 },
+    { ops = 17, repeat = 600 },
+    { ops = 26, repeat = 400, mix = { create = 35, patch = 30, delete = 35 } },
+]
+query_at = [3200]
+query_runs = 3
+queries = [
+    { name = "status (25%)", filter = { eq = { status = 0 } } },
+    { name = "status, limit 10", filter = { eq = { status = 0 } }, limit = 10 },
+    { name = "project top", filter = { eq = { project = 0 } } },
+    { name = "project top + status", filter = { and = [{ eq = { project = 0 } }, { eq = { status = 1 } }] } },
+    { name = "project 40 + status", filter = { and = [{ eq = { project = 40 } }, { eq = { status = 1 } }] } },
+    { name = "project random + status random", filter = { and = [{ eq = { project = "random" } }, { eq = { status = "random" } }] } },
+    { name = "project random + entityType random", filter = { and = [{ eq = { project = "random" } }, { eq = { entityType = "random" } }] } },
+    { name = "$owner top", filter = { eq = { "$owner" = 0 } } },
+    { name = "$owner random", filter = { eq = { "$owner" = "random" } } },
+    { name = "ref random", filter = { eq = { ref = "random" } } },
+    { name = "id random (one record)", filter = { eq = { id = "random" } } },
+    { name = "$expiresAt > (1%)", filter = { range = { "$expiresAt" = { gt = 990000 } } } },
+    { name = "$expiresAt > (10%)", filter = { range = { "$expiresAt" = { gt = 900000 } } } },
+    { name = "$expiresAt > (50%)", filter = { range = { "$expiresAt" = { gt = 500000 } } } },
+    { name = "project random + $expiresAt > (10%)", filter = { and = [{ eq = { project = "random" } }, { range = { "$expiresAt" = { gt = 900000 } } }] } },
+]

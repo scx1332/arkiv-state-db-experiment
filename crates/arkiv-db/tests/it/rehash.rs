@@ -669,21 +669,26 @@ fn zipf_table(cardinality: usize) -> Vec<f64> {
         .collect()
 }
 
-/// A diagnostic, not a requirement: which maps the nodes of a block of 17
-/// creates belong to, for records shaped like golem-db's `arkiv.toml` load
-/// scenario (eight indexed attributes and a payload), at growing state
-/// sizes. Run with
-/// `cargo test -p arkiv-db --release --test it rehash::the_maps -- --ignored --nocapture`.
-#[test]
-#[ignore = "diagnostic: prints the nodes per map of a load-benchmark block"]
-fn the_maps_a_load_benchmark_block_writes_to() {
-    let mut chain = Chain::new();
-    chain.block(&[write(create_namespace("alpha"))]);
-    let mut rng = Rng(6);
-    let (project, wide) = (zipf_table(50), zipf_table(10_000));
-    let mut next = 0u64;
-    let mut record = |rng: &mut Rng| {
-        next += 1;
+/// Records shaped like golem-db's `arkiv.toml` load scenario: eight
+/// indexed attributes and a payload of 1 to 3 KiB.
+struct LoadRecords {
+    project: Vec<f64>,
+    wide: Vec<f64>,
+    next: u64,
+}
+
+impl LoadRecords {
+    fn new() -> Self {
+        Self {
+            project: zipf_table(50),
+            wide: zipf_table(10_000),
+            next: 0,
+        }
+    }
+
+    fn next(&mut self, rng: &mut Rng) -> BlockStep {
+        self.next += 1;
+        let next = self.next;
         let text = |prefix: &str, rank: usize, len: usize| {
             Value::str(&format!(
                 "{prefix}{rank:0width$}",
@@ -695,18 +700,33 @@ fn the_maps_a_load_benchmark_block_writes_to() {
             1,
             &rng.bytes(32),
             vec![
-                ("project", attr(text("p", zipf(rng, &project), 16))),
+                ("project", attr(text("p", zipf(rng, &self.project), 16))),
                 ("entityType", attr(text("t", rng.below(10), 12))),
                 ("id", attr(text("i", next as usize, 36))),
                 ("created", attr(Value::U64(1_700_000_000_000 + next))),
                 ("status", attr(text("s", rng.below(4), 8))),
-                ("ref", attr(text("r", zipf(rng, &wide), 64))),
-                ("owner", attr(text("o", zipf(rng, &wide), 40))),
+                ("ref", attr(text("r", zipf(rng, &self.wide), 64))),
+                ("owner", attr(text("o", zipf(rng, &self.wide), 40))),
                 ("expiresAt", attr(Value::U64(rng.below(1_000_000) as u64))),
                 ("payload", field(Value::bytes(&payload))),
             ],
         )
-    };
+    }
+}
+
+/// A diagnostic, not a requirement: which maps the nodes of a block of 17
+/// creates belong to, for records shaped like golem-db's `arkiv.toml` load
+/// scenario (eight indexed attributes and a payload), at growing state
+/// sizes. Run with
+/// `cargo test -p arkiv-db --release --test it rehash::the_maps -- --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic: prints the nodes per map of a load-benchmark block"]
+fn the_maps_a_load_benchmark_block_writes_to() {
+    let mut chain = Chain::new();
+    chain.block(&[write(create_namespace("alpha"))]);
+    let mut rng = Rng(6);
+    let mut load = LoadRecords::new();
+    let mut record = |rng: &mut Rng| load.next(rng);
     let mut records = 0u64;
     for target in [1_000u64, 10_000, 50_000, 136_000, 170_000] {
         while records < target {
@@ -755,6 +775,199 @@ fn the_maps_a_load_benchmark_block_writes_to() {
             total as f64 / BLOCKS as f64,
             bytes as f64 / BLOCKS as f64 / 1024.0,
             per_map.join("; ")
+        );
+    }
+}
+
+/// The RLP items of a list's payload: (is a list, the item's payload).
+fn rlp_items(mut payload: &[u8]) -> Vec<(bool, &[u8])> {
+    let mut out = Vec::new();
+    while let Some(&first) = payload.first() {
+        let (header, len) = match first {
+            0x00..=0x7f => (0, 1),
+            0x80..=0xb7 => (1, usize::from(first - 0x80)),
+            0xc0..=0xf7 => (1, usize::from(first - 0xc0)),
+            _ => {
+                let width = usize::from(if first >= 0xf8 {
+                    first - 0xf7
+                } else {
+                    first - 0xb7
+                });
+                let len = payload[1..1 + width]
+                    .iter()
+                    .fold(0usize, |len, byte| len * 256 + usize::from(*byte));
+                (1 + width, len)
+            }
+        };
+        out.push((first >= 0xc0, &payload[header..header + len]));
+        payload = &payload[header + len..];
+    }
+    out
+}
+
+/// What kind of object `bytes` is, and the nodes it references by hash
+/// (a branch's slots, an extension's child): not value objects or nested
+/// maps, which are objects of their own whatever the store's unit is.
+fn node_children(bytes: &[u8]) -> (&'static str, Vec<[u8; 32]>) {
+    if bytes[0] < 0xc0 {
+        return ("value", Vec::new());
+    }
+    let (_, payload) = rlp_items(bytes)[0];
+    let items = rlp_items(payload);
+    let hashes = |items: &[(bool, &[u8])]| {
+        items
+            .iter()
+            .filter(|(list, item)| !*list && item.len() == 32)
+            .map(|(_, item)| <[u8; 32]>::try_from(*item).unwrap())
+            .collect()
+    };
+    match items.len() {
+        17 => ("branch", hashes(&items[..16])),
+        2 if !items[1].0 => ("extension", hashes(&items[1..])),
+        _ => ("bucket", Vec::new()),
+    }
+}
+
+/// A diagnostic, not a requirement: what a store whose unit is two levels
+/// of the tree (a node and the nodes it references by hash, stored as one
+/// object under the upper node's id) would write for the blocks of
+/// [`the_maps_a_load_benchmark_block_writes_to`]. The tree, the roots and
+/// the proofs are the same; a changed node rewrites its whole group, so
+/// the group's unchanged members are copied. Value objects stay objects of
+/// their own. Run with
+/// `cargo test -p arkiv-db --release --test it rehash::two_levels -- --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic: prints what storing two tree levels as one object writes"]
+fn two_levels_per_stored_object() {
+    use std::collections::{HashMap, HashSet};
+    let mut chain = Chain::new();
+    chain.block(&[write(create_namespace("alpha"))]);
+    let mut rng = Rng(6);
+    let mut load = LoadRecords::new();
+    let mut sizes: HashMap<[u8; 32], usize> = HashMap::new();
+    let remember = |sizes: &mut HashMap<[u8; 32], usize>, objects: &[arkiv_db::StagedObject]| {
+        for object in objects {
+            if object.bytes[0] >= 0xc0 {
+                sizes.insert(object.id, object.bytes.len());
+            }
+        }
+    };
+    let mut records = 0u64;
+    for target in [10_000u64, 136_000, 340_000] {
+        while records < target {
+            let batch = (target - records).min(2_000);
+            let steps: Vec<BlockStep> = (0..batch).map(|_| load.next(&mut rng)).collect();
+            let mut branch = begin(&chain.engine, None);
+            for step in &steps {
+                let BlockStep::Write(actor, op) = step else {
+                    unreachable!()
+                };
+                branch
+                    .execute(*actor, op.clone(), Budget::unlimited())
+                    .unwrap();
+            }
+            let sealed = branch.seal();
+            remember(&mut sizes, &sealed.staged_objects());
+            chain.commit(&sealed);
+            records += batch;
+        }
+        const BLOCKS: usize = 20;
+        let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        let (mut objects, mut bytes) = (0usize, 0usize);
+        let (mut grouped, mut grouped_bytes, mut copied) = (0usize, 0usize, 0usize);
+        let mut depths: BTreeMap<usize, usize> = BTreeMap::new();
+        for _ in 0..BLOCKS {
+            let mut branch = begin(&chain.engine, None);
+            for _ in 0..17 {
+                let BlockStep::Write(actor, op) = load.next(&mut rng) else {
+                    unreachable!()
+                };
+                branch.execute(actor, op, Budget::unlimited()).unwrap();
+            }
+            let sealed = branch.seal();
+            let staged = sealed.staged_objects();
+            remember(&mut sizes, &staged);
+            let new: HashSet<[u8; 32]> = staged.iter().map(|object| object.id).collect();
+            let mut children: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+            let mut below_new: HashSet<[u8; 32]> = HashSet::new();
+            for object in &staged {
+                let (kind, refs) = node_children(&object.bytes);
+                let entry = kinds.entry(kind).or_default();
+                entry.0 += 1;
+                entry.1 += object.bytes.len();
+                objects += 1;
+                bytes += object.bytes.len();
+                below_new.extend(refs.iter().filter(|id| new.contains(*id)).copied());
+                children.insert(object.id, refs);
+            }
+            // Depth below the highest new node of each map (path copying:
+            // a new node's parent in its map is new, up to the map's root).
+            let mut depth: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut stack: Vec<([u8; 32], usize)> = staged
+                .iter()
+                .filter(|object| object.bytes[0] >= 0xc0 && !below_new.contains(&object.id))
+                .map(|object| (object.id, 0))
+                .collect();
+            while let Some((id, d)) = stack.pop() {
+                if depth.insert(id, d).is_some() {
+                    continue;
+                }
+                for child in &children[&id] {
+                    if new.contains(child) {
+                        stack.push((*child, d + 1));
+                    }
+                }
+            }
+            for object in &staged {
+                let id = object.id;
+                let Some(&d) = depth.get(&id) else {
+                    // A value object: an object of its own either way.
+                    grouped += 1;
+                    grouped_bytes += object.bytes.len();
+                    continue;
+                };
+                *depths.entry(d).or_default() += 1;
+                if d % 2 == 1 {
+                    continue; // stored inside its parent's group
+                }
+                grouped += 1;
+                grouped_bytes += object.bytes.len();
+                for child in &children[&id] {
+                    let len = sizes[child];
+                    grouped_bytes += len;
+                    if !new.contains(child) {
+                        copied += len;
+                    }
+                }
+            }
+            chain.commit(&sealed);
+            records += 17;
+        }
+        let per = |n: usize| n as f64 / BLOCKS as f64;
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(kind, (count, size))| {
+                format!(
+                    "{kind} {:.1} ({:.0} B each)",
+                    per(*count),
+                    *size as f64 / *count as f64
+                )
+            })
+            .collect();
+        println!(
+            "at {target} records, per block of 17 creates: today {:.1} objects, {:.1} KiB \
+             ({}); new nodes by depth {:?}; two levels per object: {:.1} objects, {:.1} KiB, \
+             of it {:.1} KiB copied unchanged members",
+            per(objects),
+            per(bytes) / 1024.0,
+            kinds.join(", "),
+            depths
+                .iter()
+                .map(|(d, n)| (*d, per(*n)))
+                .collect::<Vec<_>>(),
+            per(grouped),
+            per(grouped_bytes) / 1024.0,
+            per(copied) / 1024.0,
         );
     }
 }

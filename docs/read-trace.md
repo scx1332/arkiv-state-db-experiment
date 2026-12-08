@@ -124,7 +124,7 @@ of an event).
 | `maps` | One object per map the read loaded from, by name: `catalog`, `host`, `records`, `keys`, `rows`, `terms`, `postings`. Maps the read never touched are absent. |
 | `store` | Reads answered by the redb stores: `objectReads`, `objectBytes`, `objectUs` (trie nodes and value objects), `recordReads`, `recordBytes`, `recordUs` (manifests, block index, blocks, metadata), and `objectTransactions`, the redb read transactions the object reads began (see below). Each record read is its own redb read transaction. An absent object or record counts with 0 bytes; a failed read is not counted (its transaction is). |
 | `backend` | Calls to the file below redb's page cache: `reads`, `bytes`, `us`, and `writes`, `writeBytes`, `writeUs` (a read can write: redb writes out pages a non-durable commit left in its buffer when a page-cache miss needs their room). |
-| `files` | The files of `io`, by name (`node.redb`, `history.redb`), in order of first read. |
+| `files` | The files of `io`, by name (`node.redb`), in order of first read. The history (`history/`) is not a redb store and is not traced. |
 | `events` | The first N object reads, in order: `[map, kind, id, bytes, backendReads, us]`. `kind` is `branch`, `extension` or `bucket` (a trie node), `value` (a value object: a value too large to sit in its node) or `raw` (bytes read past the cache, see below). `id` is the first 8 bytes of the object id in hex, `bytes` its encoded size, `backendReads` the file reads made while it was loaded, `us` the whole load. |
 | `io` | The first N file reads, in order: `[offset, length, file]`, `file` an index into `files`. |
 | `eventsDropped`, `ioDropped` | Object reads and file reads beyond N. |

@@ -367,7 +367,7 @@ mod tests {
         .unwrap();
         let certificate = SignedHeader::sign(&genesis, genesis.header(), &signer).unwrap();
         let history =
-            History::create(Arc::new(MemoryVersionedStore::new()), genesis.hash()).unwrap();
+            History::create(crate::signed::appendlog::MemoryMedia::new(), genesis.hash()).unwrap();
         let host = Host::create(
             Arc::new(MemoryVersionedStore::new()),
             Options::default(),

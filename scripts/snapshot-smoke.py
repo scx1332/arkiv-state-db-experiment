@@ -186,8 +186,11 @@ def main():
             assert installed["head"] == {"height": str(at), "hash": snapshot["headerHash"],
                                          "stateRoot": snapshot["stateRoot"]}, installed
             assert installed["peer"]["role"] == "full" and installed["verifiedState"] is True, installed
+            # The bodies are in history/; history.redb is the text file that
+            # keeps 0.2.0-alpha.2 from starting on the directory.
             assert sorted(p.name for p in (directory / "g").iterdir()) == [
-                "certificate.bin", "genesis.bin", "history.redb", "node.redb", "trust.json"]
+                "certificate.bin", "genesis.bin", "history", "history.redb", "node.redb", "trust.json"]
+            assert (directory / "g/history.redb").read_bytes().startswith(b"arkiv: ")
             behind = height(url["f"]) - at
             assert behind > WINDOW, behind
             catching = time.monotonic()

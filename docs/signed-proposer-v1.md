@@ -23,9 +23,11 @@ provide consensus, finality, fair ordering or availability.
   chainspec and storage dependencies. Native operations would need fake
   Ethereum fields, and the budget, payload and state checks would still be
   ours. The pool here is small and has explicit limits (see below).
-- **Transaction bodies live in a separate `history.redb`.** `node.redb` keeps
-  engine state, headers, sanitized metadata and body references, so engine
-  state and retained history are stored, backed up and bounded separately.
+- **Transaction bodies live in a separate history (`history/`).** `node.redb`
+  keeps engine state, headers, sanitized metadata and body references, so
+  engine state and retained history are stored, backed up and bounded
+  separately. The history is an append-only log, not a database
+  ([proposal](proposals/2026-12-08-append-only-history.md)).
 - **The transaction nonce has its own host key**, `arkiv/txnon/ || actor`,
   distinct from the create nonce `arkiv/nonce/ || actor`. An included
   transaction consumes a transaction nonce even when it rolls back; the create
@@ -338,28 +340,49 @@ transaction does not hold is read in a new one. See
 `crates/arkiv-node/src/signed/reads.rs` and the
 [redb experiment](redb-experiment.md#read-sessions).
 
-`history.redb` stores framed content-addressed bodies under raw Keccak IDs,
-with its own profile, identity and storage sequence. `node.redb` stores engine
-snapshots plus a bounded signed header/feed/body-reference envelope and typed
-inclusion metadata, without transaction operations or transaction signatures.
-Engine entity values and historical engine snapshots still retain payloads as
-materialized state. Light nodes store certificates in `headers.redb` only.
+The history (`history/` in the run directory) is an append-only log of
+records in segment files of at most 64 MiB, each record framed with its
+length, sequence number and a CRC32C, with a height index persisted beside
+it ([design](proposals/2026-12-08-append-only-history.md)). A block's
+record holds its height, its body reference (the raw Keccak of the framed
+body, which `node.redb` names) and the body, whose first bytes are the
+block's certificate; the first authenticated certificate seen at a height
+without a block is a record of its own. The segment headers carry the
+profile and the genesis hash. `node.redb` stores engine snapshots plus a
+bounded signed header/feed/body-reference envelope and typed inclusion
+metadata, without transaction operations or transaction signatures. Engine
+entity values and historical engine snapshots still retain payloads as
+materialized state. Light nodes store certificates in `headers/` only, the
+same kind of log: one record per poll with the headers it accepts, the
+certificates it saw first, its head and the highest height observed.
+
+Run directories of 0.2.0-alpha.2 and earlier kept these in `history.redb`
+and `headers.redb` (redb databases). They are not converted: a node refuses
+such a directory and names the file, and is started on an empty run
+directory or installed from a snapshot. In a run directory of this version
+`history.redb` and `headers.redb` are short text files, which make
+0.2.0-alpha.2 refuse the directory instead of creating an empty store in it.
 
 Publication prepares the engine candidate, durably acknowledges the exact body
-in history, then commits the engine reference/state/inclusions atomically.
+in history (written and `fdatasync`ed: one sync per block), then commits the
+engine reference/state/inclusions atomically.
 Only acknowledged engine commit advances the visible head and removes pool
 entries. Definite and indeterminate failures retain the exact candidate and
 fence new production. Private `retry` attempts only that candidate; merely
 observing records after a failed sync does not establish durability. Reopen
 uses each store's recovery contract and validates the referenced head body.
+A history reopened after a crash reads its records after the last
+checkpoint, cuts a torn tail and refuses damage before the tail.
 
-A crash before engine publication can leave an orphan history object. It is
-never treated as inclusion and cannot block another body at the same height.
+A crash before engine publication can leave an orphan body. It is never
+treated as inclusion and cannot block another body at the same height: a
+later body at the height replaces it in the height index.
 
 With `--state-durable-every N` (producer and full; default 64, or the state
 window when that is smaller) only every N-th state commit is durable, and with
-N = 1 every one; the history commit of every block stays durable.
-`node.redb` is then a checkpoint of executing `history.redb`: after a crash
+N = 1 every one; the history record of every block stays durable before the
+block is committed. `node.redb` is then a checkpoint of executing the
+history: after a crash
 it is up to N-1 blocks behind, and the node executes those blocks again from
 its history before it serves, produces or syncs. Each replayed block is
 authenticated and must reproduce its signed header, as in an import. The
@@ -424,8 +447,11 @@ mutations; pool count/byte/sender/nonce limits; multi-operation rollback and
 separate nonces; independent full replay; metadata/payload separation; native
 proof binding; real-socket pagination and query classifications; durable
 equivocation; and both stores' definite/indeterminate failure paths. History
-tests include real redb reopen and missing/corrupt restore cases. Existing redb
-crash suites test the underlying immediate-commit storage contract.
+tests include reopen on disk, damaged bodies, write and sync failures
+(written and lost, written and kept), power cuts, pruning by segment, and
+the refusal of earlier run directories; the log's own tests cut a segment
+at every byte of its last records. Existing redb crash suites test the
+state store's immediate-commit contract.
 
 ```sh
 cargo test -p arkiv-node \
@@ -435,7 +461,7 @@ cargo test --workspace
 ```
 
 Fault injection exercises cuts before/during history acknowledgment and engine
-publication using the storage contract; it is not evidence that every possible
+publication (the history through its in-memory medium's injected faults); it is not evidence that every possible
 two-file hardware failure was exhaustively enumerated. The subprocess smoke
 tests actual stopped-process reopening and external HTTP flows. No production
 deployment, PostgreSQL simulation, consensus or pruning is included.

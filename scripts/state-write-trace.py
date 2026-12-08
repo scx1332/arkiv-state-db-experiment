@@ -14,9 +14,12 @@ commits are seconds apart, as in a sync; at the head, where they are two
 minutes apart, the kernel may write a page more than once, and
 `/proc/PID/io` reads higher.
 
-The trace has no block numbers. Blocks are counted from the syncs of
-`history.redb`: a full node syncs it four times per block (two commits), a
-producer twice. FIRST_BLOCK is the head when the trace began.
+The trace has no block numbers. Blocks are counted from the syncs of the
+history: since the history is an append-only log (`history/`), one sync of
+its segment per block (HISTORY_SYNCS_PER_BLOCK is then ignored); a node of
+0.2.0-alpha.2 or earlier syncs `history.redb` four times per block on a full
+node (two commits) and twice on a producer. FIRST_BLOCK is the head when the
+trace began.
 """
 import re
 import sys
@@ -26,6 +29,27 @@ PATTERN = re.compile(
 )
 LARGE = 262144
 PAGE = 4096
+SEGMENT = re.compile(r"/history/\d{8}\.seg$")
+UNFINISHED = re.compile(r"^(\d+)\s+(.*) <unfinished \.\.\.>$")
+RESUMED = re.compile(r"^(\d+)\s+<\.\.\. \w+ resumed>(.*)$")
+
+
+def lines(trace):
+    """The trace's lines, with a call that another thread interrupted joined
+    again: strace -f prints its start and its end on two lines, which
+    neither match on their own."""
+    pending = {}
+    for line in open(trace, errors="replace"):
+        line = line.rstrip("\n")
+        m = UNFINISHED.match(line)
+        if m:
+            pending[m.group(1)] = f"{m.group(1)} {m.group(2)}"
+            continue
+        m = RESUMED.match(line)
+        if m and m.group(1) in pending:
+            yield pending.pop(m.group(1)) + m.group(2)
+            continue
+        yield line
 
 
 def main():
@@ -37,13 +61,19 @@ def main():
     history_bytes = 0
     commits = []
     header_sync_next = False
-    for line in open(trace, errors="replace"):
+    for line in lines(trace):
         m = PATTERN.match(line)
         if not m:
             continue
         call, path, _length, offset, result = m.groups()
         name = path.rsplit("/", 1)[-1]
         if call != "pwrite64":
+            if SEGMENT.search(path):
+                # One synced record per block; the per-block divisor is 1.
+                history_syncs += per_block
+                history_bytes += len(history_pages) * PAGE
+                history_pages.clear()
+                continue
             if name == "history.redb":
                 history_syncs += 1
                 history_bytes += len(history_pages) * PAGE
@@ -61,8 +91,8 @@ def main():
         if written <= 0:
             continue
         span = range(int(offset) // PAGE, (int(offset) + written + PAGE - 1) // PAGE)
-        if name == "history.redb":
-            history_pages.update(span)
+        if name == "history.redb" or "/history/" in path:
+            history_pages.update((path, page) for page in span)
         elif name == "node.redb":
             if written > 512:
                 header_sync_next = False

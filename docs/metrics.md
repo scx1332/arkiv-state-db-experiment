@@ -18,8 +18,12 @@ the [read trace](read-trace.md) (`--read-trace FILE`).
 ## Storage and overhead
 
 Every DB has a bounded `database` label: `state` (node.redb), `history`
-(history.redb), or `headers` (headers.redb). The exporter never exposes paths,
+(`history/`), or `headers` (`headers/`). The exporter never exposes paths,
 keys, payloads, namespace IDs, wallet addresses, or peer credentials.
+`history` and `headers` are append-only logs, not redb databases, since the
+version after 0.2.0-alpha.2; they export the same families with the
+meanings in [History and headers](#history-and-headers), and none of the
+redb-only ones (table walk, garbage collection).
 
 By default nothing walks the database. Each scrape reads:
 
@@ -162,6 +166,37 @@ Through 0.1.0-alpha.8 this counter was the wall time of the whole commit.
 `db_file_allocated_bytes` it shows how much of the file is B-tree slack and
 free pages without a table walk.
 
+## History and headers
+
+The history (`history/`, producer and full) and the header catalog
+(`headers/`, light) are append-only logs
+([design](proposals/2026-12-08-append-only-history.md)). For them:
+
+- `db_file_apparent_bytes` and `db_file_allocated_bytes`: summed over the
+  files of the directory (segments, index files, checkpoint), read at each
+  scrape.
+- `db_operation_duration_seconds` with `layer="store"`: `append` (a record,
+  including its `fdatasync` when it is synced), `read` (a record or the
+  bytes of an index row), `checkpoint`, `open`; with `layer="backend"`:
+  `read`, `write`, `sync_data` (every `fdatasync` of a segment, an index
+  file or the checkpoint). `sync_data` per block is the number of syncs a
+  block costs: one on a producer, a full follower and a light node.
+- `db_backend_write_bytes_total`: every byte written: records, the zeros
+  written ahead of the tail (1 MiB at a time), index rows (16 bytes a
+  height), checkpoints. `db_backend_read_bytes_total`: every byte read.
+- `db_commits_total` and `db_records_written_total`: records appended,
+  synced or not; `db_commit_not_committed_total` the appends that wrote
+  nothing, `db_commit_indeterminate_total` those that may have.
+- `db_objects_written_total` and `db_objects_written_bytes_total` with
+  `space="host"`: the block bodies of a history and their bytes (zero for
+  headers). `db_record_reads_total` and `db_record_read_bytes_total`: reads
+  of the log. `db_entries_removed_total`: records in deleted segments
+  (`--body-retention window`).
+
+Up to 0.2.0-alpha.2 these were redb files with the meanings below; the
+counters of a log are not comparable with them one for one (a redb commit
+was two syncs and the pages of a B-tree path).
+
 ## DB timings and node activity
 
 `db_operation_duration_seconds` is a fixed-bucket histogram with labels
@@ -217,11 +252,8 @@ file.
 
 `space` is `catalog`, `host` or `namespace`. `namespace` is the sum over
 every namespace: namespace ids are never labels. In `node.redb` the objects
-are the state's trie nodes. In `history.redb` they are the block bodies, one
-per block, in space `host`; with `--body-retention window` the bodies and
-records it deletes are counted in `db_entries_removed_total`, in commits of
-their own (so `db_commits_total{database="history"}` grows faster than the
-head).
+are the state's trie nodes. In the history they are the block bodies, one
+per block, in space `host` ([History and headers](#history-and-headers)).
 
 The read counters share one mutex, taken once per object or record read.
 It is not a measurable cost. Replacing it with atomic counters was tried on

@@ -104,9 +104,11 @@ mod store;
 pub mod testing;
 
 pub use counting::{CountingBackend, IoProbe};
-pub use metrics::{DURATION_BUCKETS_NANOSECONDS, OperationTimingSnapshot};
+pub use metrics::{
+    DURATION_BUCKETS_NANOSECONDS, OperationTiming, OperationTimingSnapshot, TimingGuard,
+};
 pub use migrate::{CopyReport, copy_reachable};
 pub use store::{
-    DEFAULT_CACHE_SIZE, DataStats, LayoutStats, OpenReport, RedbConfig, RedbStore,
+    DEFAULT_CACHE_SIZE, DataStats, LayoutStats, OpenReport, ReadOnlyStore, RedbConfig, RedbStore,
     STORE_FORMAT_VERSION, TableLayout, initialization_path, read_only_head,
 };

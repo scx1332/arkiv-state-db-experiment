@@ -82,6 +82,15 @@ impl Node {
         }
     }
 
+    /// Writes the checkpoint of the history or header store, so that the
+    /// next start reads none of it again (a clean stop).
+    pub fn checkpoint_store(&mut self) -> Result<()> {
+        match self {
+            Self::Full(h) => h.checkpoint_history(),
+            Self::Light { light, .. } => light.checkpoint(),
+        }
+    }
+
     /// [`Self::certificate`] for chain sync: a full node also answers
     /// heights whose records expired while it keeps their bodies.
     pub fn chain_certificate(&self, height: u64) -> Result<SignedHeader> {
@@ -1659,6 +1668,20 @@ async fn fetch_once<T: serde::de::DeserializeOwned>(
 /// error is returned as any other, and [`Runtime::sync_gap`] then names the
 /// head and the peer, so that the caller can stop.
 pub async fn sync_once(rt: Shared) -> Result<()> {
+    let polled = poll(&rt).await;
+    // Certificates the poll retained are durable with the block it
+    // imported; without one (none came, or its body did not) they are made
+    // durable here.
+    let synced = writing(&rt, |node| match node {
+        Node::Full(host) => host.sync_history(),
+        Node::Light { .. } => Ok(()),
+    })
+    .await;
+    polled.and(synced)
+}
+
+async fn poll(rt: &Shared) -> Result<()> {
+    let rt = rt.clone();
     let (head, identity, genesis, is_light) = writing(&rt, |node| {
         Ok((
             node.head(),

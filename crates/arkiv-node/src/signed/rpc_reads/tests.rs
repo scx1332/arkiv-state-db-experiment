@@ -209,7 +209,7 @@ fn host_from_rows(
         store,
         options,
         crate::signed::host::Launch {
-            history: History::create(Arc::new(MemoryVersionedStore::new()), genesis.hash())
+            history: History::create(crate::signed::appendlog::MemoryMedia::new(), genesis.hash())
                 .unwrap(),
             genesis: genesis.clone(),
             source: [3; 16],
@@ -1050,7 +1050,7 @@ fn bare_fixture() -> Host {
         Arc::new(MemoryVersionedStore::new()),
         arkiv_db::durable::Options::default(),
         crate::signed::host::Launch {
-            history: History::create(Arc::new(MemoryVersionedStore::new()), genesis.hash())
+            history: History::create(crate::signed::appendlog::MemoryMedia::new(), genesis.hash())
                 .unwrap(),
             genesis: genesis.clone(),
             source: [4; 16],

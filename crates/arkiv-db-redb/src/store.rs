@@ -1576,6 +1576,118 @@ pub fn read_only_head(path: impl AsRef<Path>) -> Result<Option<Head>, StorageErr
     Ok(read()?)
 }
 
+/// A store file opened through redb's read-only open, which never writes to
+/// the file: a file copied into a snapshot keeps the SHA-256 the snapshot's
+/// manifest gives it. Reads only; commits are refused. A file that needs
+/// redb's repair (not closed cleanly) does not open this way.
+pub struct ReadOnlyStore {
+    db: redb::ReadOnlyDatabase,
+    database_id: DatabaseId,
+}
+
+impl ReadOnlyStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let open = || -> Result<Self, Fault> {
+            let mut builder = Builder::new();
+            builder.set_cache_size(DEFAULT_CACHE_SIZE);
+            let db = builder.open_read_only(path.as_ref())?;
+            let txn = db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let format = meta.get(FORMAT_KEY)?;
+            let id = meta.get(DATABASE_ID_KEY)?;
+            let (database_id, _) = check_meta(
+                format.as_ref().map(|value| value.value()),
+                id.as_ref().map(|value| value.value()),
+            )?;
+            drop((format, id, meta, txn));
+            Ok(Self { db, database_id })
+        };
+        Ok(open()?)
+    }
+}
+
+impl ObjectReader for ReadOnlyStore {
+    fn read_object_bounded(
+        &self,
+        space: SpaceId,
+        id: &ObjectId,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let read = || -> Result<Option<Vec<u8>>, Fault> {
+            let txn = self.db.begin_read()?;
+            let Some(table) = open_object_table(&txn, space)? else {
+                return Ok(None);
+            };
+            Ok(table
+                .get(id)?
+                .map(|value| copy_bounded(value.value(), max_bytes))
+                .transpose()?)
+        };
+        let found = read()?;
+        if found
+            .as_ref()
+            .is_some_and(|bytes| keccak256(bytes).0 != *id)
+        {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                format!("object in {space:?} does not hash to its id"),
+            ));
+        }
+        Ok(found)
+    }
+
+    fn verifies_object_hashes(&self) -> bool {
+        true
+    }
+}
+
+impl VersionedStore for ReadOnlyStore {
+    fn database_id(&self) -> DatabaseId {
+        self.database_id
+    }
+
+    fn head(&self) -> Result<Option<Head>, StorageError> {
+        let read = || -> Result<Option<Head>, Fault> {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            Ok(match meta.get(HEAD_KEY)? {
+                Some(value) => Some(Head::decode(value.value())?),
+                None => None,
+            })
+        };
+        Ok(read()?)
+    }
+
+    fn read_record_bounded(
+        &self,
+        table: Table,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let read = || record_in(&self.db.begin_read()?, table, key, max_bytes);
+        Ok(read()?)
+    }
+
+    fn commit(&self, _batch: &CommitBatch) -> CommitOutcome {
+        CommitOutcome::NotCommitted(StorageError::new(
+            StorageErrorKind::Incompatible,
+            "the store is open read-only",
+        ))
+    }
+
+    fn health(&self) -> Health {
+        Health::Available
+    }
+
+    fn recover(&self) -> Result<Option<Head>, StorageError> {
+        self.head()
+    }
+
+    fn stats(&self) -> StoreStats {
+        StoreStats::default()
+    }
+}
+
 impl RedbStore {
     /// [`ObjectReader::read_object_bounded`] without the read trace's
     /// store-read hook, which wraps it: in this thread's read session if
@@ -1699,47 +1811,54 @@ impl RedbStore {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let mut timing = self.timings[1].start();
-        let found = self.with_db(|db| {
-            let txn = db.begin_read()?;
-            // A key that cannot have the table's shape is absent by
-            // construction.
-            let found = match table {
-                Table::Meta => match std::str::from_utf8(key) {
-                    Ok(name) => txn
-                        .open_table(META)?
-                        .get(name)?
-                        .map(|value| copy_bounded(value.value(), max_bytes)),
-                    Err(_) => None,
-                },
-                Table::Blocks | Table::Manifests => match <[u8; 8]>::try_from(key) {
-                    Ok(height) => txn
-                        .open_table(if table == Table::Blocks {
-                            BLOCKS
-                        } else {
-                            MANIFESTS
-                        })?
-                        .get(u64::from_be_bytes(height))?
-                        .map(|value| copy_bounded(value.value(), max_bytes)),
-                    Err(_) => None,
-                },
-                Table::Inclusions => txn
-                    .open_table(INCLUSIONS)?
-                    .get(key)?
-                    .map(|value| copy_bounded(value.value(), max_bytes)),
-                Table::BlockIndex => match <&[u8; 32]>::try_from(key) {
-                    Ok(hash) => txn
-                        .open_table(BLOCK_INDEX)?
-                        .get(hash)?
-                        .map(|value| copy_bounded(&value.value().to_be_bytes(), max_bytes)),
-                    Err(_) => None,
-                },
-            };
-            Ok(found.transpose()?)
-        })?;
+        let found = self.with_db(|db| record_in(&db.begin_read()?, table, key, max_bytes))?;
         self.stats.record_read(found.as_ref().map(Vec::len));
         timing.success();
         Ok(found)
     }
+}
+
+/// Record `key` of `table` read in `txn`, at most `max_bytes` long.
+fn record_in(
+    txn: &ReadTransaction,
+    table: Table,
+    key: &[u8],
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Fault> {
+    // A key that cannot have the table's shape is absent by
+    // construction.
+    let found = match table {
+        Table::Meta => match std::str::from_utf8(key) {
+            Ok(name) => txn
+                .open_table(META)?
+                .get(name)?
+                .map(|value| copy_bounded(value.value(), max_bytes)),
+            Err(_) => None,
+        },
+        Table::Blocks | Table::Manifests => match <[u8; 8]>::try_from(key) {
+            Ok(height) => txn
+                .open_table(if table == Table::Blocks {
+                    BLOCKS
+                } else {
+                    MANIFESTS
+                })?
+                .get(u64::from_be_bytes(height))?
+                .map(|value| copy_bounded(value.value(), max_bytes)),
+            Err(_) => None,
+        },
+        Table::Inclusions => txn
+            .open_table(INCLUSIONS)?
+            .get(key)?
+            .map(|value| copy_bounded(value.value(), max_bytes)),
+        Table::BlockIndex => match <&[u8; 32]>::try_from(key) {
+            Ok(hash) => txn
+                .open_table(BLOCK_INDEX)?
+                .get(hash)?
+                .map(|value| copy_bounded(&value.value().to_be_bytes(), max_bytes)),
+            Err(_) => None,
+        },
+    };
+    Ok(found.transpose()?)
 }
 
 impl ObjectReader for RedbStore {

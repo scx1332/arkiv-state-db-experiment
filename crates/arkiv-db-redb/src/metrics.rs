@@ -60,8 +60,10 @@ pub struct OperationTimingSnapshot {
     pub cumulative_buckets: [u64; DURATION_BUCKETS],
 }
 
+/// The duration histogram and error count of one operation; [`Self::start`]
+/// times a call.
 #[derive(Debug, Default)]
-pub(crate) struct OperationTiming {
+pub struct OperationTiming {
     errors: AtomicU64,
     total_nanoseconds: AtomicU64,
     // Disjoint buckets keep the hot path to three atomic additions; the
@@ -70,7 +72,7 @@ pub(crate) struct OperationTiming {
 }
 
 impl OperationTiming {
-    pub(crate) fn start(&self) -> TimingGuard<'_> {
+    pub fn start(&self) -> TimingGuard<'_> {
         TimingGuard {
             metric: self,
             started: Instant::now(),
@@ -78,7 +80,7 @@ impl OperationTiming {
         }
     }
 
-    pub(crate) fn snapshot(&self, operation: &'static str) -> OperationTimingSnapshot {
+    pub fn snapshot(&self, operation: &'static str) -> OperationTimingSnapshot {
         let mut count = 0;
         let cumulative_buckets = std::array::from_fn(|index| {
             count += self.buckets[index].load(Ordering::Relaxed);
@@ -95,14 +97,16 @@ impl OperationTiming {
     }
 }
 
-pub(crate) struct TimingGuard<'a> {
+/// Times one call until it is dropped; a call that never reached
+/// [`Self::success`] counts as an error.
+pub struct TimingGuard<'a> {
     metric: &'a OperationTiming,
     started: Instant,
     success: bool,
 }
 
 impl TimingGuard<'_> {
-    pub(crate) fn success(&mut self) {
+    pub fn success(&mut self) {
         self.success = true;
     }
 }

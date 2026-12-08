@@ -6,6 +6,7 @@ use arkiv_db::{
     durable::Options, encode,
 };
 use arkiv_db_memory::MemoryVersionedStore;
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry, TxEnvelope, TxOp,
     accounts::{self, AccountConfig},
@@ -77,7 +78,7 @@ fn host(
     stream: &[u8],
     producer: bool,
     state: Arc<MemoryVersionedStore>,
-    history: Arc<MemoryVersionedStore>,
+    history: Arc<MemoryMedia>,
 ) -> Host {
     let launch = launch(g, signer(1), [3; 16], history, producer);
     Host::create(
@@ -257,7 +258,7 @@ fn full_small_row_envelope_installs_without_truncation() {
         &stream,
         true,
         Arc::new(MemoryVersionedStore::new()),
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
     );
     assert_eq!(
         h.engine
@@ -297,7 +298,7 @@ fn empty_prefill_has_namespace_and_ordinary_block_one() {
         &stream,
         true,
         Arc::new(MemoryVersionedStore::new()),
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
     );
     h.produce().unwrap();
     assert!(h.block(1).unwrap().inputs.txs.is_empty());
@@ -336,17 +337,17 @@ fn prefills_replay_proofs_next_create_expiry_and_restart() {
     let g = build(&rows);
     let launch = g.prefill.as_ref().unwrap();
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut producer = host(&g, &stream, true, state.clone(), history.clone());
     let mut full = host(
         &g,
         &stream,
         false,
         Arc::new(MemoryVersionedStore::new()),
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
     );
     let mut light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         g.clone(),
         producer.certificate(0).unwrap(),
     )
@@ -578,7 +579,7 @@ fn permanent_genesis_entities_survive_blocks_and_take_capped_live_updates() {
             &stream,
             producer,
             Arc::new(MemoryVersionedStore::new()),
-            Arc::new(MemoryVersionedStore::new()),
+            MemoryMedia::new(),
         )
     };
     exercise_permanent_chain(&g, &rows, make(true), make(false));
@@ -619,7 +620,7 @@ fn streaming_permanent_genesis_installs_staged_state_and_behaves_the_same() {
             Options::default(),
         )
         .unwrap();
-        let history = Arc::new(MemoryVersionedStore::new());
+        let history = MemoryMedia::new();
         Host::create(
             Arc::new(MemoryVersionedStore::new()),
             Options::default(),
@@ -656,7 +657,7 @@ fn exercise_permanent_chain(
     use arkiv_node::{HostFault, OpOutcome, TxStatus, signed::runtime::Node};
     let launch = g.prefill.clone().unwrap();
     let mut light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         g.clone(),
         producer.certificate(0).unwrap(),
     )
@@ -862,7 +863,7 @@ fn exercise_permanent_chain(
         &encode_stream(&rows[..1]).unwrap(),
         true,
         Arc::new(MemoryVersionedStore::new()),
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
     );
     let status = arkiv_node::signed::runtime::status(&Node::Full(Box::new(finite_host)));
     let gas = &status["capabilities"]["gas"];

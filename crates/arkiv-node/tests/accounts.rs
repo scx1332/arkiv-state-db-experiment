@@ -5,6 +5,7 @@ use arkiv_db::{
     Budget, CellName, OwnerId, Projection, SnapshotId, Value, decode_exact, durable::Options,
 };
 use arkiv_db_memory::MemoryVersionedStore;
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry, OpOutcome, TxOp, TxStatus,
     accounts::{self, AccountConfig, AccountFault},
@@ -43,7 +44,7 @@ fn create_host(
     g: &SignedGenesis,
     p: bool,
     state: Arc<MemoryVersionedStore>,
-    history: Arc<MemoryVersionedStore>,
+    history: Arc<MemoryMedia>,
 ) -> Host {
     let launch = launch(g, signer(1), [3; 16], history, p);
     Host::create(state, Options::default(), launch, Prefill::None).unwrap()
@@ -54,7 +55,7 @@ fn host(g: &SignedGenesis, p: bool) -> Host {
         g,
         p,
         Arc::new(MemoryVersionedStore::new()),
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
     )
 }
 
@@ -131,8 +132,8 @@ fn relay(p: &Host, f: &mut Host, l: &mut Light) {
 fn funded_lifecycle_fee_burn_replay_proofs_and_restart() {
     let g = genesis();
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
-    let ls = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
+    let ls = MemoryMedia::new();
     let mut p = create_host(&g, true, state.clone(), history.clone());
     let mut f = host(&g, false);
     let mut l = Light::create(ls.clone(), g.clone(), p.certificate(0).unwrap()).unwrap();
@@ -271,12 +272,7 @@ fn failed_operations_rollback_value_and_entities_but_pay_and_consume_nonce() {
     let g = genesis();
     let mut p = host(&g, true);
     let mut f = host(&g, false);
-    let mut l = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
-        g.clone(),
-        p.certificate(0).unwrap(),
-    )
-    .unwrap();
+    let mut l = Light::create(MemoryMedia::new(), g.clone(), p.certificate(0).unwrap()).unwrap();
     p.produce().unwrap();
     relay(&p, &mut f, &mut l);
     let before = balance(&p, 2);
@@ -511,7 +507,7 @@ fn publication_retry_and_lost_ack_charge_fee_once() {
     for applied in [false, true] {
         let g = genesis();
         let state = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let hs = Arc::new(MemoryVersionedStore::new());
+        let hs = MemoryMedia::new();
         let launch = launch(&g, signer(1), [3; 16], hs.clone(), true);
         let mut p = Host::create(state.clone(), Options::default(), launch, Prefill::None).unwrap();
         p.produce().unwrap();
@@ -596,12 +592,7 @@ fn named_namespace_charges_fees_replays_and_rolls_back_on_low_budget() {
     let g = genesis();
     let mut p = host(&g, true);
     let mut f = host(&g, false);
-    let mut l = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
-        g.clone(),
-        p.certificate(0).unwrap(),
-    )
-    .unwrap();
+    let mut l = Light::create(MemoryMedia::new(), g.clone(), p.certificate(0).unwrap()).unwrap();
     p.produce().unwrap();
     relay(&p, &mut f, &mut l);
     let create_namespace = || TxOp::CreateNamespace {

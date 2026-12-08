@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""Drop-in upgrade check between two arkiv-proposer builds; local and isolated.
+"""Upgrade check between two arkiv-proposer builds whose run directories are
+not compatible; local and isolated.
 
 OLD_BIN (required) and NEW_BIN (default target/debug/arkiv-proposer) name the
-two binaries. The script never touches a retained deployment:
+two binaries: OLD is 0.2.0-alpha.2 or earlier (history in `history.redb`),
+NEW keeps it in `history/` (docs/proposals/2026-12-08-append-only-history.md).
+Run directories do not move between them; blocks, headers and snapshots do.
+The script never touches a retained deployment:
 
-1. OLD produces a chain with a state window past the record floor, with a NEW
-   full follower replicating it (NEW accepts OLD's blocks).
-2. NEW opens OLD's run directory in place, with the same flags and no
-   migration step, and continues the chain; OLD's blocks, headers and answers
-   are unchanged.
-3. An OLD full follower replicates NEW's chain from genesis and an OLD light
-   client follows its headers (OLD accepts NEW's blocks); the NEW follower from
-   step 1 restarts and continues.
-4. OLD reopens the run directory NEW wrote and continues the chain (rollback).
+1. OLD produces a chain with a state window past the record floor. A NEW full
+   follower and a NEW light client follow it (NEW accepts OLD's blocks).
+2. NEW refuses OLD's run directories (producer, full, light) with a message
+   that names the file and asks for an empty run directory, and changes
+   nothing in them.
+3. A snapshot OLD makes of its full follower installs with NEW; the
+   installed NEW node follows the OLD producer.
+4. NEW produces a chain. An OLD full follower and an OLD light client follow
+   it from genesis (OLD accepts NEW's blocks); answers agree on every full
+   node.
+5. OLD refuses NEW's run directories (producer, full, light) and changes
+   nothing in them.
+6. A snapshot NEW makes installs with OLD; the installed OLD node follows the
+   NEW producer.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,16 +87,29 @@ def height(base):
     return int(rest(base, "status")["head"]["height"])
 
 
+def fingerprint(directory):
+    """Every file under `directory` and the SHA-256 of its bytes."""
+    return {str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*")) if path.is_file()}
+
+
 def main():
     processes = {}
+    names = ("old-producer", "old-private", "new-full", "new-light", "new-snap",
+             "new-producer", "new-private", "old-full", "old-light", "old-snap")
     with tempfile.TemporaryDirectory(prefix="arkiv-upgrade-smoke-", dir=os.environ.get("TMPDIR")) as temporary:
         directory = Path(temporary)
         token = secrets.token_hex(32)
         environment = dict(os.environ, ARKIV_PROPOSER_TOKEN=token)
-        url = {name: f"http://127.0.0.1:{port()}" for name in ("producer", "private", "new-full", "old-full", "old-light")}
+        url = {name: f"http://127.0.0.1:{port()}" for name in names}
 
-        def cli(binary, *args):
-            return subprocess.check_output([str(binary), *map(str, args)], env=environment, text=True).strip()
+        def cli(binary, *args, check=True):
+            result = subprocess.run([str(binary), *map(str, args)], env=environment, text=True,
+                                    capture_output=True, timeout=300)
+            if check:
+                assert result.returncode == 0, (args, result.stderr[-2000:])
+                return result.stdout.strip()
+            return result
 
         def start(name, binary, arguments, ready=True):
             log = (directory / (name + ".log")).open("a")
@@ -102,108 +125,185 @@ def main():
             process.terminate()
             assert process.wait(timeout=30) == 0, name + " did not stop cleanly"
 
-        def transaction(binary, key, nonce, request):
+        def refused(binary, name, arguments, *expected, opens=()):
+            """`binary` exits on the run directory of node `name` without
+            serving and without changing a file in it, except the redb files
+            `opens` it opens and closes (redb rewrites a file's header when
+            it closes it)."""
+            run_dir = directory / name
+            before = fingerprint(run_dir)
+            log = directory / (name + "-refused.log")
+            with log.open("w") as out:
+                process = subprocess.Popen([str(binary), *arguments], env=environment, stdout=out, stderr=out)
+                try:
+                    code = process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise AssertionError(f"{binary.name} started on {name}'s run directory")
+            text = log.read_text()
+            assert code != 0, (name, text[-2000:])
+            for part in expected:
+                assert part in text, (name, part, text[-2000:])
+            after = fingerprint(run_dir)
+            changed = sorted(file for file in set(before) | set(after) if before.get(file) != after.get(file))
+            assert set(changed) <= set(opens), (name, "changed", changed)
+            return " / ".join(text.strip().splitlines()[-2:])
+
+        def transaction(binary, producer, key, nonce, request):
             (directory / "payload").write_bytes(b"upgrade-smoke-payload-%d" % nonce)
-            out = directory / f"{key}-{nonce}.tx"
+            out = directory / f"{producer}-{key}-{nonce}.tx"
             cli(binary, "create", "--key-file", directory / (key + ".key"), "--genesis-file",
-                directory / "producer/genesis.bin", "--nonce", nonce, "--request-id", "0x" + request * 32,
+                directory / producer / "genesis.bin", "--nonce", nonce, "--request-id", "0x" + request * 32,
                 "--data-file", directory / "payload", "--out", out, "--salt", nonce)
             body = {"transactionBytes": "0x" + out.read_bytes().hex()}
-            rest(url["producer"], "transactions", body)
-            tx = wait("inclusion", lambda: (s := rest(url["producer"], "transactions", body))["status"] == "included" and s)
+            rest(url[producer], "transactions", body)
+            tx = wait("inclusion", lambda: (s := rest(url[producer], "transactions", body))["status"] == "included" and s)
             return int(tx["height"])
+
+        def producer_args(name, private):
+            return list(map(str, [
+                "producer", "--run-dir", directory / name, "--key-file", directory / "producer.key",
+                "--listen", url[name][7:], "--private-listen", url[private][7:],
+                "--allocations-file", directory / "allocations.json", "--block-period-ms", PERIOD_MS,
+                "--start", "running", "--state-retention", "8"]))
+
+        def pins_of(producer):
+            status = rest(url[producer], "status")
+            identity = status["identity"]
+            return ["--genesis-hash", identity["genesisHash"], "--proposer", status["proposer"],
+                    "--chain-id", identity["chainId"], "--source-id", identity["sourceId"], "--run-id", identity["runId"]]
+
+        def full_args(name, producer, private, pins):
+            return ["full", "--run-dir", str(directory / name), "--listen", url[name][7:],
+                    "--replication-peer", url[private], "--state-retention", "8", "--peer", url[producer], *pins]
+
+        def light_args(name, producer, pins):
+            return ["light", "--run-dir", str(directory / name), "--listen", url[name][7:], "--peer", url[producer], *pins]
+
+        def snapshot(maker, follower, installer, name, producer, pins):
+            """`maker` snapshots the stopped `follower`; `installer` installs
+            the snapshot as `name`, which then follows `producer`."""
+            out = directory / (follower + "-snapshot")
+            created = json.loads(cli(maker, "snapshot", "create", "--run-dir", directory / follower, "--out", out))
+            assert sorted(p.name for p in out.iterdir()) == [
+                "certificate.bin", "genesis.bin", "history.redb", "node.redb", "snapshot.json"], created
+            installed = json.loads(cli(installer, "snapshot", "install", "--from", out, *pins,
+                                       "--run-dir", directory / name, "--peer", url[producer]))
+            assert installed["head"]["height"] == created["snapshot"]["height"], installed
+            return int(created["snapshot"]["height"])
 
         try:
             addresses = {name: cli(NEW, "keygen", "--out", directory / (name + ".key")) for name in ("producer", "alice")}
             (directory / "allocations.json").write_text(json.dumps({a: str(1000 * 10**18) for a in addresses.values()}))
-            producer = ["producer", "--run-dir", directory / "producer", "--key-file", directory / "producer.key",
-                        "--listen", url["producer"][7:], "--private-listen", url["private"][7:],
-                        "--allocations-file", directory / "allocations.json", "--block-period-ms", PERIOD_MS,
-                        "--start", "running", "--state-retention", "8"]
-            producer = list(map(str, producer))
 
-            # 1. OLD produces; a NEW follower replicates it.
-            start("producer", OLD, producer)
-            status = rest(url["producer"], "status")
-            identity = status["identity"]
-            pins = ["--peer", url["producer"], "--genesis-hash", identity["genesisHash"], "--proposer", status["proposer"],
-                    "--chain-id", identity["chainId"], "--source-id", identity["sourceId"], "--run-id", identity["runId"]]
-            new_full = ["full", "--run-dir", str(directory / "new-full"), "--listen", url["new-full"][7:],
-                        "--replication-peer", url["private"], "--state-retention", "8", *pins]
-            start("new-full", NEW, new_full)
-            early = [transaction(OLD, "alice", nonce, "%02x" % (0x10 + nonce)) for nonce in range(3)]
-            wait("the record floor to pass the early blocks", lambda: height(url["producer"]) > early[-1] + PAST_FLOOR, 180)
-            old_status = rest(url["producer"], "status")
-            assert int(old_status["recordFloor"]) > early[-1], old_status
-            old_head = int(old_status["head"]["height"])
-            wait("the NEW follower", lambda: height(url["new-full"]) >= old_head)
-            old_headers = rest(url["producer"], "headers?limit=64")["certificates"]
-            old_body = rest(url["private"], f"replication/blocks/{early[0]}", token=token)
-            stop("producer")
-            stopped_head = height(url["new-full"])
-
-            # 2. NEW opens OLD's run directory in place and continues.
-            start("producer", NEW, producer)
-            reopened = rest(url["producer"], "status")
-            assert reopened["identity"] == identity and reopened["proposer"] == status["proposer"], reopened
-            assert int(reopened["head"]["height"]) >= old_head
-            assert rest(url["producer"], "headers?limit=64")["certificates"] == old_headers
-            assert rest(url["private"], f"replication/blocks/{early[0]}", token=token) == old_body
-            late = transaction(NEW, "alice", 3, "20")
-            # Below the record floor, transactions are served from the kept bodies
-            # (since 0.1.0-alpha.6).
-            for index, block in enumerate(early):
-                served = rpc(url["producer"], "eth_getTransactionByBlockNumberAndIndex", [hex(block), "0x0"])
-                assert served["result"]["blockNumber"] == hex(block), served
-                count = rpc(url["producer"], "eth_getBlockTransactionCountByNumber", [hex(block)])
-                assert count["result"] == "0x1", count
-            assert rpc(url["producer"], "eth_getBlockByNumber", [hex(early[0]), False])["error"]["code"] == -32006
-            wait("the NEW follower to resume", lambda: height(url["new-full"]) >= late)
-            assert height(url["new-full"]) > stopped_head
-
-            # 3. OLD followers accept NEW's chain from genesis; NEW's restarts.
-            old_full = ["full", "--run-dir", str(directory / "old-full"), "--listen", url["old-full"][7:],
-                        "--replication-peer", url["private"], "--state-retention", "8", *pins]
-            old_light = ["light", "--run-dir", str(directory / "old-light"), "--listen", url["old-light"][7:], *pins]
-            start("old-full", OLD, old_full)
-            start("old-light", OLD, old_light)
-            stop("new-full")
-            start("new-full", NEW, new_full)
-            # Paused, the head and its state window hold still for the comparison.
-            rest(url["private"], "control", {"action": "pause"}, token)
-            target = height(url["producer"])
-            for name in ("old-full", "old-light", "new-full"):
-                wait(name + " to catch up", lambda name=name: height(url[name]) >= target, 300)
+            # 1. OLD produces; NEW follows.
+            start("old-producer", OLD, producer_args("old-producer", "old-private"))
+            old_pins = pins_of("old-producer")
+            start("new-full", NEW, full_args("new-full", "old-producer", "old-private", old_pins))
+            start("new-light", NEW, light_args("new-light", "old-producer", old_pins))
+            start("old-full", OLD, full_args("old-full", "old-producer", "old-private", old_pins))
+            start("old-light", OLD, light_args("old-light", "old-producer", old_pins))
+            early = [transaction(OLD, "old-producer", "alice", nonce, "%02x" % (0x10 + nonce)) for nonce in range(3)]
+            wait("the record floor to pass the early blocks",
+                 lambda: height(url["old-producer"]) > early[-1] + PAST_FLOOR, 180)
+            assert int(rest(url["old-producer"], "status")["recordFloor"]) > early[-1]
+            rest(url["old-private"], "control", {"action": "pause"}, token)
+            target = height(url["old-producer"])
+            for name in ("new-full", "new-light", "old-full", "old-light"):
+                wait(name + " to follow OLD", lambda name=name: height(url[name]) >= target, 300)
             pinned = hex(target)
-            for name in ("old-full", "new-full"):
-                head = rpc(url[name], "eth_getBlockByNumber", [pinned, False])["result"]
-                assert head == rpc(url["producer"], "eth_getBlockByNumber", [pinned, False])["result"], name
-            # The same query answers on every full node at one block.
-            query = ["group = u64(1)", {"atBlock": pinned, "select": {"key": True, "count": True}}]
-            answers = {name: rpc(url[name], "arkiv_query", query)["result"] for name in ("producer", "old-full", "new-full")}
-            assert answers["producer"]["count"] == "0x4", answers
-            for name in ("producer", "old-full", "new-full"):
-                answers[name].pop("cursor", None)
-            assert answers["old-full"] == answers["producer"] == answers["new-full"], answers
-            sorted_page = rpc(url["producer"], "arkiv_query", ["group = u64(1) ORDER BY $createdAt DESC",
-                                                                {"atBlock": pinned, "limit": 2, "offset": 1}])
-            assert len(sorted_page["result"]["data"]) == 2, sorted_page
-            past = rpc(url["producer"], "arkiv_query", ["group = u64(1)", {"atBlock": pinned, "offset": 1000}])
-            assert past["result"]["data"] == [] and "cursor" not in past["result"], past
-            rest(url["private"], "control", {"action": "resume"}, token)
-            for name in ("old-full", "old-light", "new-full"):
+            head = rpc(url["old-producer"], "eth_getBlockByNumber", [pinned, False])["result"]
+            assert rpc(url["new-full"], "eth_getBlockByNumber", [pinned, False])["result"] == head
+            assert rest(url["new-light"], "status")["head"] == rest(url["old-producer"], "status")["head"]
+            # Below the record floor the kept bodies answer, on NEW as on OLD.
+            for block in early:
+                served = rpc(url["new-full"], "eth_getTransactionByBlockNumberAndIndex", [hex(block), "0x0"])
+                assert served["result"]["blockNumber"] == hex(block), served
+            rest(url["old-private"], "control", {"action": "resume"}, token)
+            for name in ("old-full", "old-light", "new-full", "new-light"):
                 stop(name)
+            stop("old-producer")
 
-            # 4. OLD reopens the directory NEW wrote and continues.
-            stop("producer")
-            start("producer", OLD, producer)
-            last = height(url["producer"])
-            wait("OLD to continue NEW's chain", lambda: height(url["producer"]) > last + 5)
-            transaction(OLD, "alice", 4, "30")
-            stop("producer")
+            # 2. NEW refuses OLD's run directories, naming the file.
+            refusals = {}
+            for name, file, arguments in [
+                ("old-producer", "history.redb", producer_args("old-producer", "old-private")),
+                ("old-full", "history.redb", full_args("old-full", "old-producer", "old-private", old_pins)),
+                ("old-light", "headers.redb", light_args("old-light", "old-producer", old_pins)),
+            ]:
+                refusals[name] = refused(NEW, name, arguments, file, "empty run directory")
+
+            # 3. OLD's snapshot installs with NEW and follows OLD.
+            start("old-producer", OLD, producer_args("old-producer", "old-private"))
+            at = snapshot(OLD, "old-full", NEW, "new-snap", "old-producer", old_pins)
+            start("new-snap", NEW, full_args("new-snap", "old-producer", "old-private", old_pins))
+            wait("NEW installed from OLD's snapshot to follow OLD",
+                 lambda: height(url["new-snap"]) > max(at, height(url["old-producer"]) - 3), 300)
+            stop("new-snap")
+            stop("old-producer")
+
+            # 4. NEW produces; OLD follows from genesis.
+            start("new-producer", NEW, producer_args("new-producer", "new-private"))
+            new_pins = pins_of("new-producer")
+            # The followers of OLD's chain step aside for those of NEW's.
+            for name in ("new-full", "new-light", "old-full", "old-light"):
+                os.rename(directory / name, directory / (name + "-of-old"))
+            start("new-full", NEW, full_args("new-full", "new-producer", "new-private", new_pins))
+            start("new-light", NEW, light_args("new-light", "new-producer", new_pins))
+            start("old-full", OLD, full_args("old-full", "new-producer", "new-private", new_pins))
+            start("old-light", OLD, light_args("old-light", "new-producer", new_pins))
+            late = [transaction(NEW, "new-producer", "alice", nonce, "%02x" % (0x20 + nonce)) for nonce in range(4)]
+            rest(url["new-private"], "control", {"action": "pause"}, token)
+            target = height(url["new-producer"])
+            assert target >= late[-1]
+            for name in ("old-full", "old-light", "new-full", "new-light"):
+                wait(name + " to follow NEW", lambda name=name: height(url[name]) >= target, 300)
+            pinned = hex(target)
+            head = rpc(url["new-producer"], "eth_getBlockByNumber", [pinned, False])["result"]
+            for name in ("old-full", "new-full"):
+                assert rpc(url[name], "eth_getBlockByNumber", [pinned, False])["result"] == head, name
+            for name in ("old-light", "new-light"):
+                assert rest(url[name], "status")["head"] == rest(url["new-producer"], "status")["head"], name
+            query = ["group = u64(1)", {"atBlock": pinned, "select": {"key": True, "count": True}}]
+            answers = {name: rpc(url[name], "arkiv_query", query)["result"]
+                       for name in ("new-producer", "old-full", "new-full")}
+            assert answers["new-producer"]["count"] == "0x4", answers
+            for answer in answers.values():
+                answer.pop("cursor", None)
+            assert answers["old-full"] == answers["new-producer"] == answers["new-full"], answers
+            rest(url["new-private"], "control", {"action": "resume"}, token)
+            for name in ("old-full", "old-light", "new-full", "new-light"):
+                stop(name)
+            stop("new-producer")
+
+            # 5. OLD refuses NEW's run directories without changing them.
+            # OLD opens node.redb (and closes it again) before it reaches the
+            # history; the history and the text file stay as they are.
+            for name, arguments, opens in [
+                ("new-producer", producer_args("new-producer", "new-private"), ("node.redb",)),
+                ("new-full", full_args("new-full", "new-producer", "new-private", new_pins), ("node.redb",)),
+                ("new-light", light_args("new-light", "new-producer", new_pins), ()),
+            ]:
+                refusals[name] = refused(OLD, name, arguments, opens=opens)
+            for name, file in (("new-producer", "history.redb"), ("new-full", "history.redb"),
+                               ("new-light", "headers.redb")):
+                assert (directory / name / file).read_bytes().startswith(b"arkiv: "), name
+
+            # 6. NEW's snapshot installs with OLD and follows NEW.
+            start("new-producer", NEW, producer_args("new-producer", "new-private"))
+            at = snapshot(NEW, "new-full", OLD, "old-snap", "new-producer", new_pins)
+            start("old-snap", OLD, full_args("old-snap", "new-producer", "new-private", new_pins))
+            wait("OLD installed from NEW's snapshot to follow NEW",
+                 lambda: height(url["old-snap"]) > max(at, height(url["new-producer"]) - 3), 300)
+            transaction(NEW, "new-producer", "alice", 4, "30")
+            stop("old-snap")
+            stop("new-producer")
+
             versions = [cli(binary, "--version").split()[-1] for binary in (OLD, NEW)]
-            print(f"PASS: {versions[0]} -> {versions[1]} in place, followers both ways, rollback "
-                  f"(record floor {old_status['recordFloor']}, heads {old_head} -> {target})")
+            print(f"PASS: {versions[0]} <-> {versions[1]}: followers both ways (full and light), "
+                  f"snapshots both ways, run directories refused both ways")
+            for name, line in refusals.items():
+                print(f"  {name}: {line[:200]}")
         except Exception:
             for log in sorted(directory.glob("*.log")):
                 print(f"--- {log.name}\n" + log.read_text()[-4000:])

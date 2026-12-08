@@ -23,12 +23,22 @@ A directory with five files:
 | File | Content |
 | --- | --- |
 | `node.redb` | state and node records, head `N` |
-| `history.redb` | the block bodies the node kept, up to `N` |
+| `history.redb` | the block bodies the node kept, up to `N`, in the format of 0.2.0-alpha.2 (below) |
 | `genesis.bin`, `certificate.bin` | the public genesis and its certificate, as every node exports them |
 | `snapshot.json` | which chain and head this is, and the size and SHA-256 of the four files |
 
 `snapshot.json` is written last. A directory without it is not a snapshot.
 `prefill.bin` and the pin (below) are never part of one.
+
+Since the history became an append-only store (`history/` in the run
+directory, [design](proposals/2026-12-08-append-only-history.md)), the
+snapshot format is unchanged: `snapshot create` writes the node's bodies
+into a `history.redb` as 0.2.0-alpha.2 kept them (the genesis body, the
+bodies from `bodyFloor` up, the observed headers above the last body, the
+floor), and `snapshot install` reads that file, without changing it, into
+the new node's `history/`, then reads every body, certificate and
+observation back and compares counts and a digest with the file before the
+directory is used. A snapshot of either version installs with both.
 
 ```json
 {
@@ -67,8 +77,8 @@ Stop it cleanly: by default only every 64th state commit is durable
 (`--state-durable-every N`, [write volume](state-write-volume.md)). A clean stop makes its state as
 new as its history. After a kill the state file is up to N-1 blocks behind;
 a snapshot of it is still correct, at the lower height, and the node that
-installs it replays the missing blocks from the snapshot's `history.redb`
-when it starts.
+installs it replays the missing blocks from the snapshot's bodies when it
+starts.
 
 ```sh
 arkiv-proposer snapshot create --run-dir /srv/follower --out /srv/snapshots/71494
@@ -143,7 +153,7 @@ already deleted. On a running node it writes the file unchecked (`"checked":
 false`) for the next start.
 
 Headers and bodies below the record floor are served from the height index
-of `history.redb` for as long as the body exists: public `GET
+of the history for as long as the body exists: public `GET
 /signed/v1/blocks` and `GET /signed/v1/headers`, and the private
 `replication/blocks/:height`. Nothing else is served for those heights:
 state, receipts, block JSON and the feed still end at their floors.
@@ -195,10 +205,14 @@ The pins are the ones `full` takes. The command:
    the database files. Nothing large is read before this passes;
 3. with `--peer`, asks that node whether it can continue the snapshot (see
    below), and stops if not;
-4. copies the two database files into the run directory, computing the
-   SHA-256 in the same pass. A file that does not match is removed. It
-   also writes `genesis.bin`, `certificate.bin` and `trust.json`, as a
-   follower retains them;
+4. copies `node.redb` into the run directory, computing the SHA-256 in the
+   same pass (a file that does not match is removed), checks the SHA-256 of
+   `history.redb` and reads its bodies into the run directory's `history/`
+   (built in `history.converting/`, read back and compared with the file,
+   then renamed; the snapshot's file is opened read-only and keeps its
+   hash). It also writes `genesis.bin`, `certificate.bin` and `trust.json`,
+   as a follower retains them, and the text file `history.redb` that keeps
+   0.2.0-alpha.2 from starting on the directory;
 5. opens the result exactly as `full` does: the stored genesis is the
    pinned one, the head record carries a certificate signed by the pinned
    proposer, the head manifest has the state root of that certificate, and
@@ -210,7 +224,7 @@ If any step fails the run directory is emptied again.
 
 | Flag | Meaning |
 | --- | --- |
-| `--move` | check the SHA-256 of each database file first, then rename it into the run directory instead of copying. Same file system only. The snapshot directory loses its database files. If the node then refuses the files (step 5) they are moved back, but opening has changed them: they no longer match their recorded hashes. |
+| `--move` | check the SHA-256 of each database file first, then rename `node.redb` into the run directory instead of copying it, and remove the snapshot's `history.redb` once the install succeeded (its bodies are in `history/`). Same file system only. The snapshot directory loses its database files. If the node then refuses the files (step 5) `node.redb` is moved back, but opening has changed it: it no longer matches its recorded hash. |
 | `--peer URL` | refuse a snapshot that node cannot continue |
 | `--allow-http-peers true` | accept an `http://` peer beyond loopback, as on `full` |
 | `--verify-state` | read every object of the head state and rebuild the garbage-collection counts (below) |

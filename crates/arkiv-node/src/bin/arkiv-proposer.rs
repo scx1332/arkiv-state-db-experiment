@@ -15,7 +15,6 @@ use arkiv_node::{
         crypto::Signer,
         history::History,
         host::{Host, Launch, Prefill},
-        light::Light,
         protocol::{SignedGenesis, SignedHeader, SignedTx, TX_CAP},
         reads::ReadLimits,
         runtime::{self, GenesisResponse, Node, Runtime},
@@ -165,7 +164,7 @@ fn signer(path: &str) -> Result<Signer> {
 
 /// The most blocks whose state commits may share one durable commit
 /// (`--state-durable-every`): what a start after a crash may have to
-/// execute again from `history.redb`.
+/// execute again from the history (`history/`).
 const MAX_STATE_DURABLE_EVERY: u32 = 1024;
 
 /// `--state-durable-every` when not given, where the state window allows it.
@@ -173,7 +172,7 @@ const DEFAULT_STATE_DURABLE_EVERY: u32 = 64;
 
 /// How many blocks' state commits share one durable commit
 /// (`--state-durable-every`). The blocks since the last durable commit are
-/// executed again from `history.redb` after a crash, so their bodies must
+/// executed again from the history after a crash, so their bodies must
 /// still be there: no more blocks than the window that bodies and records
 /// are kept for. Without the flag that is [`DEFAULT_STATE_DURABLE_EVERY`],
 /// or the window when it is smaller.
@@ -1312,7 +1311,11 @@ fn help() {
         "128 KiB) beside an indexed u64 `group` = 1. Sign/create files use native ",
         "canonical bytes; submit polls pending/included status. Single-proposer ",
         "authentication supplies no consensus or finality. Bodies are retained in ",
-        "history.redb separately from node.redb. --state-retention N serves state ",
+        "history/ (an append-only store) separately from node.redb; history.redb in a run ",
+        "directory of this version is a text file that keeps 0.2.0-alpha.2 and earlier ",
+        "from starting on it, and a run directory of those versions (history.redb or ",
+        "headers.redb a database) is refused: start on an empty one or install a snapshot. ",
+        "--state-retention N serves state ",
         "(balances, proofs, queries, receipts/logs) only for the head and the N snapshots ",
         "before it and refuses older heights with HistoryPruned; archive serves every ",
         "height. Without the flag a new node keeps 256, and a node whose state file has ",
@@ -1327,16 +1330,16 @@ fn help() {
         "restart reads only the retained blocks. A request identity stays unique for ",
         "256 blocks; nonces keep a transaction from ever repeating. ",
         "--body-retention archive (default) keeps every block body and its ",
-        "certificate in history.redb, so followers and light clients can still start ",
+        "certificate in history/, so followers and light clients can still start ",
         "from genesis and transactions by block number and index (and block ",
-        "transaction counts) are served at every height; window deletes them with the records, which bounds history.redb ",
+        "transaction counts) are served at every height; window deletes them with the records, which bounds history/ ",
         "but leaves followers that start from genesis without a source: new full nodes ",
         "are then installed from a snapshot. ",
         "--state-durable-every N (1-1024, at most the state window; default 64, or the ",
         "window when it is smaller) makes only every N-th state commit durable; every ",
-        "block is durable in history.redb before it is served. After a crash node.redb ",
+        "block is durable in history/ before it is served. After a crash node.redb ",
         "is up to N-1 blocks behind, and the node executes those blocks again from ",
-        "history.redb before it serves, produces or syncs. Stop the node with SIGTERM: ",
+        "history/ before it serves, produces or syncs. Stop the node with SIGTERM: ",
         "a clean stop leaves nothing to replay. 1 commits the state durably with every ",
         "block (far more disk writes on a large state file). ",
         "--state-node-cache-mib N (producer and full, 1-65536, default 2048) sizes the ",
@@ -1372,7 +1375,7 @@ fn help() {
         "reads and file reads in order (docs/read-trace.md). Off by default.",
     ));
     println!(concat!(
-        "Snapshots (docs/snapshots.md): snapshot create copies node.redb and history.redb of ",
+        "Snapshots (docs/snapshots.md): snapshot create copies node.redb and writes the bodies of history/ as history.redb (the snapshot format of 0.2.0-alpha.2) of ",
         "a stopped full node into the new directory SNAPSHOT with genesis.bin, ",
         "certificate.bin and snapshot.json (chain, head, size and SHA-256 of each file; ",
         "written last), and pins the node: RUN/snapshot-pin holds the snapshot height, and ",
@@ -1548,12 +1551,14 @@ struct NodeEnv<'a> {
     path: &'a Path,
     bundle: Option<(SignedGenesis, PathBuf)>,
     options: Options,
-    /// `--body-retention window`: bodies expire from `history.redb` with
-    /// the node's records.
+    /// `--body-retention window`: bodies expire from the history with the
+    /// node's records.
     prune_bodies: bool,
     /// `--state-durable-every`.
     state_durable_every: u32,
     store: &'a dyn Fn(&Path, bool) -> Result<Arc<RedbStore>>,
+    /// Registers a log store (`history`, `headers`) with the metrics.
+    log: &'a dyn Fn(&'static str, PathBuf, Arc<arkiv_node::signed::appendlog::LogStats>),
     peer: Option<String>,
     replication: Option<String>,
     token: Option<String>,
@@ -1596,6 +1601,9 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
     }
     let path = PathBuf::from(args.required("--run-dir")?);
     std::fs::create_dir_all(&path).map_err(unavailable(&path))?;
+    // A run directory of 0.2.0-alpha.2 or earlier is refused before
+    // anything in it is opened.
+    arkiv_node::signed::legacy::refuse_earlier_version(&path, command == "light")?;
     let token = std::env::var("ARKIV_PROPOSER_TOKEN").ok();
     if args.contains_key("--private-listen") && token.as_ref().is_none_or(|s| s.len() < 32) {
         return Err(ErrorCode::InvalidRequest.into());
@@ -1701,23 +1709,31 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
     let databases = std::cell::RefCell::new(Vec::<arkiv_node::signed::metrics::Database>::new());
     let store = |path: &Path, streaming_import: bool| -> Result<Arc<RedbStore>> {
         let opened = store(path, streaming_import, state_durable_every, page_cache)?;
-        let name = match path.file_name().and_then(|s| s.to_str()) {
-            Some("node.redb") => "state",
-            Some("history.redb") => "history",
-            Some("headers.redb") => "headers",
-            _ => return Err(ErrorCode::InvalidRequest.into()),
-        };
+        if path.file_name().and_then(|s| s.to_str()) != Some("node.redb") {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
         log_slow_open(path, &opened);
         let mut databases = databases.borrow_mut();
         // A reopened database (an adopted node.redb) replaces its entry.
-        databases.retain(|database| database.name != name);
+        databases.retain(|database| database.name != "state");
         databases.push(arkiv_node::signed::metrics::Database {
-            name,
+            name: "state",
             path: path.to_owned(),
-            store: opened.clone(),
+            store: arkiv_node::signed::metrics::Store::Redb(opened.clone()),
         });
         Ok(opened)
     };
+    // The history and header stores: logs, counted by themselves.
+    let log =
+        |name: &'static str, dir: PathBuf, stats: Arc<arkiv_node::signed::appendlog::LogStats>| {
+            let mut databases = databases.borrow_mut();
+            databases.retain(|database| database.name != name);
+            databases.push(arkiv_node::signed::metrics::Database {
+                name,
+                path: dir,
+                store: arkiv_node::signed::metrics::Store::Log(stats),
+            });
+        };
     let env = NodeEnv {
         args,
         path: &path,
@@ -1726,6 +1742,7 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
         prune_bodies,
         state_durable_every,
         store: &store,
+        log: &log,
         peer,
         replication,
         token,
@@ -1759,7 +1776,10 @@ async fn node(command: &str, args: &Flags) -> Result<()> {
     let stores: Vec<Arc<RedbStore>> = databases
         .borrow()
         .iter()
-        .map(|database| database.store.clone())
+        .filter_map(|database| match &database.store {
+            arkiv_node::signed::metrics::Store::Redb(store) => Some(store.clone()),
+            arkiv_node::signed::metrics::Store::Log(_) => None,
+        })
         .collect();
     let metrics = if let Some(listen) = args.get("--metrics-listen") {
         Some(
@@ -1911,20 +1931,33 @@ fn exit_on_signal(rt: runtime::Shared, stores: Vec<Arc<RedbStore>>) {
             serde_json::json!({"event": "shutdown", "signal": name})
         );
         let _ = tokio::task::spawn_blocking(move || {
-            let _node = rt.write_node();
+            let node = rt.write_node();
             // The process exits without running destructors, so the
             // databases are closed here: every commit becomes durable and
-            // the next start opens without a repair.
-            let closed = stores.iter().all(|store| match store.close() {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({"event": "shutdown", "close": error.to_string()})
-                    );
-                    false
-                }
-            });
+            // the next start opens without a repair. The history or header
+            // store writes its checkpoint: the next start reads none of it
+            // again.
+            let checkpointed = match node {
+                Ok(mut node) => node.checkpoint_store().map_err(|e| e.diagnostic()),
+                Err(e) => Err(e.diagnostic()),
+            };
+            if let Err(error) = &checkpointed {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event": "shutdown", "checkpoint": error})
+                );
+            }
+            let closed = checkpointed.is_ok()
+                && stores.iter().all(|store| match store.close() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event": "shutdown", "close": error.to_string()})
+                        );
+                        false
+                    }
+                });
             eprintln!(
                 "{}",
                 serde_json::json!({
@@ -1985,11 +2018,10 @@ fn producer_node(env: &NodeEnv<'_>, adopt: bool) -> Result<Node> {
         None => retained_genesis(path)?.as_ref().is_some_and(streaming),
     };
     let state = store(&path.join("node.redb"), streaming_import)?;
-    let history_store = store(&path.join("history.redb"), false)?;
     let mut host = if state.head()?.is_some() {
-        reopen_producer(env, state, history_store, signer)?
+        reopen_producer(env, state, signer)?
     } else {
-        launch_producer(env, state, history_store, signer, adopt)?
+        launch_producer(env, state, signer, adopt)?
     };
     arkiv_node::retention::collect_new_state(&mut host.engine, path)?;
     // The snapshot pin is read here only: a change needs a restart.
@@ -2033,13 +2065,20 @@ fn replay_shared(host: &mut Host, state: &RedbStore, state_durable_every: u32) -
     Ok(())
 }
 
+/// The history of the run directory, registered with the metrics; created
+/// when it has none and `create`.
+fn open_history(env: &NodeEnv<'_>, genesis: &SignedGenesis, create: bool) -> Result<History> {
+    let history = arkiv_node::signed::legacy::history(env.path, genesis.hash(), create)?;
+    (env.log)(
+        "history",
+        env.path.join(arkiv_node::signed::legacy::HISTORY_DIR),
+        history.stats(),
+    );
+    Ok(history)
+}
+
 /// Opens the producer of the chain `state` already holds.
-fn reopen_producer(
-    env: &NodeEnv<'_>,
-    state: Arc<RedbStore>,
-    history_store: Arc<RedbStore>,
-    signer: Signer,
-) -> Result<Host> {
+fn reopen_producer(env: &NodeEnv<'_>, state: Arc<RedbStore>, signer: Signer) -> Result<Host> {
     let id = DurableEngine::read_simulator_identity(state.as_ref())?;
     let genesis: SignedGenesis =
         decode_exact(&id.metadata).map_err(|_| ErrorCode::IdentityMismatch)?;
@@ -2066,7 +2105,7 @@ fn reopen_producer(
             })
         );
     }
-    let history = History::open(history_store, genesis.hash())?;
+    let history = open_history(env, &genesis, false)?;
     let marked = state.clone();
     let mut host = Host::open(state, history, &genesis, Some(signer), env.options.clone())?;
     // Blocks served since the last durable state commit: execute them again
@@ -2120,7 +2159,6 @@ fn producer_genesis(env: &NodeEnv<'_>, signer: &Signer) -> Result<SignedGenesis>
 fn launch_producer(
     env: &NodeEnv<'_>,
     state: Arc<RedbStore>,
-    history_store: Arc<RedbStore>,
     signer: Signer,
     adopt: bool,
 ) -> Result<Host> {
@@ -2152,11 +2190,7 @@ fn launch_producer(
     // a cut during genesis publication can retry the same chain.
     retain_public(&path.join("genesis.bin"), &encode(&genesis))?;
     retain_public(&path.join("certificate.bin"), &encode(&certificate))?;
-    let history = if history_store.head()?.is_some() {
-        History::open(history_store, genesis.hash())?
-    } else {
-        History::create(history_store, genesis.hash())?
-    };
+    let history = open_history(env, &genesis, true)?;
     let source = parse_uuid(&args.get_or("--source-id", "00000000-0000-4000-8000-000000000001"))?;
     let launch = Launch {
         history,
@@ -2224,12 +2258,12 @@ async fn follower_node(env: &NodeEnv<'_>, light: bool) -> Result<Node> {
     retain_public(&path.join("genesis.bin"), &encode(&genesis))?;
     retain_public(&path.join("certificate.bin"), &encode(&certificate))?;
     if light {
-        let state = store(&path.join("headers.redb"), false)?;
-        let light = if state.head()?.is_some() {
-            Light::open(state, &genesis)?
-        } else {
-            Light::create(state, genesis, certificate)?
-        };
+        let light = arkiv_node::signed::legacy::headers(path, genesis, certificate)?;
+        (env.log)(
+            "headers",
+            path.join(arkiv_node::signed::legacy::HEADERS_DIR),
+            light.stats(),
+        );
         Ok(Node::Light {
             light: Box::new(light),
             identity,
@@ -2288,12 +2322,7 @@ async fn follower_node(env: &NodeEnv<'_>, light: bool) -> Result<Node> {
             None
         };
         let state = store(&path.join("node.redb"), streaming(&genesis))?;
-        let hs = store(&path.join("history.redb"), false)?;
-        let history = if hs.head()?.is_some() {
-            History::open(hs, genesis.hash())?
-        } else {
-            History::create(hs, genesis.hash())?
-        };
+        let history = open_history(env, &genesis, true)?;
         let mut host = if state.head()?.is_some() {
             let marked = state.clone();
             let mut host = Host::open(state, history, &genesis, None, options.clone())?;

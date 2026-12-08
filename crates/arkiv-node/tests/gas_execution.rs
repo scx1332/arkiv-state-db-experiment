@@ -1,6 +1,7 @@
 use alloy_primitives::U256;
 use arkiv_db::{Budget, Cell, CellName, OwnerId, Projection, RecordKey, Value, durable::Options};
 use arkiv_db_memory::MemoryVersionedStore;
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry, HostFault, OpOutcome, TxEnvelope, TxOp, TxStatus,
     accounts::{self, AccountConfig},
@@ -634,8 +635,8 @@ fn durable_reopen_light_proof_and_reserved_expiry_sweep() {
     use arkiv_db::proof::{EqQuery, EqRequest, SnapshotRef, VerifiedEq};
     use arkiv_node::signed::light::Light;
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
-    let light_store = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
+    let light_store = MemoryMedia::new();
     let g = genesis();
     let cert = SignedHeader::sign(&g, g.header(), &signer(1)).unwrap();
     let mut p = Host::create(

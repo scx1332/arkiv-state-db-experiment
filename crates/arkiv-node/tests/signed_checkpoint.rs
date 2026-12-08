@@ -1,7 +1,7 @@
 //! State commits that share a durable commit (`RedbConfig::durable_every`):
-//! a crash leaves `node.redb` several blocks behind `history.redb`, whose
-//! every commit stays durable, and the node executes those blocks again
-//! from the history before it does anything else.
+//! a crash leaves `node.redb` several blocks behind the history, whose
+//! every body stays durable, and the node executes those blocks again from
+//! the history before it does anything else.
 //!
 //! - A killed producer comes back at its last durable state commit and
 //!   replays to the head it had served: same blocks, same hashes. The next
@@ -20,11 +20,11 @@
 use arkiv_db::durable::Options;
 use arkiv_db::{Cell, CellName, Value};
 use arkiv_db_redb::{RedbConfig, RedbStore};
-use arkiv_db_storage::versioned::VersionedStore;
 use arkiv_node::{
     Expiry,
     arkiv::ArkivOperation,
     signed::{
+        appendlog::DiskMedia,
         history::History,
         host::{Host, Prefill},
         protocol::{SignedGenesis, SignedTx},
@@ -58,11 +58,9 @@ impl Dir {
         Self(dir)
     }
 
-    fn create(&self, producer: bool) -> (Host, Arc<RedbStore>, Arc<RedbStore>) {
+    fn create(&self, producer: bool) -> (Host, Arc<RedbStore>, Arc<DiskMedia>) {
         let state = Arc::new(RedbStore::create(self.0.join("node.redb"), shared()).unwrap());
-        let history = Arc::new(
-            RedbStore::create(self.0.join("history.redb"), RedbConfig::default()).unwrap(),
-        );
+        let history = Arc::new(DiskMedia::open(&self.0.join("history"), true).unwrap());
         let launch = launch(&genesis(), signer(1), [3; 16], history.clone(), producer);
         let host = Host::create(state.clone(), Options::default(), launch, Prefill::None).unwrap();
         (host, state, history)
@@ -71,8 +69,7 @@ impl Dir {
     /// The host as a restarted node finds it, before any replay.
     fn open(&self, producer: bool) -> (Host, Arc<RedbStore>) {
         let state = Arc::new(RedbStore::open(self.0.join("node.redb"), shared()).unwrap());
-        let history: Arc<dyn VersionedStore> =
-            Arc::new(RedbStore::open(self.0.join("history.redb"), RedbConfig::default()).unwrap());
+        let history = Arc::new(DiskMedia::open(&self.0.join("history"), false).unwrap());
         let genesis = genesis();
         let host = Host::open(
             state.clone(),
@@ -93,9 +90,9 @@ impl Drop for Dir {
 }
 
 /// Ends the process as a kill would: nothing more reaches either file.
-fn kill(host: Host, state: Arc<RedbStore>, history: Arc<RedbStore>) {
+fn kill(host: Host, state: Arc<RedbStore>, history: Arc<DiskMedia>) {
     state.probe().kill();
-    history.probe().kill();
+    history.kill();
     drop((host, state, history));
 }
 
@@ -229,7 +226,7 @@ fn a_clean_close_leaves_nothing_to_replay() {
     let served = producer.head;
     assert!(state.undurable_commits() > 0);
     state.close().unwrap();
-    history.close().unwrap();
+    producer.checkpoint_history().unwrap();
     drop((producer, state, history));
 
     let (mut producer, _state) = dir.open(true);

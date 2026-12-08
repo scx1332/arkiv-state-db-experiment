@@ -460,6 +460,138 @@ client's 10 s.
 - The databases were deleted after the measurements. The scripts, logs and
   per-commit tables are on the measuring machine (`~/scx1332/l3-rehearsal`).
 
+## History and headers as logs
+
+Measured on 2026-12-08 on rogue-one (ext4 on `/dev/md2`), on a local
+chain, with the 0.2.0-alpha.2 release binary against this build (release
+profile). The history (`history/`) and the light node's headers
+(`headers/`) are append-only logs since then
+([design](proposals/2026-12-08-append-only-history.md)).
+
+Method: one chain of a producer of this build at a 500 ms block period;
+followers of both versions side by side (a light node and a full node
+syncing from the public `GET blocks`, `--state-retention 256`), each under
+its own `strace -f -ttt -y -e trace=pwrite64,write,pwritev,fsync,fdatasync`.
+5,000 empty blocks were produced first (paused, one block per `control
+step`) and synced from genesis; then 120 blocks at the head (the "small"
+window); then about 2,600 transactions of 120 KiB from eight senders until
+the producer's history held 300 MiB, which the followers synced; then 120
+more blocks at the head (the "large" window). Per block, for the files of
+the store only: bytes in write calls; bytes of distinct 4 KiB pages written
+between two syncs of a file (each page counted once between syncs, the
+method of `scripts/state-write-trace.py`); `fsync` and `fdatasync` calls;
+and, for the light nodes, whose only files are the store, `write_bytes` of
+`/proc/PID/io`. A call another thread interrupted is joined again before it
+is counted. The producer of 0.2.0-alpha.2 was measured the same way on a
+chain of its own (5,000 blocks, 120 at the head). Scripts:
+`~/scx1332/wal-work/tools/measure.py`, `trace.py` and `producer.py` on the
+measuring machine.
+
+| Per block at the head | 0.2.0-alpha.2 | this build |
+| --- | ---: | ---: |
+| Light node: syncs | 2 | 1 |
+| Light node: bytes in write calls | 74,402 | 312 |
+| Light node: pages written | 81,954 | 4,471 |
+| Light node: `/proc/PID/io` `write_bytes` | 81,954 | 4,506 |
+| Full node, history of 8 MiB / 4 MiB: syncs | 4 | 1 |
+| Full node, same: bytes in write calls | 121,190 | 376 |
+| Full node, same: pages written | 136,294 | 4,506 |
+| Full node, history of 504 MiB / 303 MiB: syncs | 4 | 1 |
+| Full node, same: bytes in write calls | 467,985 | 376 |
+| Full node, same: pages written | 477,901 | 4,506 |
+| Producer, small history: syncs | 2 | 1 |
+| Producer, same: bytes in write calls | 66,620 | 376 |
+| Producer, same: pages written | 74,172 | 4,540 |
+| Producer, history of 302 MiB: pages written | not measured | 4,540 |
+
+- **The cost no longer grows with the store.** The 0.2.0-alpha.2 full node
+  wrote 3.5 times as much per block with a 504 MiB `history.redb` as with an
+  8 MiB one (the same 300 MiB of bodies took 504 MiB of redb file and
+  303 MiB of log). This build wrote the same at both sizes.
+- **What a block writes now.** A full node or a producer appends one record
+  of 360 bytes for an empty block (a 24-byte frame, height, body reference
+  and the 292-byte body, which holds the certificate) and one 16-byte index
+  row, and syncs once. A light node at the head appends 296 bytes (the
+  257-byte certificate, the observed height, counts and the frame) and a
+  16-byte row. The pages a sync writes are the segment's tail page, sometimes
+  two, about 4.5 KB: the floor for one synced append per block on a 4 KiB
+  page file system.
+- **A follower syncs once per block**, where 0.2.0-alpha.2 made two redb
+  commits (the observed certificate and the body, two syncs each). The
+  certificate it observes is no longer written when its block follows in
+  the same poll.
+- Not in these numbers: the file system's journal. A sync of a file whose
+  length changed writes a journal commit; the log writes zeros 1 MiB ahead
+  of its tail so that a sync after an append changes no length (once per
+  MiB it does). redb rewrote pages in place and grew its file in steps.
+
+Size of a light node's store per header after a sync from genesis (store
+size divided by heights; "used" leaves out the zeros written ahead of the
+tail):
+
+| Headers | 0.2.0-alpha.2, apparent / allocated | this build, apparent / used |
+| ---: | ---: | ---: |
+| 5,000 | 1,685 / 915 B | 435 / 274 B |
+| 50,000 | 1,347 / 868 B | 289 / 274 B |
+
+A signed header certificate is 257 bytes; the rest is the 16-byte index row
+and the record frames, one per 64 headers. (The 863 bytes per header of
+the standing light node, measured on 2026-12-03 after a sync from genesis,
+are the redb figure on Kenobi's longer chain.)
+
+On the Kenobi chain itself, with the journal counted (the same day): a
+light node of each version synced the chain from genesis (347,000 headers,
+read-only) with its run directory on an ext4 file system of its own, a
+2 GiB image on a loop device, and the sectors written to that device were
+read from `/sys/block/loopN/stat` over 180 s (90 blocks) at the head. That
+counts what reaches the device, the file system's journal included.
+
+| Light node at the head of Kenobi | 0.2.0-alpha.2 | this build |
+| --- | ---: | ---: |
+| Bytes to the device per block | 168,073 | 8,738 |
+| Write requests per block | 27.7 | 2.7 |
+| Store after the sync from genesis | 539 MB, 1,553 B per header | 95.7 MB, 276 B per header |
+
+- With the journal a block costs about two 4 KiB writes instead of one:
+  the tail page and, for most syncs, a journal block.
+- **`write_bytes` of `/proc/PID/io` is not usable for this on a long
+  log on this kernel (7.0).** For the same 90 blocks it reported 131,391
+  bytes per block for this build, 128 KiB more than the device saw. The
+  1 MiB of zeros written ahead of the tail leaves large folios in the page
+  cache, and the kernel accounts a whole folio when a small write dirties
+  it again, while only the changed blocks are written. On the short local
+  chain above the two agree (4,506 against 4,471).
+- The sync from genesis took as long as before (the peer's 64 headers per
+  request set it), and the store's own counter of bytes written was twice
+  the store's size (records and the zeros ahead of them).
+
+Open time does not depend on the length of the store: a log of 5,000,000
+header-sized records (1,488 MiB, written in 90 s on the same disk) opened in
+0.6 ms after a clean close and in 29.6 ms after a simulated kill that left
+4,000 records after the last checkpoint to read again (`cargo test
+--release -p arkiv-node --lib -- --ignored open_time`).
+
+Crash tests:
+
+- `appendlog::tests`: a segment cut at every byte offset of its last three
+  records (unsynced when the process died), and zeroed from every offset
+  (a power cut that kept the file's length), reopens with every record
+  before the cut and none from it on, and takes new records; damage before
+  synced records refuses the open and cuts nothing; failed writes and syncs
+  (lost or kept) fence the log until it settles its tail.
+- `tests/signed_history.rs`: a body whose sync failed, cut at every byte,
+  reopens with every earlier block and takes the block again; a light
+  catalog survives a power cut after every acknowledged poll; the redb
+  history's fault cases (write lost, written but unacknowledged, failed
+  recovery, read failure before the write) against injected faults.
+- `scripts/state-durable-every-smoke.py` (`ROUNDS=15`): a producer at 50 ms
+  blocks, a full follower and a light client, killed with SIGKILL in 16
+  rounds (one at block 5) and restarted: the producer replayed 241 blocks
+  and the follower 313 from the history, the 9 producer restarts kept the
+  blocks served at their heights, all 45 transactions the producer answered
+  as included before a kill were included at the same heights after it, and
+  the light client came back at least at its head after each of its 6 kills.
+
 ## What was added
 
 - `RedbConfig::durable_every`, `RedbConfig::two_phase_commit`,
@@ -490,20 +622,13 @@ Tests:
 
 ## Not solved
 
-- **`history.redb`.** A follower wrote about 0.25 MiB per block to it
-  while the file was 0.84 GiB (a system-call trace of 20 blocks), most of
-  it the same saved allocator state, in two commits per block. History
-  commits must stay durable, so option 1 does not apply. The file grows
-  with the bodies it keeps, in doubling steps: it was 0.84 GiB for five
-  days and became 1.68 GiB on the evening of the measurements, which is
-  about 0.16 GiB of bodies a day. Past one region (about 4 GiB) every GiB
-  of history adds 0.12 MiB per commit. At this rate a follower that keeps
-  every body writes about 2.4 MiB per block to its history in two months
-  and today's 14 MiB in about a year. `--body-retention window` stops the
-  growth (whether a file that has grown shrinks again was not checked), one
-  history commit per block instead of two would halve the cost, and the
-  patch of option 3 would bound it to the regions that change once the file
-  is larger than one region.
+- **`history.redb`** (solved since 0.2.0-alpha.2). A follower wrote about
+  0.25 MiB per block to it while the file was 0.84 GiB (a system-call trace
+  of 20 blocks), most of it the same saved allocator state, in two commits
+  per block, and the cost grew with the file. The history and the light
+  node's headers are append-only logs now: one record and one sync per
+  block, a cost that does not depend on the size of the store
+  ([below](#history-and-headers-as-logs)).
 - **The pages written per record**, about 2.5 MiB at Kenobi's size in
   either layout: some five pages for each tree object written
   ([above](#what-a-block-writes-to-the-state-file)). Two things would

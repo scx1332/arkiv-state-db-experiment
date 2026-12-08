@@ -8,13 +8,14 @@ use arkiv_db::{
 };
 use arkiv_db_memory::MemoryVersionedStore;
 use arkiv_db_storage::{
-    testing::{CommitFault, FaultyStore, ReadScope},
-    versioned::{ObjectReader, SpaceId, StorageErrorKind, VersionedStore},
+    testing::{CommitFault, FaultyStore},
+    versioned::{StorageErrorKind, VersionedStore},
 };
 use arkiv_node::{
     Expiry, HostFault, OpOutcome, TxOp, TxStatus,
     arkiv::{self, ArkivFault, ArkivOperation},
     signed::{
+        appendlog::{DiskMedia, Media, MemoryMedia},
         history::History,
         host::{HeaderRecord, Host, Prefill},
         light::Light,
@@ -30,11 +31,7 @@ fn genesis() -> SignedGenesis {
     signed_support::genesis(9100, 1000, [7; 16], 1, 100, &[1, 2, 3])
 }
 
-fn create(
-    state: Arc<dyn VersionedStore>,
-    history: Arc<dyn VersionedStore>,
-    producer: bool,
-) -> Host {
+fn create(state: Arc<dyn VersionedStore>, history: Arc<dyn Media>, producer: bool) -> Host {
     let launch = launch(&genesis(), signer(1), [3; 16], history, producer);
     Host::create(state, Options::default(), launch, Prefill::None).unwrap()
 }
@@ -47,11 +44,7 @@ fn chain(genesis: &SignedGenesis, producer: bool) -> Host {
     memory_host(genesis, signer(1), [3; 16], producer)
 }
 
-fn reopen(
-    state: Arc<dyn VersionedStore>,
-    history: Arc<dyn VersionedStore>,
-    producer: bool,
-) -> Host {
+fn reopen(state: Arc<dyn VersionedStore>, history: Arc<dyn Media>, producer: bool) -> Host {
     let genesis = genesis();
     Host::open(
         state,
@@ -173,7 +166,7 @@ fn signed_lifecycle_replays_bootstrap_ownership_failures_and_native_proofs() {
     let mut producer = memory(true);
     let mut full = memory(false);
     let mut light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         genesis(),
         producer.certificate(0).unwrap(),
     )
@@ -364,7 +357,7 @@ fn multi_operation_failure_rolls_back_entity_nonce_but_consumes_transaction_nonc
 #[test]
 fn restart_preserves_inclusion_nonce_and_old_bodies_but_drops_pending_entries() {
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut producer = create(state.clone(), history.clone(), true);
     producer.produce().unwrap();
     let included = tx(2, 0, 1, vec![create_entity(10, b"included payload")]);
@@ -411,7 +404,7 @@ fn restart_preserves_inclusion_nonce_and_old_bodies_but_drops_pending_entries() 
 #[test]
 fn reference_only_engine_envelope_excludes_calldata_and_preserves_intended_entity_state() {
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut producer = create(state, history.clone(), true);
     producer.produce().unwrap();
     let sentinel = b"SIGNED_PAYLOAD_SENTINEL_ThisShouldOnlyBeBodyOrEntityState_9100";
@@ -440,12 +433,10 @@ fn reference_only_engine_envelope_excludes_calldata_and_preserves_intended_entit
         record.feed.transactions[0].digest,
         arkiv_node::simulator::wire::hex(hash.as_slice())
     );
-    let framed = history
-        .read_object(SpaceId::Host, &record.body.id.0)
-        .unwrap()
-        .unwrap();
+    // The history's segment holds the body.
+    let segment = history.contents("00000001.seg").unwrap();
     assert!(
-        framed
+        segment
             .windows(sentinel.len())
             .any(|slice| slice == sentinel)
     );
@@ -651,7 +642,7 @@ fn full_authentic_equivocation_freezes_history_and_changed_signer_cannot_reopen(
         .unwrap();
     producer.produce().unwrap();
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut full = create(state.clone(), history.clone(), false);
     full.import(producer.block(1).unwrap()).unwrap();
     full.import(producer.block(2).unwrap()).unwrap();
@@ -694,7 +685,7 @@ fn full_future_observation_survives_reopen_and_conflicting_import_freezes() {
     producer.produce().unwrap();
     let future = producer.block(2).unwrap();
     let state = Arc::new(MemoryVersionedStore::new());
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut full = create(state.clone(), history.clone(), false);
     full.observe_certificate(&future.header).unwrap();
     assert_eq!(full.head.height, 0);
@@ -714,19 +705,21 @@ fn full_future_observation_survives_reopen_and_conflicting_import_freezes() {
 
 #[test]
 fn failed_history_commit_never_attempts_engine_publication_and_retains_candidate() {
-    for fault in [
-        CommitFault::NotCommitted(StorageErrorKind::Io),
-        CommitFault::IndeterminateNotApplied(StorageErrorKind::Io),
-    ] {
+    // A write that fails, and a sync that fails and loses the write.
+    for fault in [0, 1] {
         let state = Arc::new(MemoryVersionedStore::new());
-        let history = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
+        let history = MemoryMedia::new();
         let mut producer = create(state.clone(), history.clone(), true);
         producer.produce().unwrap();
         let pending = tx(2, 0, 1, vec![create_entity(10, b"pending")]);
         producer.submit(pending.clone()).unwrap();
         let old_head = producer.head;
         let before = state.stats();
-        history.push_commit_fault(fault);
+        if fault == 0 {
+            history.fail_writes(1);
+        } else {
+            history.fail_syncs(1, true);
+        }
         assert!(producer.produce().is_err());
         assert_eq!(producer.head, old_head);
         assert_eq!(producer.engine.head().sequence(), 1);
@@ -746,15 +739,16 @@ fn failed_history_commit_never_attempts_engine_publication_and_retains_candidate
 
 #[test]
 fn transient_history_preflight_read_failure_retries_the_identical_host_candidate() {
-    for scope in [ReadScope::Head, ReadScope::AllObjects] {
+    // The index read before the body is written fails once.
+    {
         let state = Arc::new(MemoryVersionedStore::new());
-        let history = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
+        let history = MemoryMedia::new();
         let mut producer = create(state.clone(), history.clone(), true);
         producer.produce().unwrap();
         let pending = tx(2, 0, 1, vec![create_entity(10, b"exact candidate")]);
         producer.submit(pending.clone()).unwrap();
         let commits = state.stats().committed;
-        history.fail_reads(scope, StorageErrorKind::Io, Some(1));
+        history.fail_reads(1);
         assert_eq!(message(producer.produce()), "StorageUnavailable");
         assert_eq!(producer.head.height, 1);
         assert_eq!(producer.pool.len(), 1);
@@ -778,7 +772,7 @@ fn pending_engine_candidate_cannot_resume_after_authenticated_conflict() {
         .unwrap();
     producer.produce().unwrap();
     let state = Arc::new(FaultyStore::new(MemoryVersionedStore::new()));
-    let history = Arc::new(MemoryVersionedStore::new());
+    let history = MemoryMedia::new();
     let mut full = create(state.clone(), history.clone(), false);
     full.import(first.clone()).unwrap();
     state.push_commit_fault(CommitFault::NotCommitted(StorageErrorKind::Io));
@@ -803,26 +797,24 @@ fn pending_engine_candidate_cannot_resume_after_authenticated_conflict() {
 
 #[test]
 fn observed_history_commit_remains_fenced_and_is_only_an_orphan_after_restart() {
-    for fault in [
-        CommitFault::IndeterminateApplied(StorageErrorKind::Io),
-        CommitFault::AckLost,
-    ] {
+    // The sync fails and the written body stays readable: written, not
+    // acknowledged.
+    {
         let state = Arc::new(MemoryVersionedStore::new());
-        let history = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
+        let history = MemoryMedia::new();
         let mut producer = create(state.clone(), history.clone(), true);
         producer.produce().unwrap();
         producer
             .submit(tx(2, 0, 1, vec![create_entity(10, b"orphan")]))
             .unwrap();
         let before = state.stats().committed;
-        history.push_commit_fault(fault);
+        history.fail_syncs(1, false);
         assert_eq!(message(producer.produce()), "CommitUncertain");
         assert_eq!(message(producer.retry_pending()), "CommitUncertain");
         assert_eq!(producer.head.height, 1);
         assert_eq!(producer.pool.len(), 1);
         assert_eq!(state.stats().committed, before);
         drop(producer);
-        history.recover().unwrap();
         let producer = reopen(state, history, true);
         assert_eq!(producer.head.height, 1);
         assert_eq!(producer.committed_nonce(signer(2).address()).unwrap(), 0);
@@ -844,21 +836,21 @@ fn absent_engine_commit_retries_after_durable_history_without_consuming_nonce_tw
         CommitFault::IndeterminateNotApplied(StorageErrorKind::Io),
     ] {
         let state = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let history = Arc::new(MemoryVersionedStore::new());
+        let history = MemoryMedia::new();
         let mut producer = create(state.clone(), history.clone(), true);
         producer.produce().unwrap();
         let pending = tx(2, 0, 1, vec![create_entity(10, b"retained before state")]);
         producer.submit(pending.clone()).unwrap();
-        let before = history.stats().committed;
+        let before = history.syncs();
         state.push_commit_fault(fault);
         assert!(producer.produce().is_err());
-        assert_eq!(history.stats().committed, before + 1);
+        assert_eq!(history.syncs(), before + 1);
         assert_eq!(producer.head.height, 1);
         assert_eq!(producer.engine.head().sequence(), 1);
         assert_eq!(producer.pool.len(), 1);
         assert_eq!(message(producer.produce()), "CommitUncertain");
         producer.retry_pending().unwrap();
-        assert_eq!(history.stats().committed, before + 1);
+        assert_eq!(history.syncs(), before + 1);
         assert_eq!(producer.head.height, 2);
         assert_eq!(producer.committed_nonce(signer(2).address()).unwrap(), 1);
         assert!(producer.pool.is_empty());
@@ -875,7 +867,7 @@ fn observed_engine_commit_stays_unacknowledged_until_a_fresh_restart() {
         CommitFault::AckLost,
     ] {
         let state = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let history = Arc::new(MemoryVersionedStore::new());
+        let history = MemoryMedia::new();
         let mut producer = create(state.clone(), history.clone(), true);
         producer.produce().unwrap();
         let pending = tx(2, 0, 1, vec![create_entity(10, b"applied uncertain")]);
@@ -961,7 +953,7 @@ fn creates_sharing_a_lifetime_fill_a_height_and_spill_to_the_next() {
     let mut producer = memory(true);
     let mut full = memory(false);
     let mut light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         genesis.clone(),
         producer.certificate(0).unwrap(),
     )
@@ -1272,7 +1264,8 @@ fn expiry_sweep_timing() {
             let store = |name: &str| -> Arc<dyn VersionedStore> {
                 Arc::new(RedbStore::create(dir.join(name), RedbConfig::default()).unwrap())
             };
-            let launch = launch(&genesis, signer(1), [3; 16], store("history.redb"), true);
+            let history = Arc::new(DiskMedia::open(&dir.join("history"), true).unwrap());
+            let launch = launch(&genesis, signer(1), [3; 16], history, true);
             let mut producer = Host::create(
                 store("node.redb"),
                 Options::default(),
@@ -1377,7 +1370,7 @@ fn block_timestamps_follow_the_wall_clock_and_followers_check_their_spacing() {
 
     let mut full = memory(false);
     let mut light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         genesis(),
         producer.certificate(0).unwrap(),
     )

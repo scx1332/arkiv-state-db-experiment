@@ -1,7 +1,10 @@
 //! Optional, private Prometheus exporter. Scrapes never walk redb or lock the node.
 //!
 //! By default nothing walks the database: file sizes are read with `stat` at
-//! each scrape and storage counters are kept by the store. The table walk
+//! each scrape and storage counters are kept by the store. The history and
+//! header stores are append-only logs ([`super::appendlog`]): their files
+//! are a directory, summed at each scrape, and the log keeps the same
+//! counters under the same names (docs/metrics.md). The table walk
 //! (`RedbStore::data_stats`) is opt-in (`table_stats`), because it holds one
 //! redb read transaction for the whole walk, and redb cannot reuse any page
 //! freed while that transaction is open: on a large state the file grows by
@@ -9,6 +12,7 @@
 
 use super::{
     Error, ErrorCode, Result,
+    appendlog::LogStats,
     runtime::{Node, Shared},
 };
 use arkiv_db::{MapKind, durable::CacheStats};
@@ -28,8 +32,16 @@ use std::{
 
 pub struct Database {
     pub name: &'static str,
+    /// The file of a redb store, the directory of a log.
     pub path: PathBuf,
-    pub store: Arc<RedbStore>,
+    pub store: Store,
+}
+
+/// Where a database's counters come from.
+pub enum Store {
+    Redb(Arc<RedbStore>),
+    /// An append-only store: `history` or `headers`.
+    Log(Arc<LogStats>),
 }
 
 /// The latest opt-in table walk of one database.
@@ -336,8 +348,12 @@ impl Metrics {
     /// One table walk of every database (opt-in, see the module docs).
     fn refresh(&self) {
         for (i, db) in self.databases.iter().enumerate() {
+            // A log has no tables to walk.
+            let Store::Redb(store) = &db.store else {
+                continue;
+            };
             let started = Instant::now();
-            let data = db.store.data_stats();
+            let data = store.data_stats();
             let file = FileSize::of(&db.path);
             let mut samples = self.samples.write().unwrap_or_else(|e| e.into_inner());
             let sample = &mut samples[i];
@@ -377,59 +393,127 @@ impl Metrics {
         families.family("counter", OPERATION_ERRORS, OPERATION_ERRORS_HELP);
         let samples = self.samples.read().unwrap_or_else(|e| e.into_inner());
         for (db, sample) in self.databases.iter().zip(samples.iter()) {
-            families.timings(db.name, "store", &db.store.operation_timings());
-            families.timings(db.name, "backend", &db.store.probe().operation_timings());
             let labels = format!("{{database=\"{}\"}}", db.name);
+            let store = match &db.store {
+                Store::Redb(store) => store,
+                Store::Log(stats) => {
+                    export_log(&mut families, db.name, &labels, &db.path, stats);
+                    continue;
+                }
+            };
+            families.timings(db.name, "store", &store.operation_timings());
+            families.timings(db.name, "backend", &store.probe().operation_timings());
             if let Some(file) = FileSize::of(&db.path) {
                 file.export(&mut families, &labels);
             }
-            if let Ok(Some(state)) = db.store.gc_state() {
+            if let Ok(Some(state)) = store.gc_state() {
                 export_gc(
                     &mut families,
                     &labels,
                     &state,
-                    db.store.gc_report(),
-                    db.store.gc_seconds(),
+                    store.gc_report(),
+                    store.gc_seconds(),
                 );
             }
             if self.table_stats {
                 sample.export(&mut families, &labels);
             }
-            let io = db.store.probe().stats();
-            let commits = db.store.stats();
+            let io = store.probe().stats();
+            let commits = store.stats();
             export_store(&mut families, db.name, &commits);
-            for (name, help, value) in [
-                (
-                    "db_backend_read_bytes_total",
-                    "Successful backend read bytes, below redb cache; includes stats scans.",
-                    io.read_bytes,
-                ),
-                (
-                    "db_backend_write_bytes_total",
-                    "Successful backend write bytes.",
-                    io.write_bytes,
-                ),
-                (
-                    "db_commits_total",
-                    "Successful storage commits (with --state-durable-every, durable or not).",
-                    commits.committed,
-                ),
-                (
-                    "db_commit_not_committed_total",
-                    "Rejected storage commits.",
-                    commits.not_committed,
-                ),
-                (
-                    "db_commit_indeterminate_total",
-                    "Storage commits with uncertain durability.",
-                    commits.indeterminate,
-                ),
-            ] {
-                families.counter(name, help, &labels, value);
-            }
+            export_commits(
+                &mut families,
+                &labels,
+                io.read_bytes,
+                io.write_bytes,
+                &commits,
+            );
         }
         families.render()
     }
+}
+
+/// The backend byte and commit counters of one database.
+fn export_commits(
+    families: &mut Families,
+    labels: &str,
+    read_bytes: u64,
+    write_bytes: u64,
+    commits: &StoreStats,
+) {
+    for (name, help, value) in [
+        (
+            "db_backend_read_bytes_total",
+            "Successful backend read bytes, below redb cache; includes stats scans.",
+            read_bytes,
+        ),
+        (
+            "db_backend_write_bytes_total",
+            "Successful backend write bytes.",
+            write_bytes,
+        ),
+        (
+            "db_commits_total",
+            "Successful storage commits (with --state-durable-every, durable or not).",
+            commits.committed,
+        ),
+        (
+            "db_commit_not_committed_total",
+            "Rejected storage commits.",
+            commits.not_committed,
+        ),
+        (
+            "db_commit_indeterminate_total",
+            "Storage commits with uncertain durability.",
+            commits.indeterminate,
+        ),
+    ] {
+        families.counter(name, help, labels, value);
+    }
+}
+
+/// An append-only store: the sizes of its directory, its timings, and its
+/// counters under the names a redb store's have. Records appended count as
+/// commits (durable or not); a history's bodies are its host objects.
+fn export_log(
+    families: &mut Families,
+    name: &str,
+    labels: &str,
+    dir: &std::path::Path,
+    stats: &LogStats,
+) {
+    families.timings(name, "store", &stats.store_timings());
+    families.timings(name, "backend", &stats.backend_timings());
+    if let Some(size) = FileSize::of_dir(dir) {
+        size.export(families, labels);
+    }
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let mut store = StoreStats {
+        records_written: load(&stats.records),
+        removed: load(&stats.removed_records),
+        committed: load(&stats.records),
+        not_committed: load(&stats.not_written),
+        indeterminate: load(&stats.uncertain),
+        record_reads: load(&stats.reads),
+        record_read_bytes: load(&stats.read_bytes),
+        ..StoreStats::default()
+    };
+    store.spaces.insert(
+        SpaceId::Host,
+        SpaceStats {
+            objects_written: load(&stats.bodies),
+            bytes_written: load(&stats.body_bytes),
+            ..SpaceStats::default()
+        },
+    );
+    export_store(families, name, &store);
+    export_commits(
+        families,
+        labels,
+        load(&stats.read_bytes),
+        load(&stats.write_bytes),
+        &store,
+    );
 }
 
 impl NodeSample {
@@ -848,6 +932,22 @@ struct FileSize {
 }
 
 impl FileSize {
+    /// The files of the directory `dir`, summed.
+    fn of_dir(dir: &std::path::Path) -> Option<Self> {
+        let mut total = Self {
+            apparent: 0,
+            allocated: Some(0),
+        };
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            if let Some(size) = Self::of(&entry.path()) {
+                total.apparent += size.apparent;
+                total.allocated = total.allocated.zip(size.allocated).map(|(a, b)| a + b);
+            }
+        }
+        Some(total)
+    }
+
     fn of(path: &std::path::Path) -> Option<Self> {
         let file = std::fs::metadata(path).ok()?;
         #[cfg(unix)]
@@ -984,17 +1084,22 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let store = Arc::new(RedbStore::create(&path, RedbConfig::default()).unwrap());
+        // The history: a log in a directory beside the state file.
+        let dir = path.with_extension("history");
+        let media = super::super::appendlog::DiskMedia::open(&dir, true).unwrap();
+        let history =
+            super::super::history::History::create(Arc::new(media), arkiv_db::B256::ZERO).unwrap();
         let metrics = Metrics {
             databases: vec![
                 Database {
                     name: "state",
                     path: path.clone(),
-                    store: store.clone(),
+                    store: Store::Redb(store),
                 },
                 Database {
                     name: "history",
-                    path: path.clone(),
-                    store,
+                    path: dir,
+                    store: Store::Log(history.stats()),
                 },
             ],
             table_stats,
@@ -1005,6 +1110,20 @@ mod tests {
             activity: Activity::default(),
         };
         (path, metrics)
+    }
+
+    /// The state database of [`walking_databases`].
+    fn state(metrics: &Metrics) -> Arc<RedbStore> {
+        match &metrics.databases[0].store {
+            Store::Redb(store) => store.clone(),
+            Store::Log(_) => unreachable!("the state is a redb store"),
+        }
+    }
+
+    /// Removes the files of [`walking_databases`].
+    fn remove(path: &std::path::Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path.with_extension("history")).unwrap();
     }
 
     #[test]
@@ -1047,7 +1166,7 @@ mod tests {
         assert!(samples[0].data.as_ref().unwrap().stored_bytes > 0);
         let previous = samples[0].timestamp;
         drop(samples);
-        std::fs::remove_file(&path).unwrap();
+        remove(&path);
         metrics.refresh();
         let samples = metrics.samples.read().unwrap();
         assert!(!samples[0].success);
@@ -1095,7 +1214,7 @@ mod tests {
         };
         metrics.refresh();
         let rendered = metrics.render();
-        std::fs::remove_file(&path).unwrap();
+        remove(&path);
         if std::env::var_os("ARKIV_BLESS_METRICS_SHAPE").is_some() {
             std::fs::write(
                 concat!(env!("CARGO_MANIFEST_DIR"), "/src/signed/metrics-shape.txt"),
@@ -1109,15 +1228,15 @@ mod tests {
     #[test]
     fn default_scrape_reports_file_sizes_without_a_table_walk() {
         let (path, metrics) = walking_databases(false);
-        let reads = metrics.databases[0].store.probe().stats().read_bytes;
+        let reads = state(&metrics).probe().stats().read_bytes;
         let rendered = metrics.render();
         assert!(rendered.contains("rogue_one_db_file_allocated_bytes{database=\"state\"}"));
         assert!(rendered.contains("rogue_one_db_file_apparent_bytes{database=\"history\"}"));
         assert!(!rendered.contains("db_stored_bytes"));
         assert!(!rendered.contains("db_stats_refresh"));
         // The scrape read no page of the database.
-        assert_eq!(metrics.databases[0].store.probe().stats().read_bytes, reads);
-        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state(&metrics).probe().stats().read_bytes, reads);
+        remove(&path);
         // A missing file drops its gauges instead of failing the scrape.
         assert!(!metrics.render().contains("db_file_apparent_bytes{"));
     }
@@ -1128,7 +1247,7 @@ mod tests {
     fn collecting_state_exports_gc_counters_without_reading() {
         use arkiv_db::durable::{DurableEngine, EngineGenesis, Initialization, Options, Retention};
         let (path, metrics) = walking_databases(false);
-        let store = metrics.databases[0].store.clone();
+        let store = state(&metrics);
         let options = Options {
             retention: Retention::Window(4),
             ..Options::default()
@@ -1167,7 +1286,7 @@ mod tests {
         assert!(collecting > 0.0);
         assert!(collecting < commits.total_nanoseconds as f64 / 1e9);
         drop(engine);
-        std::fs::remove_file(&path).unwrap();
+        remove(&path);
     }
 
     /// The value of the sample `series` (name and labels) in a scrape.
@@ -1188,7 +1307,7 @@ mod tests {
     fn store_counters_sum_namespaces_and_expose_no_namespace_id() {
         use arkiv_db_storage::versioned::{CommitBatch, CommitOutcome, Head, ObjectReader, Table};
         let (path, metrics) = walking_databases(false);
-        let store = metrics.databases[0].store.clone();
+        let store = state(&metrics);
         let object = |tag: u8, len: usize| {
             let bytes = vec![tag; len];
             (alloy_primitives::keccak256(&bytes).0, bytes)
@@ -1220,7 +1339,7 @@ mod tests {
             .unwrap();
 
         let rendered = metrics.render();
-        std::fs::remove_file(&path).unwrap();
+        remove(&path);
         for (series, expected) in [
             (
                 "db_objects_written_total{database=\"state\",space=\"host\"}",

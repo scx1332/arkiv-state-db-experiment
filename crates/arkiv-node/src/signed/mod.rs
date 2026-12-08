@@ -2,10 +2,12 @@
 //! Proposer authentication is not consensus or finality.
 
 pub use crate::error::{Detail, Error, ErrorCode, Result};
+pub mod appendlog;
 pub mod crypto;
 pub mod ethereum;
 pub mod history;
 pub mod host;
+pub mod legacy;
 pub mod light;
 pub mod pool;
 pub mod protocol;

@@ -52,7 +52,7 @@ fn host_with(expiry_per_block: u32) -> Host {
     )
     .unwrap();
     let certificate = SignedHeader::sign(&g, g.header(), &signer).unwrap();
-    let history = History::create(Arc::new(MemoryVersionedStore::new()), g.hash()).unwrap();
+    let history = History::create(crate::signed::appendlog::MemoryMedia::new(), g.hash()).unwrap();
     let mut host = Host::create(
         Arc::new(MemoryVersionedStore::new()),
         Options::default(),

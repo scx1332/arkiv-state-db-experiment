@@ -15,6 +15,7 @@ use arkiv_node::{
     Expiry,
     arkiv::ArkivOperation,
     signed::{
+        appendlog::{DiskMedia, Media, MemoryMedia},
         history::History,
         host::{Host, Prefill},
         protocol::{REQUEST_IDENTITY_WINDOW, SignedBlock, SignedGenesis, SignedTx},
@@ -45,14 +46,14 @@ fn options(retention: Retention) -> Options {
 
 struct Stores {
     state: Arc<dyn VersionedStore>,
-    history: Arc<dyn VersionedStore>,
+    history: Arc<dyn Media>,
 }
 
 impl Stores {
     fn new() -> Self {
         Self {
             state: Arc::new(MemoryVersionedStore::new()),
-            history: Arc::new(MemoryVersionedStore::new()),
+            history: MemoryMedia::new(),
         }
     }
 
@@ -333,13 +334,7 @@ fn expired_bodies_leave_history_and_a_restart_still_opens() {
     host.chain_certificate(floor - 1).unwrap();
     host.replication_block(floor).unwrap();
     for height in 1..body_floor {
-        assert_eq!(
-            stores
-                .history
-                .read_record(Table::Blocks, &height.to_be_bytes())
-                .unwrap(),
-            None
-        );
+        assert_eq!(code(host.replication_block(height)), "HistoryPruned");
     }
     let head = host.head.height;
     drop(host);
@@ -382,8 +377,7 @@ fn an_archive_reopened_with_a_window_drains_its_records() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state = Arc::new(RedbStore::create(dir.join("node.redb"), RedbConfig::default()).unwrap());
-    let history =
-        Arc::new(RedbStore::create(dir.join("history.redb"), RedbConfig::default()).unwrap());
+    let history: Arc<dyn Media> = Arc::new(DiskMedia::open(&dir.join("history"), true).unwrap());
     let floor = {
         let stores = Stores {
             state: state.clone(),
@@ -416,12 +410,10 @@ fn an_archive_reopened_with_a_window_drains_its_records() {
     while host.history_pruned().unwrap().height + 1 < host.record_floor() {
         host.produce().unwrap();
     }
-    assert_eq!(
-        history
-            .read_record(Table::Blocks, &2u64.to_be_bytes())
-            .unwrap(),
-        None
-    );
-    drop((host, stores, state, history));
+    let genesis = host.genesis.hash();
+    drop(host);
+    let reopened = History::open(history.clone(), genesis).unwrap();
+    assert_eq!(reopened.indexed(2).unwrap(), None);
+    drop((reopened, stores, state, history));
     let _ = std::fs::remove_dir_all(&dir);
 }

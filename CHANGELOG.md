@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+**Upgrade note: not a drop-in upgrade.** The block bodies of a producer or
+full node and the headers of a light node are kept in append-only stores,
+`history/` and `headers/`, instead of the redb files `history.redb` and
+`headers.redb` ([design](docs/proposals/2026-12-08-append-only-history.md)).
+Run directories of 0.2.0-alpha.2 and earlier are not converted: a node of
+this version refuses one at start, naming `history.redb` or `headers.redb`,
+and is started again on an empty run directory, or (a full node) installed
+from a snapshot. Snapshots keep their format: one made by 0.2.0-alpha.2
+installs with this version and one made by this version with 0.2.0-alpha.2.
+The state database, the state root, the block, transaction and header
+formats, proofs and the protocol between nodes are unchanged: nodes of
+either version follow the other's chain. Going back: 0.2.0-alpha.2 refuses
+a run directory of this version (`history.redb` and `headers.redb` are
+text files there that it cannot open; it exits with `IdentityMismatch`).
+
+- **History and headers as logs.** One record per block, synced once before
+  the block is committed (the `--state-durable-every` contract is
+  unchanged), framed with a CRC32C, in 64 MiB segments, with a persisted
+  height index and a checkpoint, so that an open reads at most the records
+  of the last 4,096 appends whatever the length of the chain. A block's
+  certificate is stored once, inside its body; a full follower writes the
+  certificate it observes ahead of a block only when the block does not
+  follow; a light node writes one record per poll. A torn tail after a
+  crash is cut; a damaged record before synced ones refuses the open.
+  Measured on a local chain against the 0.2.0-alpha.2 binary
+  ([write volume](docs/state-write-volume.md#history-and-headers-as-logs)):
+  per block at the head a light node syncs once instead of twice and writes
+  about 4.5 KB of pages instead of 82 KB (312 bytes in write calls); a full
+  follower syncs once instead of four times and writes about 4.5 KB instead
+  of 136 KB with an 8 MiB history and 478 KB with a 504 MiB one, the same
+  at every size of the store; a producer syncs once instead of twice. A
+  light node's store holds 274 bytes per header after a sync from genesis
+  (1,347 bytes of `headers.redb` at 50,000 headers). A log of 5,000,000
+  records opens in 0.6 ms after a clean stop and 30 ms after a kill.
+- `--body-retention window` keeps its floors and numbers; space comes back a
+  64 MiB segment at a time.
+- Metrics: `rogue_one_db_*{database="history"|"headers"}` describe the logs
+  ([metrics](docs/metrics.md#history-and-headers)): directory sizes, store
+  operations `append`, `read`, `checkpoint`, `open`, backend `write`,
+  `sync_data`, `read`. The table walk and garbage-collection families are
+  not exported for them.
+- `scripts/upgrade-smoke.py` checks the new contract: run directories
+  refused both ways, unchanged; followers and light clients of each version
+  on the other's chain; snapshots installed both ways.
+  `scripts/state-durable-every-smoke.py` also kills a light client and
+  checks that transactions acknowledged as included keep their heights.
 - Benchmark runner: `crates/bench/suites.toml` and a `Justfile` give
   golem-db's load benchmark on the arkiv engine to golem-db's benchmark
   runner, with the suites named as golem-db's and `load-10k`

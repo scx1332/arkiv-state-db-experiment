@@ -1,21 +1,17 @@
-//! Storage outcomes and trust boundaries for retained bodies and light headers.
+//! Storage outcomes and trust boundaries for retained bodies and light
+//! headers, on the append-only stores
+//! (docs/proposals/2026-12-08-append-only-history.md).
 
 use alloy_primitives::keccak256;
 use arkiv_db::{
     B256, Budget, CellName, Engine, NamespaceId, Value, decode_exact, encode,
     proof::{EqQuery, EqRequest, SnapshotRef, VerifiedEq},
 };
-use arkiv_db_memory::MemoryVersionedStore;
-use arkiv_db_storage::{
-    testing::{CommitFault, FaultyStore, ReadScope},
-    versioned::{
-        CommitBatch, CommitOutcome, Head, ObjectReader, SpaceId, StorageErrorKind, Table,
-        VersionedStore,
-    },
-};
 use arkiv_node::signed::{
+    appendlog::{DiskMedia, Limits, MemoryMedia},
     crypto::Signer,
     history::{BODY_CAP, BodyRef, History},
+    legacy,
     light::Light,
     protocol::{SignedGenesis, SignedHeader},
 };
@@ -53,134 +49,117 @@ fn message<T>(result: arkiv_node::signed::Result<T>) -> &'static str {
     result.err().expect("expected rejection").code.as_str()
 }
 
-#[test]
-fn history_content_addressing_retains_orphans_and_retries_without_height_conflicts() {
-    let store = Arc::new(MemoryVersionedStore::new());
-    let genesis = B256::repeat_byte(9);
-    let mut history = History::create(store.clone(), genesis).unwrap();
-    let a = b"height 1, candidate A, retained payload sentinel";
-    let b = b"height 1, candidate B";
-    let expected = history.reference(a).unwrap();
-    let first = history.persist(a).unwrap();
-    assert_eq!(first, expected);
-    let second = history.persist(b).unwrap();
-    assert_ne!(first, second);
-    assert_eq!(history.persist(a).unwrap(), first);
-    assert_eq!(store.head().unwrap().unwrap().height, 2);
-    // The adapter uses raw keccak of a framed object, not the protocol digest.
-    let mut framed = b"ARKSIGNEDBODY1".to_vec();
-    framed.extend_from_slice(genesis.as_slice());
-    framed.extend_from_slice(&(a.len() as u32).to_be_bytes());
-    framed.extend_from_slice(a);
-    assert_eq!(first.id, keccak256(&framed));
-    assert_eq!(
-        store
-            .read_object(SpaceId::Host, &first.id.0)
-            .unwrap()
-            .unwrap(),
-        framed
-    );
-    assert!(
-        store
-            .read_record(Table::Blocks, &1u64.to_be_bytes())
-            .unwrap()
-            .is_none()
-    );
-    let reopened = History::open(store, genesis).unwrap();
-    assert_eq!(reopened.read(&first).unwrap(), a);
-    assert_eq!(reopened.read(&second).unwrap(), b);
+/// A body of the block `certificate` names: a block's encoding starts with
+/// its format version and its certificate.
+fn body(certificate: &SignedHeader, rest: &[u8]) -> Vec<u8> {
+    let mut bytes = 1u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&encode(certificate));
+    bytes.extend_from_slice(rest);
+    bytes
 }
 
-#[test]
-fn history_open_checks_head_body_but_reads_older_bodies_lazily() {
-    let source = Arc::new(MemoryVersionedStore::new());
-    let genesis = B256::repeat_byte(1);
-    let mut history = History::create(source.clone(), genesis).unwrap();
-    let old = history.persist(b"old body").unwrap();
-    let latest = history.persist(b"head body").unwrap();
-    let head = source.head().unwrap().unwrap();
-    // Simulate an incomplete restore: all reference metadata is retained but
-    // body objects can be missing. Opening must not scan old transaction data.
-    for retain_head in [false, true] {
-        let restored = Arc::new(MemoryVersionedStore::with_database_id(source.database_id()));
-        let mut batch = CommitBatch::new(None, head);
-        for key in [
-            b"signed-history/profile".as_slice(),
-            b"signed-history/identity",
-        ] {
-            batch.put_record(
-                Table::Meta,
-                key,
-                source.read_record(Table::Meta, key).unwrap().unwrap(),
-            );
-        }
-        for sequence in 0..=head.height {
-            let key = sequence.to_be_bytes();
-            batch.put_record(
-                Table::Manifests,
-                key,
-                source.read_record(Table::Manifests, &key).unwrap().unwrap(),
-            );
-        }
-        if retain_head {
-            batch.put_object(
-                SpaceId::Host,
-                latest.id.0,
-                source
-                    .read_object(SpaceId::Host, &latest.id.0)
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-        assert_eq!(restored.commit(&batch), CommitOutcome::Committed);
-        if retain_head {
-            let opened = History::open(restored.clone(), genesis).unwrap();
-            assert_eq!(restored.stats().object_reads(), 1);
-            assert_eq!(opened.read(&latest).unwrap(), b"head body");
-            assert_eq!(message(opened.read(&old)), "HistoryUnavailable");
-        } else {
-            assert_eq!(
-                message(History::open(restored, genesis)),
-                "HistoryUnavailable"
-            );
-        }
+/// The certificates of heights `0..=height` of one chain.
+fn chain(genesis: &SignedGenesis, signer: &Signer, height: u64) -> Vec<SignedHeader> {
+    let mut chain = vec![certificate(genesis, signer)];
+    for _ in 0..height {
+        let parent = chain.last().unwrap().clone();
+        chain.push(next(genesis, signer, &parent, 1));
     }
+    chain
 }
 
 #[test]
-fn history_redb_reopen_retains_the_same_content_addresses() {
-    use arkiv_db_redb::{RedbConfig, RedbStore};
-    let path = std::env::temp_dir().join(format!(
-        "arkiv-signed-history-{}.redb",
+fn bodies_keep_their_references_and_a_later_candidate_replaces_the_first() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 1);
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    history
+        .persist_block(&headers[0], &body(&headers[0], b""))
+        .unwrap();
+    let a = body(&headers[1], b"candidate A, retained payload sentinel");
+    let expected = history.reference(&a).unwrap();
+    let first = history.persist_block(&headers[1], &a).unwrap();
+    assert_eq!(first, expected);
+    // The reference is the raw keccak of the frame, as node.redb holds it.
+    let mut framed = b"ARKSIGNEDBODY1".to_vec();
+    framed.extend_from_slice(genesis.hash().as_slice());
+    framed.extend_from_slice(&(a.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&a);
+    assert_eq!(first.id, keccak256(&framed));
+    // Idempotent: nothing is written again.
+    let records = history.records();
+    assert_eq!(history.persist_block(&headers[1], &a).unwrap(), first);
+    assert_eq!(history.records(), records);
+    // Another candidate at the height replaces the first.
+    let other = next(&genesis, &signer, &headers[0], 2);
+    let b = body(&other, b"candidate B");
+    let second = history.persist_block(&other, &b).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(history.read_body(1, &second).unwrap(), b);
+    assert_eq!(message(history.read_body(1, &first)), "HistoryUnavailable");
+    assert_eq!(history.indexed(1).unwrap().unwrap().certificate, other);
+    // The body must be the certificate's block.
+    let third = next(&genesis, &signer, &other, 3);
+    assert_eq!(
+        message(history.persist_block(&third, &body(&other, b""))),
+        "InvalidRequest"
+    );
+    drop(history);
+    let reopened = History::open(media, genesis.hash()).unwrap();
+    assert_eq!(reopened.read_body(1, &second).unwrap(), b);
+    let (indexed, bytes) = reopened.read_height(0).unwrap().unwrap();
+    assert_eq!(
+        (indexed.certificate, bytes),
+        (headers[0].clone(), body(&headers[0], b""))
+    );
+}
+
+#[test]
+fn a_disk_history_reopens_with_the_same_references_and_refuses_a_second_handle() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkiv-signed-history-{}",
         arkiv_db_storage::versioned::DatabaseId::random()
     ));
-    let genesis = B256::repeat_byte(8);
-    let (first, second) = {
-        let store = Arc::new(RedbStore::create(&path, RedbConfig::default()).unwrap());
-        let mut history = History::create(store, genesis).unwrap();
-        (
-            history.persist(b"candidate at height 1").unwrap(),
-            history.persist(b"replacement at height 1").unwrap(),
-        )
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 3);
+    let references: Vec<BodyRef> = {
+        let media = Arc::new(DiskMedia::open(&dir, true).unwrap());
+        let mut history = History::create(media, genesis.hash()).unwrap();
+        assert!(
+            DiskMedia::open(&dir, true).is_err(),
+            "the directory is locked"
+        );
+        headers
+            .iter()
+            .map(|h| {
+                history
+                    .persist_block(h, &body(h, &[h.header.height as u8; 100]))
+                    .unwrap()
+            })
+            .collect()
     };
-    {
-        let store = Arc::new(RedbStore::open(&path, RedbConfig::default()).unwrap());
-        let mut history = History::open(store.clone(), genesis).unwrap();
-        assert_eq!(history.read(&first).unwrap(), b"candidate at height 1");
-        assert_eq!(history.read(&second).unwrap(), b"replacement at height 1");
-        assert_eq!(history.persist(b"candidate at height 1").unwrap(), first);
-        assert_eq!(store.head().unwrap().unwrap().height, 2);
+    let media = Arc::new(DiskMedia::open(&dir, false).unwrap());
+    let history = History::open(media, genesis.hash()).unwrap();
+    for (h, reference) in headers.iter().zip(&references) {
+        assert_eq!(
+            history.read_body(h.header.height, reference).unwrap(),
+            body(h, &[h.header.height as u8; 100])
+        );
     }
-    std::fs::remove_file(path).unwrap();
+    drop(history);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn history_reference_codec_and_limits_are_exact_and_bounded() {
-    let store = Arc::new(MemoryVersionedStore::new());
-    let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-    let bytes = vec![0xab; BODY_CAP];
-    let reference = history.persist(&bytes).unwrap();
-    assert_eq!(history.read(&reference).unwrap(), bytes);
+fn body_limits_and_the_reference_codec_are_exact() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let mut history = History::create(MemoryMedia::new(), genesis.hash()).unwrap();
+    let mut bytes = body(&root, &[]);
+    bytes.resize(BODY_CAP, 0xab);
+    let reference = history.persist_block(&root, &bytes).unwrap();
+    assert_eq!(history.read_body(0, &reference).unwrap(), bytes);
     let encoded = encode(&reference);
     assert_eq!(encoded.len(), 36);
     assert_eq!(decode_exact::<BodyRef>(&encoded).unwrap(), reference);
@@ -195,216 +174,426 @@ fn history_reference_codec_and_limits_are_exact_and_bounded() {
         len: (BODY_CAP + 1) as u32,
     };
     assert!(decode_exact::<BodyRef>(&encode(&invalid)).is_err());
-    assert_eq!(message(history.read(&invalid)), "StorageCorrupt");
+    assert_eq!(message(history.read_body(0, &invalid)), "StorageCorrupt");
+    let records = history.records();
+    bytes.push(0);
     assert_eq!(
-        message(history.persist(&vec![0; BODY_CAP + 1])),
+        message(history.persist_block(&root, &bytes)),
         "CapacityReached"
     );
-    assert_eq!(store.head().unwrap().unwrap().height, 1);
+    assert_eq!(history.records(), records);
 }
 
 #[test]
-fn history_rejects_wrong_profile_run_missing_object_length_hash_and_frame() {
-    let store = Arc::new(MemoryVersionedStore::new());
-    let genesis = B256::repeat_byte(1);
-    let mut history = History::create(store.clone(), genesis).unwrap();
+fn another_chain_role_or_damaged_body_is_refused() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    let reference = history.persist_block(&root, &body(&root, b"body")).unwrap();
     assert_eq!(
-        message(History::open(store.clone(), B256::repeat_byte(2))),
+        message(History::open(media.clone(), B256::repeat_byte(2))),
         "IdentityMismatch"
     );
     assert_eq!(
-        message(History::open(
-            Arc::new(MemoryVersionedStore::new()),
-            genesis
-        )),
+        message(History::open(MemoryMedia::new(), genesis.hash())),
         "IdentityMismatch"
     );
-    let reference = history.persist(b"body").unwrap();
     assert_eq!(
-        message(history.read(&BodyRef {
-            id: B256::repeat_byte(8),
-            len: 4
-        })),
-        "HistoryUnavailable"
+        message(Light::open(media.clone(), &genesis)),
+        "IdentityMismatch"
     );
-    assert_eq!(
-        message(history.read(&BodyRef {
-            len: 3,
-            ..reference
-        })),
-        "StorageCorrupt"
-    );
-    assert_eq!(
-        message(history.read(&BodyRef {
-            len: 5,
-            ..reference
-        })),
-        "StorageCorrupt"
-    );
-    // MemoryStore intentionally does not hash objects; inject a damaged medium
-    // to establish that the history layer independently checks both hash/frame.
-    for (id, frame) in [
-        (B256::repeat_byte(3), vec![0; 4]),
-        (keccak256([0u8; 49]), vec![0; 49]),
-    ] {
-        let old = store.head().unwrap().unwrap();
-        let mut batch = CommitBatch::new(
-            Some(old),
-            Head {
-                height: old.height + 1,
-                hash: id.0,
-            },
-        );
-        batch.put_object(SpaceId::Host, id.0, frame);
-        assert_eq!(store.commit(&batch), CommitOutcome::Committed);
+    for len in [reference.len - 1, reference.len + 1] {
         assert_eq!(
-            message(history.read(&BodyRef { id, len: 0 })),
-            "StorageCorrupt"
+            message(history.read_body(0, &BodyRef { len, ..reference })),
+            "HistoryUnavailable"
         );
     }
+    drop(history);
+    // A flipped byte in the body: the frame no longer hashes to its
+    // reference, at open (the newest body is checked) and on read.
+    let name = "00000001.seg";
+    let mut bytes = media.contents(name).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"body").unwrap();
+    bytes[at] ^= 1;
+    media.replace(name, bytes);
+    assert_eq!(
+        message(History::open(media.clone(), genesis.hash())),
+        "StorageCorrupt"
+    );
 }
 
 #[test]
-fn history_absent_pending_body_requires_explicit_exact_retry() {
-    for fault in [
-        CommitFault::NotCommitted(StorageErrorKind::Io),
-        CommitFault::IndeterminateNotApplied(StorageErrorKind::Io),
-    ] {
-        let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-        let expected = history.reference(b"sole pending body").unwrap();
-        store.push_commit_fault(fault);
-        assert!(history.persist(b"sole pending body").is_err());
-        assert_eq!(message(history.persist(b"replacement")), "CommitUncertain");
+fn absent_pending_body_requires_the_exact_retry() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let candidate = body(&root, b"sole pending body");
+    // A write that fails, and a sync that fails and loses the write.
+    for fault in [0, 1] {
+        let media = MemoryMedia::new();
+        let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+        let expected = history.reference(&candidate).unwrap();
+        let records = history.records();
+        if fault == 0 {
+            media.fail_writes(1);
+        } else {
+            media.fail_syncs(1, true);
+        }
+        assert!(history.persist_block(&root, &candidate).is_err());
+        let other = body(&root, b"replacement");
         assert_eq!(
-            message(history.persist(b"sole pending body")),
+            message(history.persist_block(&root, &other)),
             "CommitUncertain"
         );
-        assert_eq!(message(history.read(&expected)), "CommitUncertain");
+        assert_eq!(message(history.read_body(0, &expected)), "CommitUncertain");
+        assert_eq!(
+            message(history.retry_exact_block(&root, &other)),
+            "PendingHistoryMismatch"
+        );
         assert_eq!(history.retry_pending().unwrap(), expected);
-        assert_eq!(history.read(&expected).unwrap(), b"sole pending body");
-        assert_eq!(store.head().unwrap().unwrap().height, 1);
+        assert_eq!(history.read_body(0, &expected).unwrap(), candidate);
+        assert_eq!(history.records(), records + 1);
         assert_eq!(message(history.retry_pending()), "NoPendingHistory");
     }
 }
 
 #[test]
-fn history_observed_uncertain_body_never_becomes_an_acknowledged_reference() {
-    for fault in [
-        CommitFault::IndeterminateApplied(StorageErrorKind::Io),
-        CommitFault::AckLost,
-    ] {
-        let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-        let reference = history.reference(b"unknown durability").unwrap();
-        store.push_commit_fault(fault);
+fn a_body_written_but_not_acknowledged_never_becomes_acknowledged() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    let candidate = body(&root, b"unknown durability");
+    let reference = history.reference(&candidate).unwrap();
+    // The sync fails; the bytes stay readable.
+    media.fail_syncs(1, false);
+    assert_eq!(
+        message(history.persist_block(&root, &candidate)),
+        "CommitUncertain"
+    );
+    for _ in 0..2 {
+        assert_eq!(message(history.retry_pending()), "CommitUncertain");
+        assert_eq!(message(history.read_body(0, &reference)), "CommitUncertain");
         assert_eq!(
-            message(history.persist(b"unknown durability")),
+            message(history.persist_block(&root, &candidate)),
             "CommitUncertain"
         );
-        for _ in 0..2 {
-            assert_eq!(message(history.retry_pending()), "CommitUncertain");
-            assert_eq!(message(history.read(&reference)), "CommitUncertain");
-            assert_eq!(
-                message(history.persist(b"another block")),
-                "CommitUncertain"
-            );
-        }
-        // Storage observes the object, but this is not durable acknowledgement.
-        assert!(
-            store
-                .read_object(SpaceId::Host, &reference.id.0)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(store.head().unwrap().unwrap().height, 1);
     }
+    drop(history);
+    // After a restart it is an orphan the state may or may not name.
+    let history = History::open(media, genesis.hash()).unwrap();
+    assert_eq!(history.read_body(0, &reference).unwrap(), candidate);
 }
 
 #[test]
-fn history_failed_recovery_retains_the_identical_candidate() {
-    let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-    let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-    let expected = history.reference(b"candidate").unwrap();
-    store.push_commit_fault(CommitFault::IndeterminateNotApplied(StorageErrorKind::Io));
-    assert!(history.persist(b"candidate").is_err());
-    store.fail_next_recoveries(1, StorageErrorKind::Io);
+fn a_failed_recovery_keeps_the_candidate_for_the_next_retry() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    let candidate = body(&root, b"candidate");
+    let expected = history.reference(&candidate).unwrap();
+    media.fail_writes(1);
+    assert!(history.persist_block(&root, &candidate).is_err());
+    media.fail_reads(1);
     assert_eq!(message(history.retry_pending()), "StorageUnavailable");
-    assert_eq!(message(history.persist(b"replacement")), "CommitUncertain");
+    assert_eq!(
+        message(history.persist_block(&root, &body(&root, b"replacement"))),
+        "CommitUncertain"
+    );
     assert_eq!(history.retry_pending().unwrap(), expected);
 }
 
 #[test]
-fn history_exact_retry_recovers_preflight_reads_and_rejects_pending_replacement() {
-    for scope in [ReadScope::Head, ReadScope::AllObjects] {
-        let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-        let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-        let reference = history.reference(b"exact candidate").unwrap();
-        store.fail_reads(scope, StorageErrorKind::Io, Some(1));
-        assert_eq!(
-            message(history.persist(b"exact candidate")),
-            "StorageUnavailable"
-        );
-        assert_eq!(message(history.retry_pending()), "NoPendingHistory");
-        assert_eq!(history.retry_exact(b"exact candidate").unwrap(), reference);
-        assert_eq!(history.read(&reference).unwrap(), b"exact candidate");
-        assert_eq!(store.head().unwrap().unwrap().height, 1);
-    }
-    let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-    let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-    store.push_commit_fault(CommitFault::IndeterminateNotApplied(StorageErrorKind::Io));
+fn a_read_failure_before_the_body_is_taken_is_retried_exactly() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    let candidate = body(&root, b"exact candidate");
+    let reference = history.reference(&candidate).unwrap();
+    media.fail_reads(1);
     assert_eq!(
-        message(history.persist(b"retained candidate")),
-        "CommitUncertain"
+        message(history.persist_block(&root, &candidate)),
+        "StorageUnavailable"
     );
+    assert_eq!(message(history.retry_pending()), "NoPendingHistory");
     assert_eq!(
-        message(history.retry_exact(b"replacement")),
-        "PendingHistoryMismatch"
+        history.retry_exact_block(&root, &candidate).unwrap(),
+        reference
     );
-    let reference = history.retry_exact(b"retained candidate").unwrap();
-    assert_eq!(history.read(&reference).unwrap(), b"retained candidate");
+    assert_eq!(history.read_body(0, &reference).unwrap(), candidate);
 }
 
 #[test]
-fn history_conflict_during_pending_write_blocks_every_retry() {
-    let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-    let mut history = History::create(store.clone(), B256::repeat_byte(1)).unwrap();
-    store.push_commit_fault(CommitFault::IndeterminateNotApplied(StorageErrorKind::Io));
-    assert_eq!(message(history.persist(b"candidate")), "CommitUncertain");
+fn a_conflict_during_a_pending_write_blocks_every_retry() {
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    let candidate = body(&root, b"candidate");
+    media.fail_syncs(1, true);
+    assert_eq!(
+        message(history.persist_block(&root, &candidate)),
+        "CommitUncertain"
+    );
     assert_eq!(
         message(history.freeze_conflict(b"caller-authenticated evidence")),
         "CommitUncertain"
     );
     assert_eq!(message(history.retry_pending()), "ChainConflict");
-    assert_eq!(message(history.retry_exact(b"candidate")), "ChainConflict");
-    assert_eq!(message(history.persist(b"candidate")), "ChainConflict");
-    store.recover().unwrap();
-    assert_eq!(store.head().unwrap().unwrap().height, 0);
-}
-
-#[test]
-fn history_conflict_marker_has_an_independent_sequence_and_survives_reopen() {
-    let store = Arc::new(MemoryVersionedStore::new());
-    let (genesis, signer) = signed_genesis();
-    let mut history = History::create(store.clone(), genesis.hash()).unwrap();
-    history.persist(b"orphan one").unwrap();
-    history.persist(b"orphan two").unwrap();
-    let first = next(&genesis, &signer, &certificate(&genesis, &signer), 1);
-    let second = conflict(&genesis, &signer, &first);
-    first.authenticate(&genesis).unwrap();
-    second.authenticate(&genesis).unwrap();
-    history.freeze_conflict(&encode(&(first, second))).unwrap();
-    assert_eq!(store.head().unwrap().unwrap().height, 3);
-    assert_eq!(message(history.persist(b"blocked")), "ChainConflict");
     assert_eq!(
-        message(History::open(store, genesis.hash())),
+        message(history.retry_exact_block(&root, &candidate)),
+        "ChainConflict"
+    );
+    assert_eq!(
+        message(history.persist_block(&root, &candidate)),
         "ChainConflict"
     );
 }
 
 #[test]
+fn conflict_evidence_survives_reopen() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 1);
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    history
+        .persist_block(&headers[0], &body(&headers[0], b""))
+        .unwrap();
+    let second = conflict(&genesis, &signer, &headers[1]);
+    history
+        .freeze_conflict(&encode(&(headers[1].clone(), second)))
+        .unwrap();
+    assert_eq!(
+        message(history.persist_block(&headers[1], &body(&headers[1], b""))),
+        "ChainConflict"
+    );
+    drop(history);
+    assert_eq!(
+        message(History::open(media, genesis.hash())),
+        "ChainConflict"
+    );
+}
+
+/// The first certificate seen at a height is kept and returned against a
+/// different one, across a reopen; a block's certificate counts as seen.
+#[test]
+fn observations_survive_reopen_and_a_block_is_its_own_observation() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 2);
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    for h in &headers[..2] {
+        history.persist_block(h, &body(h, b"")).unwrap();
+    }
+    assert!(history.remember_header(&headers[2]).unwrap().is_none());
+    assert!(history.remember_header(&headers[2]).unwrap().is_none());
+    assert_eq!(
+        history
+            .remember_header(&conflict(&genesis, &signer, &headers[1]))
+            .unwrap(),
+        Some(headers[1].clone())
+    );
+    drop(history);
+    let mut history = History::open(media.clone(), genesis.hash()).unwrap();
+    let other = conflict(&genesis, &signer, &headers[2]);
+    let prior = history.remember_header(&other).unwrap().unwrap();
+    assert_eq!(prior, headers[2]);
+    history.freeze_conflict(&encode(&(prior, other))).unwrap();
+    assert_eq!(
+        message(History::open(media, genesis.hash())),
+        "ChainConflict"
+    );
+}
+
+/// A follower observes a block's certificate and then imports the block:
+/// one record and one sync. An observation no block followed is written
+/// and synced by `sync`.
+#[test]
+fn an_observed_block_costs_one_record_and_one_sync() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 3);
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    history
+        .persist_block(&headers[0], &body(&headers[0], b""))
+        .unwrap();
+    for h in &headers[1..3] {
+        let (records, syncs) = (history.records(), media.syncs());
+        assert!(history.remember_header(h).unwrap().is_none());
+        history.persist_block(h, &body(h, b"block")).unwrap();
+        assert_eq!((history.records(), media.syncs()), (records + 1, syncs + 1));
+    }
+    let (records, syncs) = (history.records(), media.syncs());
+    assert!(history.remember_header(&headers[3]).unwrap().is_none());
+    history.sync().unwrap();
+    assert_eq!((history.records(), media.syncs()), (records + 1, syncs + 1));
+    // Nothing left to sync.
+    history.sync().unwrap();
+    assert_eq!(media.syncs(), syncs + 1);
+    // A power cut keeps every acknowledged body and the synced observation.
+    history.abandon();
+    media.power_cut();
+    let mut history = History::open(media, genesis.hash()).unwrap();
+    assert_eq!(history.indexed(2).unwrap().unwrap().certificate, headers[2]);
+    assert_eq!(
+        history
+            .remember_header(&conflict(&genesis, &signer, &headers[3]))
+            .unwrap(),
+        Some(headers[3].clone())
+    );
+}
+
+/// A failed observation write fences the history like a failed body.
+#[test]
+fn an_uncertain_observation_write_fences_body_publication() {
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 2);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    history
+        .persist_block(&headers[0], &body(&headers[0], b""))
+        .unwrap();
+    history.remember_header(&headers[2]).unwrap();
+    media.fail_writes(1);
+    assert!(history.sync().is_err());
+    assert_eq!(
+        message(history.persist_block(&headers[1], &body(&headers[1], b""))),
+        "CommitUncertain"
+    );
+    assert_eq!(
+        message(history.retry_exact_block(&headers[1], &body(&headers[1], b""))),
+        "CommitUncertain"
+    );
+}
+
+fn small() -> Limits {
+    Limits {
+        segment_bytes: 8 << 10,
+        runway_bytes: 1 << 10,
+        ..Limits::default()
+    }
+}
+
+/// The prune floor moves per call as before; a segment is deleted once all
+/// its blocks are below it, after the genesis body and the observations
+/// above the floor in it are written again.
+#[test]
+fn pruning_serves_nothing_below_the_floor_and_deletes_whole_segments() {
+    let media = MemoryMedia::new();
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 120);
+    let mut history = History::create_with(media.clone(), genesis.hash(), small()).unwrap();
+    history
+        .persist_block(&headers[0], &body(&headers[0], b"genesis"))
+        .unwrap();
+    // An observation far ahead lands in the first segment.
+    let far = next(&genesis, &signer, &headers[120], 9);
+    history.remember_header(&far).unwrap();
+    for h in &headers[1..=100] {
+        history.persist_block(h, &body(h, &[7; 300])).unwrap();
+    }
+    let segments = history.segments().len();
+    assert!(segments > 3, "{segments} segments");
+    let floor = history.prune_below(50, 10).unwrap().height;
+    assert!((11..50).contains(&floor), "{floor}");
+    assert_eq!(history.indexed(floor - 1).unwrap(), None);
+    assert!(history.indexed(floor).unwrap().is_some());
+    assert!(history.read_height(floor - 1).unwrap().is_none());
+    while history.pruned().unwrap().height < 90 {
+        history.prune_below(90, 10).unwrap();
+    }
+    assert_eq!(history.pruned().unwrap().height, 90);
+    assert!(history.segments().len() < segments, "segments were deleted");
+    assert!(history.segments()[0].1.max_block.unwrap() >= 90);
+    // Kept: the genesis body, the bodies from the floor up, the far
+    // observation.
+    assert_eq!(
+        history.read_height(0).unwrap().unwrap().1,
+        body(&headers[0], b"genesis")
+    );
+    for height in 90..=100 {
+        assert!(history.read_height(height).unwrap().is_some(), "{height}");
+    }
+    assert_eq!(
+        history
+            .remember_header(&conflict(&genesis, &signer, &far))
+            .unwrap(),
+        Some(far.clone())
+    );
+    drop(history);
+    let mut history = History::open_with(media, genesis.hash(), small()).unwrap();
+    assert_eq!(history.pruned().unwrap().height, 90);
+    assert!(history.indexed(89).unwrap().is_none());
+    assert_eq!(
+        history.read_height(0).unwrap().unwrap().0.certificate,
+        headers[0]
+    );
+    assert_eq!(
+        history
+            .remember_header(&conflict(&genesis, &signer, &far))
+            .unwrap(),
+        Some(far)
+    );
+    for h in &headers[101..=120] {
+        history.persist_block(h, &body(h, &[7; 300])).unwrap();
+    }
+}
+
+/// A run directory of 0.2.0-alpha.2 (a `history.redb` or `headers.redb`
+/// database) is refused, with a message naming the file; a new one gets
+/// the text file that an earlier version refuses to open.
+#[test]
+fn a_run_directory_of_an_earlier_version_is_refused() {
+    use arkiv_db_redb::{RedbConfig, RedbStore};
+    let dir = std::env::temp_dir().join(format!(
+        "arkiv-legacy-{}",
+        arkiv_db_storage::versioned::DatabaseId::random()
+    ));
+    let (genesis, signer) = signed_genesis();
+    let root = certificate(&genesis, &signer);
+    for (file, light) in [("history.redb", false), ("headers.redb", true)] {
+        let old = dir.join(format!("old-{file}"));
+        std::fs::create_dir_all(&old).unwrap();
+        drop(RedbStore::create(old.join(file), RedbConfig::default()).unwrap());
+        let refused = if light {
+            legacy::headers(&old, genesis.clone(), root.clone())
+                .err()
+                .unwrap()
+        } else {
+            legacy::history(&old, genesis.hash(), true).err().unwrap()
+        };
+        assert_eq!(refused.code.as_str(), "IdentityMismatch");
+        let cause = refused.cause.unwrap();
+        assert!(
+            cause.contains(file) && cause.contains("empty run directory"),
+            "{cause}"
+        );
+        assert!(!old.join(if light { "headers" } else { "history" }).exists());
+        let new = dir.join(format!("new-{file}"));
+        std::fs::create_dir_all(&new).unwrap();
+        if light {
+            legacy::headers(&new, genesis.clone(), root.clone()).unwrap();
+        } else {
+            legacy::history(&new, genesis.hash(), true).unwrap();
+        }
+        let marker = std::fs::read(new.join(file)).unwrap();
+        assert!(marker.starts_with(b"arkiv: "));
+        assert!(RedbStore::open(new.join(file), RedbConfig::default()).is_err());
+        // The marked directory opens again.
+        if light {
+            legacy::headers(&new, genesis.clone(), root.clone()).unwrap();
+        } else {
+            legacy::history(&new, genesis.hash(), false).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn light_authenticates_chain_and_reopens_only_the_pinned_profile() {
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let mut light = Light::create(store.clone(), genesis.clone(), root.clone()).unwrap();
@@ -431,7 +620,7 @@ fn light_authenticates_chain_and_reopens_only_the_pinned_profile() {
         message(History::open(store, genesis.hash())),
         "IdentityMismatch"
     );
-    let history_store = Arc::new(MemoryVersionedStore::new());
+    let history_store = MemoryMedia::new();
     History::create(history_store.clone(), genesis.hash()).unwrap();
     assert_eq!(
         message(Light::open(history_store, &genesis)),
@@ -441,7 +630,7 @@ fn light_authenticates_chain_and_reopens_only_the_pinned_profile() {
 
 #[test]
 fn light_rejects_invalid_signature_parent_time_and_gap_without_freezing() {
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let mut light = Light::create(store.clone(), genesis.clone(), root.clone()).unwrap();
@@ -452,12 +641,8 @@ fn light_rejects_invalid_signature_parent_time_and_gap_without_freezing() {
     let mut parent = first.header;
     parent.parent_hash = B256::repeat_byte(4);
     let bad_parent = SignedHeader::sign(&genesis, parent, &signer).unwrap();
-    let mut invalid_parent_light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
-        genesis.clone(),
-        root.clone(),
-    )
-    .unwrap();
+    let mut invalid_parent_light =
+        Light::create(MemoryMedia::new(), genesis.clone(), root.clone()).unwrap();
     assert_eq!(
         message(invalid_parent_light.append(std::slice::from_ref(&bad_parent), &bad_parent)),
         "InvalidHeader"
@@ -488,7 +673,7 @@ fn light_rejects_invalid_signature_parent_time_and_gap_without_freezing() {
 
 #[test]
 fn light_persists_both_authentic_conflicting_certificates_and_refuses_reopen() {
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let mut light = Light::create(store.clone(), genesis.clone(), root.clone()).unwrap();
@@ -500,14 +685,10 @@ fn light_persists_both_authentic_conflicting_certificates_and_refuses_reopen() {
     assert!(light.append(&[], &forged).is_err());
     assert_eq!(light.header(1).unwrap(), first);
     assert_eq!(message(light.append(&[], &other)), "ChainConflict");
-    let evidence = store
-        .read_record(Table::Meta, b"signed-light/conflict")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        decode_exact::<(SignedHeader, SignedHeader)>(&evidence).unwrap(),
-        (first, other)
-    );
+    // Both certificates are in the store, as the evidence.
+    let segment = store.contents("00000001.seg").unwrap();
+    let evidence = encode(&(first, other));
+    assert!(segment.windows(evidence.len()).any(|w| w == evidence));
     assert_eq!(message(light.header(0)), "ChainConflict");
     assert_eq!(message(Light::open(store, &genesis)), "ChainConflict");
 }
@@ -518,7 +699,7 @@ fn light_accepts_a_different_valid_signature_for_the_same_native_header() {
         Scalar,
         ecdsa::{SigningKey, hazmat::SignPrimitive},
     };
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let first = next(&genesis, &signer, &root, 1);
@@ -542,19 +723,13 @@ fn light_accepts_a_different_valid_signature_for_the_same_native_header() {
         .append(std::slice::from_ref(&alternate), &alternate)
         .unwrap();
     assert_eq!(light.head, first.header);
-    assert!(
-        store
-            .read_record(Table::Meta, b"signed-light/conflict")
-            .unwrap()
-            .is_none()
-    );
     assert_eq!(Light::open(store, &genesis).unwrap().head, first.header);
 }
 
 #[test]
 fn light_detects_conflicts_inside_a_batch_and_between_batch_and_sample() {
     for include_conflict in [true, false] {
-        let store = Arc::new(MemoryVersionedStore::new());
+        let store = MemoryMedia::new();
         let (genesis, signer) = signed_genesis();
         let root = certificate(&genesis, &signer);
         let first = next(&genesis, &signer, &root, 1);
@@ -573,7 +748,7 @@ fn light_detects_conflicts_inside_a_batch_and_between_batch_and_sample() {
 
 #[test]
 fn future_sampled_certificates_are_durable_evidence_but_not_accepted_headers() {
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let mut future = root.header;
@@ -586,7 +761,6 @@ fn future_sampled_certificates_are_durable_evidence_but_not_accepted_headers() {
     assert_eq!(light.head, root.header);
     assert_eq!(light.observed, 10);
     assert_eq!(message(light.header(10)), "BlockNotSynced");
-    assert_eq!(store.head().unwrap().unwrap().height, 1);
     drop(light);
     let mut light = Light::open(store.clone(), &genesis).unwrap();
     assert_eq!(light.head, root.header);
@@ -600,82 +774,41 @@ fn future_sampled_certificates_are_durable_evidence_but_not_accepted_headers() {
 
 #[test]
 fn light_catalog_commit_sequence_is_independent_of_batched_chain_height() {
-    let store = Arc::new(MemoryVersionedStore::new());
+    let store = MemoryMedia::new();
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let first = next(&genesis, &signer, &root, 1);
     let second = next(&genesis, &signer, &first, 2);
     let third = next(&genesis, &signer, &second, 3);
     let mut light = Light::create(store.clone(), genesis.clone(), root.clone()).unwrap();
+    let syncs = store.syncs();
     light.append(&[], &third).unwrap();
     assert_eq!(light.head, root.header);
     light
         .append(&[first, second, third.clone()], &third)
         .unwrap();
     assert_eq!(light.head.height, 3);
-    assert_eq!(store.head().unwrap().unwrap().height, 2);
+    // One record and one sync per poll.
+    assert_eq!(store.syncs(), syncs + 2);
     let reopened = Light::open(store, &genesis).unwrap();
     assert_eq!(reopened.head, third.header);
     assert_eq!(reopened.header(3).unwrap(), third);
 }
 
 #[test]
-fn history_retains_future_observations_across_reopen_and_returns_conflicting_prior() {
-    let store = Arc::new(MemoryVersionedStore::new());
-    let (genesis, signer) = signed_genesis();
-    let mut history = History::create(store.clone(), genesis.hash()).unwrap();
-    let body = history.persist(b"head body").unwrap();
-    let first = next(&genesis, &signer, &certificate(&genesis, &signer), 1);
-    let second = next(&genesis, &signer, &first, 2);
-    assert!(history.remember_header(&second).unwrap().is_none());
-    assert!(history.remember_header(&second).unwrap().is_none());
-    assert_eq!(store.head().unwrap().unwrap().height, 2);
-    drop(history);
-    let mut history = History::open(store.clone(), genesis.hash()).unwrap();
-    assert_eq!(history.read(&body).unwrap(), b"head body");
-    let other = conflict(&genesis, &signer, &second);
-    let prior = history.remember_header(&other).unwrap().unwrap();
-    assert_eq!(prior, second);
-    prior.authenticate(&genesis).unwrap();
-    other.authenticate(&genesis).unwrap();
-    history.freeze_conflict(&encode(&(prior, other))).unwrap();
-    assert_eq!(
-        message(History::open(store, genesis.hash())),
-        "ChainConflict"
-    );
-}
-
-#[test]
-fn uncertain_observation_commit_fences_history_body_publication() {
-    let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
-    let (genesis, signer) = signed_genesis();
-    let mut history = History::create(store.clone(), genesis.hash()).unwrap();
-    let first = next(&genesis, &signer, &certificate(&genesis, &signer), 1);
-    store.push_commit_fault(CommitFault::IndeterminateApplied(StorageErrorKind::Io));
-    assert_eq!(message(history.remember_header(&first)), "CommitUncertain");
-    assert_eq!(
-        message(history.persist(b"no engine reference")),
-        "CommitUncertain"
-    );
-    assert_eq!(
-        message(history.retry_exact(b"no engine reference")),
-        "CommitUncertain"
-    );
-}
-
-#[test]
 fn light_storage_failure_never_advances_the_acknowledged_head() {
-    for fault in [
-        CommitFault::NotCommitted(StorageErrorKind::Io),
-        CommitFault::IndeterminateNotApplied(StorageErrorKind::Io),
-        CommitFault::IndeterminateApplied(StorageErrorKind::Io),
-    ] {
-        let store = Arc::new(FaultyStore::latching(MemoryVersionedStore::new()));
+    // A failed write, a failed sync that loses the write, one that keeps it.
+    for fault in [0, 1, 2] {
+        let store = MemoryMedia::new();
         let (genesis, signer) = signed_genesis();
         let root = certificate(&genesis, &signer);
         let mut light = Light::create(store.clone(), genesis.clone(), root.clone()).unwrap();
         let first = next(&genesis, &signer, &root, 1);
-        store.push_commit_fault(fault);
+        match fault {
+            0 => store.fail_writes(1),
+            1 => store.fail_syncs(1, true),
+            _ => store.fail_syncs(1, false),
+        }
         assert!(light.append(std::slice::from_ref(&first), &first).is_err());
         assert_eq!(light.head, root.header);
         assert_eq!(message(light.header(0)), "CommitUncertain");
@@ -691,8 +824,7 @@ fn light_verifies_native_eq_bytes_only_for_the_authenticated_snapshot() {
     let (genesis, signer) = signed_genesis();
     let root = certificate(&genesis, &signer);
     let first = next(&genesis, &signer, &root, 1);
-    let mut light =
-        Light::create(Arc::new(MemoryVersionedStore::new()), genesis.clone(), root).unwrap();
+    let mut light = Light::create(MemoryMedia::new(), genesis.clone(), root).unwrap();
     light.append(std::slice::from_ref(&first), &first).unwrap();
     let engine = Engine::with_limits(genesis.genesis.pricing.clone(), genesis.genesis.limits);
     let request = EqRequest {
@@ -743,4 +875,97 @@ fn light_verifies_native_eq_bytes_only_for_the_authenticated_snapshot() {
         message(light.verify(&request, None, &proof.bytes)),
         "ChainConflict"
     );
+}
+
+/// The used length of a segment: up to its last non-zero byte, padded as
+/// records are.
+fn used(bytes: &[u8]) -> usize {
+    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    end.div_ceil(8) * 8
+}
+
+/// A process killed while a body was being synced: the record may be
+/// anywhere from absent to whole, and its index row was never written.
+/// Cut at every byte of the record, the history opens with every earlier
+/// block, the cut one absent unless its record is whole, and takes the
+/// block again.
+#[test]
+fn a_body_cut_at_every_byte_reopens_with_the_blocks_before() {
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 3);
+    let media = MemoryMedia::new();
+    let mut history = History::create(media.clone(), genesis.hash()).unwrap();
+    for h in &headers[..3] {
+        history
+            .persist_block(h, &body(h, &[h.header.height as u8; 50]))
+            .unwrap();
+    }
+    let segment = "00000001.seg";
+    let start = used(&media.contents(segment).unwrap());
+    let last = body(&headers[3], &[3; 90]);
+    media.fail_syncs(1, false);
+    assert_eq!(
+        message(history.persist_block(&headers[3], &last)),
+        "CommitUncertain"
+    );
+    history.abandon();
+    let full = media.contents(segment).unwrap();
+    let end = used(&full);
+    // The record: a 24-byte header, height, reference and body, padded.
+    let data_end = start + 24 + 8 + 36 + last.len();
+    assert_eq!(end, data_end.div_ceil(8) * 8);
+    for cut in start..=end {
+        for zeroed in [false, true] {
+            let copy = media.copy();
+            let mut bytes = full.clone();
+            if zeroed {
+                bytes[cut..].fill(0);
+            } else {
+                bytes.truncate(cut);
+            }
+            copy.replace(segment, bytes);
+            let mut history = History::open(copy.clone(), genesis.hash()).unwrap();
+            for h in &headers[..3] {
+                assert_eq!(
+                    history
+                        .indexed(h.header.height)
+                        .unwrap()
+                        .unwrap()
+                        .certificate,
+                    *h,
+                    "cut at {cut}"
+                );
+            }
+            // Zeros over the padding only leave the record whole.
+            let whole = cut >= if zeroed { data_end } else { end };
+            assert_eq!(history.indexed(3).unwrap().is_some(), whole, "cut at {cut}");
+            let reference = history.persist_block(&headers[3], &last).unwrap();
+            assert_eq!(history.read_body(3, &reference).unwrap(), last);
+        }
+    }
+}
+
+/// Every poll a light client acknowledged survives a power cut.
+#[test]
+fn a_light_catalog_survives_a_power_cut_after_every_poll() {
+    let (genesis, signer) = signed_genesis();
+    let headers = chain(&genesis, &signer, 6);
+    let store = MemoryMedia::new();
+    let mut light = Light::create(store.clone(), genesis.clone(), headers[0].clone()).unwrap();
+    for (index, h) in headers.iter().enumerate().skip(1) {
+        light.append(std::slice::from_ref(h), h).unwrap();
+        if index % 2 == 0 {
+            // A power cut keeps what was synced: every acknowledged poll.
+            drop(light);
+            store.power_cut();
+            light = Light::open(store.clone(), &genesis).unwrap();
+            assert_eq!(light.head, h.header);
+        }
+    }
+    store.power_cut();
+    let light = Light::open(store, &genesis).unwrap();
+    assert_eq!(light.head, headers[6].header);
+    for h in &headers {
+        assert_eq!(light.header(h.header.height).unwrap(), *h);
+    }
 }

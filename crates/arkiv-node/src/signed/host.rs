@@ -173,7 +173,7 @@ pub struct Host {
     /// recovery per transaction, every digest) on each poll starves
     /// production. A stored block never changes.
     blocks: RefCell<BTreeMap<u64, std::sync::Arc<SignedBlock>>>,
-    /// Bodies expire from `history.redb` with the node's records (see
+    /// Bodies expire from the history with the node's records (see
     /// [`Self::prune_bodies`]); otherwise they are kept for followers.
     prune_bodies: bool,
     /// The snapshot pin ([`Self::set_body_pin`]): bodies from this height on
@@ -393,9 +393,8 @@ impl Host {
         (self.clock)()
     }
 
-    /// Let block bodies (and the history entries, height index rows and
-    /// observed headers of their heights) expire from `history.redb` with
-    /// the node's own per-height records. A node that does so can no longer
+    /// Let block bodies (and the certificates of their heights) expire from
+    /// the history with the node's own per-height records. A node that does so can no longer
     /// serve the expired blocks or headers to followers and light clients
     /// that start from genesis. Off by default.
     pub fn prune_bodies(&mut self, on: bool) -> Result<()> {
@@ -434,9 +433,29 @@ impl Host {
         self.engine.record_floor().expired(height)
     }
 
-    /// How far `history.redb` bodies are deleted.
+    /// How far history bodies are deleted.
     pub fn history_pruned(&self) -> Result<super::history::HistoryPruned> {
         self.history.pruned()
+    }
+
+    /// Makes the certificates [`Self::observe_certificate`] retained
+    /// durable. An imported block does it too; a follower calls this at the
+    /// end of a poll for observations no import followed.
+    pub fn sync_history(&mut self) -> Result<()> {
+        self.history
+            .sync()
+            .inspect_err(|_| self.health = Health::StorageFenced)
+    }
+
+    /// A checkpoint of the history, so that the next start reads none of it
+    /// again (a clean stop).
+    pub fn checkpoint_history(&mut self) -> Result<()> {
+        self.history.checkpoint()
+    }
+
+    /// The counters of the history store, for the metrics exporter.
+    pub fn history_stats(&self) -> std::sync::Arc<super::appendlog::LogStats> {
+        self.history.stats()
     }
 
     /// Deletes bodies below the record floor, when bodies expire, and never
@@ -612,12 +631,12 @@ impl Host {
         Ok(host)
     }
 
-    /// Re-executes the blocks `history.redb` holds above the state head.
+    /// Re-executes the blocks the history holds above the state head.
     ///
     /// For a state database whose commits share a durable one
     /// (`RedbConfig::durable_every`, `RedbStore::shared_durability`): call
     /// it after [`Self::open`] and before anything else. A block body is
-    /// durable in `history.redb` before the state commit that publishes
+    /// durable in the history before the state commit that publishes
     /// it, so after a crash of such a database the history is ahead of the
     /// state by every block since the last durable state commit. All of
     /// them but possibly the last were published, and each is signed by
@@ -775,7 +794,7 @@ impl Host {
 
     fn read_block(&self, height: u64) -> Result<SignedBlock> {
         let record = self.record(height)?;
-        let bytes = self.history.read(&record.body)?;
+        let bytes = self.history.read_body(height, &record.body)?;
         let block: SignedBlock = decode_exact(&bytes).map_err(|e| {
             ErrorCode::StorageCorrupt.caused_by(format_args!("block {height}: {e}"))
         })?;
@@ -792,7 +811,7 @@ impl Host {
 
     /// The certificate of `height` for chain sync (headers, followers,
     /// equivocation checks): from the node records inside the window, and
-    /// from the `history.redb` height index below it while bodies are
+    /// from the history's height index below it while bodies are
     /// kept. `HistoryPruned` once the body expired too.
     pub fn chain_certificate(&self, height: u64) -> Result<SignedHeader> {
         if !self.record_expired(height) {
@@ -836,7 +855,7 @@ impl Host {
     }
 
     /// The stored canonical bytes of block `height` for public sync
-    /// (`GET blocks`), read through the `history.redb` height index at
+    /// (`GET blocks`), read through the history's height index at
     /// every height whose body is kept. They are not authenticated again
     /// here: a follower authenticates and re-executes every block it
     /// imports, and a block served to many followers must not cost a

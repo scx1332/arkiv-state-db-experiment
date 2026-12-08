@@ -81,7 +81,7 @@ A node with a window also drops its per-height records below `recordFloor`:
 the feed, block JSON, receipts and request status answer the same refusal,
 and hash lookups (`eth_getTransactionByHash`, `eth_getBlockByHash`,
 `eth_getTransactionReceipt`) answer `null`. Block bodies are kept apart in
-`history.redb`: with `bodyRetention: all` (`--body-retention archive`, the
+the history (`history/`): with `bodyRetention: all` (`--body-retention archive`, the
 default) headers, replication, `GET /signed/v1/blocks`,
 `eth_getTransactionByBlockNumberAndIndex` and
 `eth_getBlockTransactionCountByNumber` are served at every height from the

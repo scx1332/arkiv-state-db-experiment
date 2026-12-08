@@ -102,7 +102,7 @@ in-memory backend applies the same floor to its reads. `table_log` reports
 | Trie objects only reachable below the floor | yes in phase 1; deleted in phase 2 | |
 | Manifests, block index | all | about 500 B per height; `read_open` reads manifest 0, `read_manifest` checks the parent's index entry, inclusion lookups read the manifest at the inclusion height (producer hot path) |
 | Headers, certificates, feed records (`Blocks`) | all | light bootstrap from genesis, `genesis` endpoint, replication |
-| Transaction bodies (`history.redb`, simulator `Blocks`) | all | replication and re-execution of followers, transaction lookup, hash index rebuild |
+| Transaction bodies (`history/`, simulator `Blocks`) | all | replication and re-execution of followers, transaction lookup, hash index rebuild |
 | Inclusion records | all | duplicate and replay detection |
 
 ### Node consumers and errors
@@ -244,7 +244,8 @@ commit transaction, with deletion deferred by death height.**
 - Storage in `node.redb` only: `gc_refs` (`space || id` → count, state, death
   height) and `gc_dead` (death-height queue), a `store/gc/state` marker with
   the graph version, and a store format gate so binaries that do not maintain
-  counts refuse the file. `history.redb` is never GC-enabled.
+  counts refuse the file. The history is not a redb store and has no
+  garbage collection: it drops whole segments below its floor.
 - A count invariant violation does not halt production: the GC transaction is
   aborted and the commit is retried without GC under the same writer lock,
   marking GC `Suspended`; an operator rebuilds the counts.

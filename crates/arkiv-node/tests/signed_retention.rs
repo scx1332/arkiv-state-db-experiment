@@ -8,6 +8,7 @@ use arkiv_db::{
     durable::{Options, Retention},
 };
 use arkiv_db_memory::MemoryVersionedStore;
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry,
     arkiv::{ARKIV_ADDRESS, ArkivOperation},
@@ -73,13 +74,7 @@ fn node(retention: Retention) -> (Shared, String) {
             retention,
             ..Options::default()
         },
-        launch(
-            &genesis(),
-            signer(1),
-            [1; 16],
-            Arc::new(MemoryVersionedStore::new()),
-            true,
-        ),
+        launch(&genesis(), signer(1), [1; 16], MemoryMedia::new(), true),
         Prefill::None,
     )
     .unwrap();

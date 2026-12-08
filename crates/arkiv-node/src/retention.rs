@@ -20,7 +20,7 @@
 //!   stateFloor` (see `arkiv_db::durable::records`). A refusal reports the
 //!   height and the record floor. An archive node keeps them all.
 //!
-//! Block bodies in `history.redb` are a separate choice (`--body-retention`):
+//! Block bodies in the history (`history/`) are a separate choice (`--body-retention`):
 //! kept by default, so followers and light clients can still start from
 //! genesis, or expired with the records.
 //!

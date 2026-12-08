@@ -451,9 +451,12 @@ fn a_prefilled_chain_is_snapshotted_installed_and_continued() {
     assert_eq!(installed["peer"]["role"], "full");
     assert_eq!(installed["verifiedState"], true);
     assert!(installed["rebuiltGc"]["liveObjects"].as_u64().unwrap() > 24);
+    // The bodies are in `history/`; `history.redb` is the text file that
+    // keeps 0.2.0-alpha.2 off the directory.
     let installed_files = [
         "certificate.bin",
         "genesis.bin",
+        "history",
         "history.redb",
         "node.redb",
         "trust.json",

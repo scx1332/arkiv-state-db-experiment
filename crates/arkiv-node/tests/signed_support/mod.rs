@@ -8,12 +8,12 @@ pub mod http;
 use alloy_primitives::U256;
 use arkiv_db::{OwnerId, durable::Options};
 use arkiv_db_memory::MemoryVersionedStore;
-use arkiv_db_storage::versioned::VersionedStore;
 use arkiv_node::{
     Genesis, TxEnvelope, TxOp,
     accounts::AccountConfig,
     arkiv::{self, ArkivOperation},
     signed::{
+        appendlog::{Media, MemoryMedia},
         crypto::Signer,
         history::History,
         host::{Host, Launch, Prefill},
@@ -97,7 +97,7 @@ pub fn launch(
     genesis: &SignedGenesis,
     proposer: Signer,
     source: [u8; 16],
-    history: Arc<dyn VersionedStore>,
+    history: Arc<dyn Media>,
     producer: bool,
 ) -> Launch {
     Launch {
@@ -119,13 +119,7 @@ pub fn memory_host(
     Host::create(
         Arc::new(MemoryVersionedStore::new()),
         Options::default(),
-        launch(
-            genesis,
-            proposer,
-            source,
-            Arc::new(MemoryVersionedStore::new()),
-            producer,
-        ),
+        launch(genesis, proposer, source, MemoryMedia::new(), producer),
         Prefill::None,
     )
     .unwrap()

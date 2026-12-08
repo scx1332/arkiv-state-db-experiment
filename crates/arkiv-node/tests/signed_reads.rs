@@ -18,6 +18,7 @@ use arkiv_db_storage::versioned::{
     CommitBatch, CommitOutcome, DatabaseId, Head, Health, ObjectId, ObjectReader, SpaceId,
     StorageError, StoreStats, Table, VersionedStore,
 };
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry,
     arkiv::{ArkivOperation, derive_entity_key},
@@ -217,13 +218,7 @@ async fn node(limits: ReadLimits) -> Node2 {
             cache_entries: 0,
             ..Options::default()
         },
-        launch(
-            &genesis,
-            signer,
-            [3; 16],
-            Arc::new(MemoryVersionedStore::new()),
-            true,
-        ),
+        launch(&genesis, signer, [3; 16], MemoryMedia::new(), true),
         Prefill::Stream(encode_stream(&rows).unwrap()),
     )
     .unwrap();

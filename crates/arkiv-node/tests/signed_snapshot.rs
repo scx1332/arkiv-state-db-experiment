@@ -17,6 +17,7 @@ use arkiv_node::{
     arkiv::{self, ArkivOperation},
     signed::{
         ErrorCode,
+        appendlog::{DiskMedia, MemoryMedia},
         history::History,
         host::{Host, Prefill},
         light::Light,
@@ -59,13 +60,7 @@ fn memory(producer: bool) -> Host {
     Host::create(
         Arc::new(MemoryVersionedStore::new()),
         options(Retention::Window(2)),
-        launch(
-            &genesis(),
-            signer(1),
-            SOURCE,
-            Arc::new(MemoryVersionedStore::new()),
-            producer,
-        ),
+        launch(&genesis(), signer(1), SOURCE, MemoryMedia::new(), producer),
         Prefill::None,
     )
     .unwrap()
@@ -334,12 +329,8 @@ async fn a_follower_whose_next_block_expired_on_its_peer_reports_the_gap() {
     // A light client that cannot get the old headers keeps polling.
     let light = {
         let node = producer.node.lock().unwrap();
-        let light = Light::create(
-            Arc::new(MemoryVersionedStore::new()),
-            genesis(),
-            node.certificate(0).unwrap(),
-        )
-        .unwrap();
+        let light =
+            Light::create(MemoryMedia::new(), genesis(), node.certificate(0).unwrap()).unwrap();
         Runtime::new(
             Node::Light {
                 light: Box::new(light),
@@ -419,7 +410,7 @@ fn create_producer(dir: &Path) -> Host {
             &genesis(),
             signer(1),
             SOURCE,
-            redb(dir.join("history.redb"), true),
+            Arc::new(DiskMedia::open(&dir.join("history"), true).unwrap()),
             true,
         ),
         Prefill::None,
@@ -435,7 +426,11 @@ fn open_producer(dir: &Path) -> Host {
     let genesis = genesis();
     let mut host = Host::open(
         redb(dir.join("node.redb"), false),
-        History::open(redb(dir.join("history.redb"), false), genesis.hash()).unwrap(),
+        History::open(
+            Arc::new(DiskMedia::open(&dir.join("history"), false).unwrap()),
+            genesis.hash(),
+        )
+        .unwrap(),
         &genesis,
         Some(signer(1)),
         options(Retention::Window(2)),
@@ -547,15 +542,17 @@ fn a_snapshot_round_trip_installs_a_node_that_continues_the_chain() {
         std::fs::read(out.join("genesis.bin")).unwrap(),
         arkiv_db::encode(&genesis)
     );
-    // The database files are the closed files of the node: the copy and
-    // its check wrote to neither side.
-    for (index, name) in DATABASE_FILES.iter().enumerate() {
-        assert_eq!(
-            sha256(&node.join(name)),
-            manifest.files[index].sha256,
-            "{name}"
-        );
-    }
+    // The state file is the closed file of the node: the copy and its
+    // check wrote to neither side. The history was written from the node's
+    // `history/`, in the format of 0.2.0-alpha.2.
+    assert_eq!(
+        sha256(&node.join(DATABASE_FILES[0])),
+        manifest.files[0].sha256
+    );
+    assert_ne!(
+        std::fs::read(node.join(DATABASE_FILES[1])).unwrap(),
+        std::fs::read(out.join(DATABASE_FILES[1])).unwrap()
+    );
     // The node is pinned at the snapshot.
     assert_eq!(created.pin, Some(14));
     assert_eq!(
@@ -577,6 +574,7 @@ fn a_snapshot_round_trip_installs_a_node_that_continues_the_chain() {
         [
             "certificate.bin",
             "genesis.bin",
+            "history",
             "history.redb",
             "node.redb",
             "trust.json"
@@ -920,6 +918,7 @@ fn install_by_move_and_with_state_verification() {
         [
             "certificate.bin",
             "genesis.bin",
+            "history",
             "history.redb",
             "node.redb",
             "trust.json"
@@ -980,7 +979,7 @@ async fn install_asks_the_peer_whether_it_can_continue_the_snapshot() {
         ..at_ten.clone()
     };
     let light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
+        MemoryMedia::new(),
         genesis(),
         producer.certificate(0).unwrap(),
     )

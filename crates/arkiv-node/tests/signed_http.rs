@@ -6,6 +6,7 @@ use arkiv_db::{
     proof::{EqRequest, VerifiedEq, verify_eq},
 };
 use arkiv_db_memory::MemoryVersionedStore;
+use arkiv_node::signed::appendlog::MemoryMedia;
 use arkiv_node::{
     Expiry, TxOp,
     arkiv::ArkivOperation,
@@ -149,12 +150,7 @@ fn query() -> Value {
 
 fn light_rt(source: &str, producer: &Shared) -> Shared {
     let node = producer.node.lock().unwrap();
-    let light = Light::create(
-        Arc::new(MemoryVersionedStore::new()),
-        genesis(),
-        node.certificate(0).unwrap(),
-    )
-    .unwrap();
+    let light = Light::create(MemoryMedia::new(), genesis(), node.certificate(0).unwrap()).unwrap();
     Runtime::new(
         Node::Light {
             light: Box::new(light),
@@ -1223,8 +1219,8 @@ async fn authentic_conflict_in_sampled_header_freezes_full_without_body_fetch() 
     }
 }
 
-fn full_with_retained_history() -> (Host, Arc<MemoryVersionedStore>) {
-    let store = Arc::new(MemoryVersionedStore::new());
+fn full_with_retained_history() -> (Host, Arc<MemoryMedia>) {
+    let store = MemoryMedia::new();
     let full = Host::create(
         Arc::new(MemoryVersionedStore::new()),
         Options::default(),
@@ -1243,7 +1239,7 @@ async fn sync_into_conflict(
     certificate: &SignedHeader,
     sampled: &SignedHeader,
     block: SignedBlock,
-) -> (Shared, usize, Arc<MemoryVersionedStore>) {
+) -> (Shared, usize, Arc<MemoryMedia>) {
     let (full, history_store) = full_with_retained_history();
     let headers = json!({
         "identity": full.identity,
@@ -1822,13 +1818,7 @@ async fn prefill_binary_chunks_are_bounded_and_reject_truncated_files() {
     let h = Host::create(
         Arc::new(MemoryVersionedStore::new()),
         Options::default(),
-        launch(
-            &g,
-            signer,
-            [1; 16],
-            Arc::new(MemoryVersionedStore::new()),
-            true,
-        ),
+        launch(&g, signer, [1; 16], MemoryMedia::new(), true),
         Prefill::Stream(bytes.clone()),
     )
     .unwrap()

@@ -1,8 +1,11 @@
 //! Database snapshots of a stopped full node, and the pin that keeps the
 //! node able to feed the nodes installed from them.
 //!
-//! A snapshot of height `N` is a directory holding copies of `node.redb` and
-//! `history.redb`, the public `genesis.bin` and `certificate.bin`, and
+//! A snapshot of height `N` is a directory holding a copy of `node.redb`,
+//! the node's block bodies as a `history.redb` (the store of 0.2.0-alpha.2,
+//! written from the node's `history/` and read into one when the snapshot
+//! is installed, so that a snapshot of either version installs on both),
+//! the public `genesis.bin` and `certificate.bin`, and
 //! [`MANIFEST_FILE`], which names the chain and the head and carries the size
 //! and SHA-256 of every file. The manifest is written last: a directory
 //! without it is not a snapshot. `prefill.bin` and the pin are never part of
@@ -33,6 +36,7 @@ use super::{
     Error, ErrorCode, Result,
     history::History,
     host::Host,
+    legacy,
     protocol::{SignedGenesis, SignedHeader},
     runtime::{self, GenesisResponse},
 };
@@ -442,24 +446,27 @@ fn open_store(path: &Path) -> Result<Arc<RedbStore>> {
 }
 
 /// The databases of a stopped node, opened as a follower opens them (no
-/// key). Holding it holds the locks of both files: no node can start on
-/// the directory meanwhile. Opening and closing them writes to the files
-/// (redb marks a file open and rewrites its header when it closes), as
-/// every start of a node does.
+/// key). Holding it holds the locks of `node.redb` and `history/`: no node
+/// can start on the directory meanwhile. Opening and closing them writes to
+/// the files (redb marks a file open and rewrites its header when it
+/// closes; the history writes a checkpoint), as every start of a node does.
+/// A run directory of 0.2.0-alpha.2 or earlier is refused.
 pub struct Stopped {
     pub host: Host,
-    /// The storage heads of `node.redb` and `history.redb`.
-    stores: [StoreHead; 2],
+    /// The storage head of `node.redb`.
+    state: StoreHead,
+    /// Records in the history.
+    history_records: u64,
 }
 
 impl Stopped {
-    /// Opens `dir/node.redb` and `dir/history.redb`. With `expected` the
-    /// stored genesis must be that one; without, the stored one is used, as
-    /// a producer does on restart. Refuses a directory a node runs on and
-    /// one without a head.
+    /// Opens `dir/node.redb` and `dir/history/`. With `expected` the stored
+    /// genesis must be that one; without, the stored one is used, as a
+    /// producer does on restart. Refuses a directory a node runs on and one
+    /// without a head.
     pub fn open(dir: &Path, expected: Option<&SignedGenesis>) -> Result<Self> {
+        legacy::refuse_earlier_version(dir, false)?;
         let state = open_store(&dir.join(DATABASE_FILES[0]))?;
-        let history_store = open_store(&dir.join(DATABASE_FILES[1]))?;
         if state.head()?.is_none() {
             return Err(refuse(
                 ErrorCode::InvalidRequest,
@@ -477,13 +484,15 @@ impl Stopped {
             retention: stored_retention(&state)?,
             ..Options::default()
         };
-        let stores = [
-            state.head()?.ok_or(ErrorCode::StorageCorrupt)?,
-            history_store.head()?.ok_or(ErrorCode::StorageCorrupt)?,
-        ];
-        let history = History::open(history_store, genesis.hash())?;
+        let state_head = state.head()?.ok_or(ErrorCode::StorageCorrupt)?;
+        let history = legacy::history(dir, genesis.hash(), false)?;
+        let history_records = history.records();
         let host = Host::open(state, history, &genesis, None, options)?;
-        Ok(Self { host, stores })
+        Ok(Self {
+            host,
+            state: state_head,
+            history_records,
+        })
     }
 
     fn head(&self) -> Head {
@@ -597,14 +606,16 @@ fn lock_closed(path: &Path) -> Result<File> {
 /// Makes a snapshot of the stopped node in `run_dir` in the new or empty
 /// directory `out`.
 ///
-/// The two databases are first opened as a node opens them, which a
-/// running node's locks refuse, to read the head, and closed again: a
-/// database file can only be copied while it is closed. Both files are then
-/// locked against a starting node until the end. Each is copied in one pass
-/// that also computes its SHA-256, and synced. The copy is opened read-only
-/// (which leaves its bytes as they were hashed) and must have the storage
-/// heads that were read. `snapshot.json` is written last, through a
-/// temporary file. Progress is reported on stderr.
+/// The databases are first opened as a node opens them, which a running
+/// node's locks refuse, to read the head, and closed again: a database file
+/// can only be copied while it is closed. `node.redb` and `history/` are
+/// then locked against a starting node until the end. `node.redb` is
+/// copied in one pass that also computes its SHA-256, and synced; the
+/// history is written as a 0.2.0-alpha.2 `history.redb` (the snapshot
+/// format) and hashed. Each is then opened read-only (which leaves its
+/// bytes as they were hashed) and must have the storage head that was read
+/// or written. `snapshot.json` is written last, through a temporary file.
+/// Progress is reported on stderr.
 ///
 /// The pin moves as `pin` says. A pin that makes the node keep more is
 /// written before `snapshot.json`, and one that lets older bodies go only
@@ -619,26 +630,34 @@ pub fn create(run_dir: &Path, out: &Path, pin: PinMode) -> Result<Created> {
     }
     // Read as a node reads them (after an unclean stop this repairs the
     // files, as the next start would), then closed cleanly.
-    let (head, stores, identity, proposer, body_floor, genesis, certificate) = {
+    let (
+        head,
+        state_head,
+        history_records,
+        identity,
+        proposer,
+        body_floor,
+        signed_genesis,
+        certificate,
+    ) = {
         let source = Stopped::open(run_dir, None)?;
         let host = &source.host;
         (
             source.head(),
-            source.stores,
+            source.state,
+            source.history_records,
             host.identity.clone(),
             hex(&host.genesis.proposer),
             host.history_pruned()?.height,
-            encode(&host.genesis),
+            host.genesis.clone(),
             encode(&host.chain_certificate(0)?),
         )
     };
     // From here no node can start on the run directory. One that started
     // since the close above is refused here; the check of the copy below
     // would catch even one that had started and stopped again.
-    let locked = [
-        lock_closed(&run_dir.join(DATABASE_FILES[0]))?,
-        lock_closed(&run_dir.join(DATABASE_FILES[1]))?,
-    ];
+    let locked = lock_closed(&run_dir.join(DATABASE_FILES[0]))?;
+    let history_media = legacy::media(&run_dir.join(legacy::HISTORY_DIR), false)?;
     let existing_pin = read_pin(run_dir)?;
     let mut partial = Partial {
         out,
@@ -646,10 +665,9 @@ pub fn create(run_dir: &Path, out: &Path, pin: PinMode) -> Result<Created> {
         keep: false,
     };
     std::fs::create_dir_all(out).map_err(io_error(out))?;
-    let total: u64 = DATABASE_FILES
-        .iter()
-        .map(|name| std::fs::metadata(run_dir.join(name)).map_or(0, |meta| meta.len()))
-        .sum();
+    let total = std::fs::metadata(run_dir.join(DATABASE_FILES[0])).map_or(0, |meta| meta.len())
+        + crate::signed::appendlog::Media::usage(history_media.as_ref())
+            .map_or(0, |(bytes, _)| bytes);
     require_space(out, total)?;
     event(json!({
         "event": "snapshot_create", "stage": "copying", "head": head.json(),
@@ -657,15 +675,36 @@ pub fn create(run_dir: &Path, out: &Path, pin: PinMode) -> Result<Created> {
     }));
     let mut files = Vec::new();
     let mut progress = Progress::new("copy");
-    for (name, file) in DATABASE_FILES.iter().zip(&locked) {
-        files.push(hash_file(
-            file,
-            &run_dir.join(name),
-            Some(&out.join(name)),
-            name,
-            &mut progress,
-        )?);
+    let name = DATABASE_FILES[0];
+    files.push(hash_file(
+        &locked,
+        &run_dir.join(name),
+        Some(&out.join(name)),
+        name,
+        &mut progress,
+    )?);
+    // The history, as the snapshot format has it: the one that was read.
+    let history = History::open(history_media, signed_genesis.hash())?;
+    let genesis = encode(&signed_genesis);
+    if history.records() != history_records {
+        return Err(refuse(
+            ErrorCode::StorageUnavailable,
+            "the history changed after it was read: a node ran on the run directory",
+        ));
     }
+    let name = DATABASE_FILES[1];
+    event(json!({"event": "snapshot_create", "stage": "writing", "file": name}));
+    let history_head = legacy::export_history(&history, &out.join(name))?;
+    drop(history);
+    let written = File::open(out.join(name)).map_err(io_error(&out.join(name)))?;
+    files.push(hash_file(
+        &written,
+        &out.join(name),
+        None,
+        name,
+        &mut progress,
+    )?);
+    written.sync_all().map_err(io_error(&out.join(name)))?;
     for (name, bytes) in PUBLIC_FILES.iter().zip([&genesis, &certificate]) {
         let path = out.join(name);
         File::create(&path)
@@ -681,7 +720,7 @@ pub fn create(run_dir: &Path, out: &Path, pin: PinMode) -> Result<Created> {
     // with the storage head its original had. A read-only open cannot
     // repair, so it also shows the file was copied closed, and it leaves
     // the bytes as they were hashed.
-    for (name, expected) in DATABASE_FILES.iter().zip(&stores) {
+    for (name, expected) in DATABASE_FILES.iter().zip(&[state_head, history_head]) {
         let found = arkiv_db_redb::read_only_head(out.join(name))?;
         if found.as_ref() != Some(expected) {
             return Err(refuse(
@@ -1001,12 +1040,18 @@ impl Snapshot {
             run_dir,
             from: &self.dir,
             created: Vec::new(),
+            dirs: Vec::new(),
             moved: Vec::new(),
             keep: false,
         };
         self.place(mode, &mut placed)?;
         let (head, rebuilt_gc) = self.check(run_dir, verify_state)?;
         placed.keep = true;
+        if mode == InstallMode::Move {
+            // Its bodies are in the run directory's history now.
+            let consumed = self.dir.join(DATABASE_FILES[1]);
+            std::fs::remove_file(&consumed).map_err(io_error(&consumed))?;
+        }
         Ok(Installed {
             head,
             rebuilt_gc,
@@ -1021,22 +1066,31 @@ impl Snapshot {
             InstallMode::Copy => {
                 // Under another name until its hash is known: nothing
                 // called `node.redb` is ever a partial or unchecked copy.
-                let partial = |name: &str| run_dir.join(format!("{name}.installing"));
+                let name = DATABASE_FILES[0];
+                let (source, partial) = (
+                    self.dir.join(name),
+                    run_dir.join(format!("{name}.installing")),
+                );
+                placed.created.push(partial.clone());
                 let mut progress = Progress::new("copy");
-                for name in DATABASE_FILES {
-                    let (source, target) = (self.dir.join(name), partial(name));
-                    placed.created.push(target.clone());
-                    let input = File::open(&source).map_err(io_error(&source))?;
-                    let copied = hash_file(&input, &source, Some(&target), name, &mut progress)?;
-                    if copied != *self.manifest.file(name)? {
-                        return Err(mismatch(name));
-                    }
+                let input = File::open(&source).map_err(io_error(&source))?;
+                let copied = hash_file(&input, &source, Some(&partial), name, &mut progress)?;
+                if copied != *self.manifest.file(name)? {
+                    return Err(mismatch(name));
                 }
-                for name in DATABASE_FILES {
-                    let target = run_dir.join(name);
-                    placed.created.push(target.clone());
-                    std::fs::rename(partial(name), &target).map_err(io_error(&target))?;
+                // The history is converted from the snapshot's file, which
+                // is checked first and read without being changed.
+                let name = DATABASE_FILES[1];
+                let source = self.dir.join(name);
+                let input = File::open(&source).map_err(io_error(&source))?;
+                if hash_file(&input, &source, None, name, &mut progress)?
+                    != *self.manifest.file(name)?
+                {
+                    return Err(mismatch(name));
                 }
+                let target = run_dir.join(DATABASE_FILES[0]);
+                placed.created.push(target.clone());
+                std::fs::rename(&partial, &target).map_err(io_error(&target))?;
             }
             InstallMode::Move => {
                 let mut progress = Progress::new("hash");
@@ -1048,7 +1102,7 @@ impl Snapshot {
                         return Err(mismatch(name));
                     }
                 }
-                for name in DATABASE_FILES {
+                for name in &DATABASE_FILES[..1] {
                     let (source, target) = (self.dir.join(name), run_dir.join(name));
                     std::fs::rename(&source, &target).map_err(|error| {
                         refuse(
@@ -1064,6 +1118,14 @@ impl Snapshot {
                 }
             }
         }
+        let name = DATABASE_FILES[1];
+        placed.created.push(run_dir.join(name));
+        placed.dirs.push(run_dir.join(legacy::HISTORY_DIR));
+        placed
+            .dirs
+            .push(run_dir.join(format!("{}.converting", legacy::HISTORY_DIR)));
+        let source = arkiv_db_redb::ReadOnlyStore::open(self.dir.join(name))?;
+        legacy::convert_into(run_dir, self.genesis.hash(), &source)?;
         let trust = serde_json::to_vec(&self.trust).map_err(|_| ErrorCode::InvalidRequest)?;
         for (name, bytes) in [
             (PUBLIC_FILES[0], &self.public[0]),
@@ -1159,6 +1221,7 @@ struct Placed<'a> {
     run_dir: &'a Path,
     from: &'a Path,
     created: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
     moved: Vec<&'static str>,
     keep: bool,
 }
@@ -1173,6 +1236,9 @@ impl Drop for Placed<'_> {
         }
         for path in &self.created {
             let _ = std::fs::remove_file(path);
+        }
+        for path in &self.dirs {
+            let _ = std::fs::remove_dir_all(path);
         }
         let _ = std::fs::remove_dir_all(self.run_dir.join("gc-seed"));
     }

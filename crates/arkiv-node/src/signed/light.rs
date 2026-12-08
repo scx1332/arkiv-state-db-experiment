@@ -1,36 +1,127 @@
-//! A durable catalog of proposer-authenticated native headers and Eq proofs.
-//! This follower never executes transaction bodies and makes no finality claim.
+//! A durable catalog of proposer-authenticated native headers and Eq proofs,
+//! in an append-only log (`headers/`,
+//! docs/proposals/2026-12-08-append-only-history.md). This follower never
+//! executes transaction bodies and makes no finality claim.
+//!
+//! Each poll that changes the catalog is one record: the headers it
+//! accepts, the certificates it saw first at heights without one, the new
+//! head and the highest height observed, and on equivocation the evidence.
 
 use super::{
     ErrorCode, Result,
+    appendlog::{AppendLog, Limits, LogStats, Media, RowKind, RowUpdate},
     protocol::{SignedGenesis, SignedHeader},
 };
 use crate::health::Health;
 use arkiv_db::proof::{EqRequest, VerifiedContinuation, VerifiedEq, verify_eq};
-use arkiv_db::{B256, decode_exact, digest, encode};
-use arkiv_db_storage::versioned::{CommitBatch, CommitOutcome, Head, Table, VersionedStore};
+use arkiv_db::{Decode, decode_exact, encode};
 use std::{collections::BTreeMap, sync::Arc};
 
-const PROFILE: &[u8] = b"ARKSIGNEDLIGHT2";
-const PROFILE_KEY: &[u8] = b"signed-light/profile";
-const GENESIS_KEY: &[u8] = b"signed-light/genesis";
-const CONFLICT_KEY: &[u8] = b"signed-light/conflict";
+pub const PROFILE: [u8; 16] = *b"signed-headers\0\0";
 const CERTIFICATE_LEN: usize = 4 + 32 + 156 + 65;
 const GENESIS_CAP: usize = 64 * 1024;
 pub const HEADER_BATCH: usize = 64;
+/// Record kinds: a poll, and a poll that ends with equivocation evidence.
+pub const CATALOG: u8 = 1;
+pub const CATALOG_CONFLICT: u8 = 2;
+/// observed height ‖ accepted count ‖ observation count, then the head
+/// header when no header is accepted (else the head is the last accepted
+/// one), the accepted certificates, the observed ones.
+const CATALOG_PREFIX: usize = 8 + 2 + 2;
+const HEADER_LEN: usize = crate::Header::MIN_ENCODED_LEN;
+/// Where a certificate's native header and its height are in its encoding.
+const CERTIFICATE_HEADER: usize = 4 + 32;
+const CERTIFICATE_HEIGHT: usize = CERTIFICATE_HEADER + 4 + 8;
+
+/// Where a catalog record's certificates start.
+fn certificates_at(accepted: usize) -> usize {
+    CATALOG_PREFIX + if accepted == 0 { HEADER_LEN } else { 0 }
+}
+
+/// A catalog record, decoded only as far as its layout.
+pub(crate) struct Catalog<'a> {
+    pub head: &'a [u8],
+    pub observed: u64,
+    pub accepted: Vec<&'a [u8]>,
+    pub observations: Vec<&'a [u8]>,
+    pub conflict: Option<&'a [u8]>,
+}
+
+pub(crate) fn split_catalog(kind: u8, payload: &[u8]) -> Option<Catalog<'_>> {
+    let observed = u64::from_be_bytes(payload.get(..8)?.try_into().ok()?);
+    let accepted = usize::from(u16::from_be_bytes(payload.get(8..10)?.try_into().ok()?));
+    let observations = usize::from(u16::from_be_bytes(payload.get(10..12)?.try_into().ok()?));
+    let certificates = payload.get(certificates_at(accepted)..)?;
+    let listed = (accepted + observations) * CERTIFICATE_LEN;
+    let conflict = match kind {
+        CATALOG if certificates.len() == listed => None,
+        CATALOG_CONFLICT if certificates.len() == listed + 2 * CERTIFICATE_LEN => {
+            Some(&certificates[listed..])
+        }
+        _ => return None,
+    };
+    let mut chunks = certificates[..listed].chunks_exact(CERTIFICATE_LEN);
+    let accepted: Vec<&[u8]> = chunks.by_ref().take(accepted).collect();
+    let head = match accepted.last() {
+        Some(last) => &last[CERTIFICATE_HEADER..CERTIFICATE_HEADER + HEADER_LEN],
+        None => &payload[CATALOG_PREFIX..CATALOG_PREFIX + HEADER_LEN],
+    };
+    Some(Catalog {
+        head,
+        observed,
+        accepted,
+        observations: chunks.collect(),
+        conflict,
+    })
+}
+
+fn certificate_height(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(
+        bytes
+            .get(CERTIFICATE_HEIGHT..CERTIFICATE_HEIGHT + 8)?
+            .try_into()
+            .ok()?,
+    ))
+}
+
+/// Accepted headers are block rows; first observations, observation rows.
+pub(crate) fn rows(kind: u8, payload: &[u8]) -> Option<Vec<RowUpdate>> {
+    let catalog = split_catalog(kind, payload)?;
+    let start = certificates_at(catalog.accepted.len());
+    let mut rows = Vec::with_capacity(catalog.accepted.len() + catalog.observations.len());
+    for (index, (certificate, kind)) in catalog
+        .accepted
+        .iter()
+        .map(|c| (c, RowKind::Block))
+        .chain(
+            catalog
+                .observations
+                .iter()
+                .map(|c| (c, RowKind::Observation)),
+        )
+        .enumerate()
+    {
+        rows.push(RowUpdate {
+            height: certificate_height(certificate)?,
+            start: (start + index * CERTIFICATE_LEN) as u32,
+            len: CERTIFICATE_LEN as u32,
+            kind,
+        });
+    }
+    Some(rows)
+}
 
 pub struct Light {
-    store: Arc<dyn VersionedStore>,
+    log: AppendLog,
     pub genesis: SignedGenesis,
     pub head: crate::Header,
     pub health: Health,
     pub observed: u64,
-    sequence: Head,
 }
 
 impl Light {
     pub fn create(
-        store: Arc<dyn VersionedStore>,
+        media: Arc<dyn Media>,
         genesis: SignedGenesis,
         certificate: SignedHeader,
     ) -> Result<Self> {
@@ -39,63 +130,38 @@ impl Light {
         if certificate.header != genesis.header() {
             return Err(ErrorCode::IdentityMismatch.into());
         }
-        let bytes = encode(&genesis);
-        if bytes.len() > GENESIS_CAP {
+        if encode(&genesis).len() > GENESIS_CAP {
             return Err(ErrorCode::CapacityReached.into());
         }
+        let log = AppendLog::create(media, PROFILE, genesis.hash(), rows, Limits::default())?;
         let head = certificate.header;
-        let sequence = catalog_head(genesis.hash(), 0, &head, 0);
-        let mut batch = CommitBatch::new(None, sequence);
-        batch
-            .put_record(Table::Meta, PROFILE_KEY, PROFILE)
-            .put_record(Table::Meta, GENESIS_KEY, bytes)
-            .put_record(Table::Blocks, 0u64.to_be_bytes(), encode(&certificate))
-            .put_record(Table::Inclusions, 0u64.to_be_bytes(), encode(&certificate))
-            .put_record(Table::Manifests, 0u64.to_be_bytes(), encode(&(head, 0u64)))
-            .put_record(
-                Table::BlockIndex,
-                head.hash().as_slice(),
-                0u64.to_be_bytes(),
-            );
-        match store.commit(&batch) {
-            CommitOutcome::Committed => {}
-            CommitOutcome::NotCommitted(_) => return Err(ErrorCode::StorageUnavailable.into()),
-            CommitOutcome::Indeterminate(_) => return Err(ErrorCode::CommitUncertain.into()),
-        }
-        Ok(Self {
-            store,
+        let mut light = Self {
+            log,
             genesis,
             head,
             health: Health::Following,
             observed: 0,
-            sequence,
-        })
+        };
+        light.commit_catalog(head, 0, &[certificate], &[], None)?;
+        Ok(light)
     }
 
-    pub fn open(store: Arc<dyn VersionedStore>, expected: &SignedGenesis) -> Result<Self> {
+    pub fn open(media: Arc<dyn Media>, expected: &SignedGenesis) -> Result<Self> {
         expected.spec()?;
-        if store
-            .read_record_bounded(Table::Meta, PROFILE_KEY, 32)?
-            .as_deref()
-            != Some(PROFILE)
-        {
-            return Err(ErrorCode::IdentityMismatch.into());
+        if !AppendLog::exists(media.as_ref())? {
+            return Err(ErrorCode::IdentityMismatch.caused_by("no header store"));
         }
-        let bytes = store
-            .read_record_bounded(Table::Meta, GENESIS_KEY, GENESIS_CAP)?
-            .ok_or(ErrorCode::StorageCorrupt)?;
-        let genesis: SignedGenesis =
-            decode_exact(&bytes).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-        if genesis != *expected {
-            return Err(ErrorCode::IdentityMismatch.into());
-        }
-        if let Some(evidence) =
-            store.read_record_bounded(Table::Meta, CONFLICT_KEY, 2 * CERTIFICATE_LEN)?
-        {
+        let log = AppendLog::open(media, PROFILE, expected.hash(), rows, Limits::default())?;
+        let corrupt = |e: crate::signed::Error| ErrorCode::StorageCorrupt.caused_by(e.diagnostic());
+        if let Some(located) = log.latest(CATALOG_CONFLICT) {
+            let payload = log.read_record(&located)?;
+            let evidence = split_catalog(CATALOG_CONFLICT, &payload)
+                .and_then(|catalog| catalog.conflict)
+                .ok_or(ErrorCode::StorageCorrupt)?;
             let (first, second): (SignedHeader, SignedHeader) =
-                decode_exact(&evidence).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-            authenticate(&genesis, &first).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-            authenticate(&genesis, &second).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
+                decode_exact(evidence).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
+            authenticate(expected, &first).map_err(corrupt)?;
+            authenticate(expected, &second).map_err(corrupt)?;
             if first.header.height != second.header.height
                 || first.header.hash() == second.header.hash()
             {
@@ -103,24 +169,21 @@ impl Light {
             }
             return Err(ErrorCode::ChainConflict.into());
         }
-        let stored = store.head()?.ok_or(ErrorCode::StorageCorrupt)?;
-        let manifest = store
-            .read_record_bounded(Table::Manifests, &stored.height.to_be_bytes(), 164)?
-            .ok_or(ErrorCode::StorageCorrupt)?;
-        let (head, observed): (crate::Header, u64) =
-            decode_exact(&manifest).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-        if catalog_head(genesis.hash(), stored.height, &head, observed) != stored
-            || observed < head.height
-        {
+        let located = log.latest(CATALOG).ok_or(ErrorCode::StorageCorrupt)?;
+        let payload = log.read_record(&located)?;
+        let catalog = split_catalog(CATALOG, &payload).ok_or(ErrorCode::StorageCorrupt)?;
+        let head: crate::Header =
+            decode_exact(catalog.head).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
+        let observed = catalog.observed;
+        if observed < head.height {
             return Err(ErrorCode::StorageCorrupt.into());
         }
         let mut light = Self {
-            head: genesis.header(),
-            genesis,
-            store,
+            log,
+            head: expected.header(),
+            genesis: expected.clone(),
             health: Health::Following,
             observed,
-            sequence: stored,
         };
         let certificate = light.read_header(head.height)?;
         if certificate.header != head {
@@ -152,44 +215,33 @@ impl Light {
         }
     }
 
-    fn read_header(&self, height: u64) -> Result<SignedHeader> {
-        let bytes = self
-            .store
-            .read_record_bounded(Table::Blocks, &height.to_be_bytes(), CERTIFICATE_LEN)?
-            .ok_or(ErrorCode::StorageCorrupt)?;
+    /// The certificate a row of `height` names, authenticated.
+    fn row_certificate(&self, height: u64, kind: Option<RowKind>) -> Result<Option<SignedHeader>> {
+        let Some(row) = self.log.row(height)? else {
+            return Ok(None);
+        };
+        if kind.is_some_and(|kind| kind != row.kind) {
+            return Ok(None);
+        }
+        let bytes = self.log.read_row(&row, CERTIFICATE_LEN)?;
         let certificate: SignedHeader =
             decode_exact(&bytes).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
         authenticate(&self.genesis, &certificate)
-            .map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-        if certificate.header.height != height
-            || self
-                .read_observation(height)?
-                .is_none_or(|prior| prior.header.hash() != certificate.header.hash())
-            || self
-                .store
-                .read_record_bounded(Table::BlockIndex, certificate.header.hash().as_slice(), 8)?
-                .as_deref()
-                != Some(height.to_be_bytes().as_slice())
-        {
+            .map_err(|e| ErrorCode::StorageCorrupt.caused_by(e.diagnostic()))?;
+        if certificate.header.height != height {
             return Err(ErrorCode::StorageCorrupt.into());
         }
-        Ok(certificate)
+        Ok(Some(certificate))
     }
 
+    fn read_header(&self, height: u64) -> Result<SignedHeader> {
+        self.row_certificate(height, Some(RowKind::Block))?
+            .ok_or_else(|| ErrorCode::StorageCorrupt.caused_by(format_args!("header {height}")))
+    }
+
+    /// The accepted header of `height`, or the first certificate seen there.
     fn read_observation(&self, height: u64) -> Result<Option<SignedHeader>> {
-        self.store
-            .read_record_bounded(Table::Inclusions, &height.to_be_bytes(), CERTIFICATE_LEN)?
-            .map(|bytes| {
-                let certificate: SignedHeader =
-                    decode_exact(&bytes).map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-                authenticate(&self.genesis, &certificate)
-                    .map_err(|e| ErrorCode::StorageCorrupt.caused_by(e))?;
-                if certificate.header.height != height {
-                    return Err(ErrorCode::StorageCorrupt.into());
-                }
-                Ok(certificate)
-            })
-            .transpose()
+        self.row_certificate(height, None)
     }
 
     pub fn header(&self, height: u64) -> Result<SignedHeader> {
@@ -248,7 +300,6 @@ impl Light {
                 observations.insert(height, certificate.clone());
             }
         }
-        let observations: Vec<_> = observations.into_values().collect();
         let result = self.validate_append(headers, sampled);
         let (current, accepted) = match result {
             Ok(value) => value,
@@ -257,11 +308,17 @@ impl Light {
                 // batch cannot extend our chain. Preserve it without accepting
                 // that header as a proof root.
                 if !observations.is_empty() {
+                    let observations: Vec<_> = observations.into_values().collect();
                     self.commit_catalog(self.head, observed, &[], &observations, None)?;
                 }
                 return Err(error);
             }
         };
+        // An accepted header is the first one seen at its height.
+        for certificate in &accepted {
+            observations.remove(&certificate.header.height);
+        }
+        let observations: Vec<_> = observations.into_values().collect();
         if !accepted.is_empty() || !observations.is_empty() {
             self.commit_catalog(current, observed, &accepted, &observations, None)?;
         }
@@ -332,54 +389,54 @@ impl Light {
         observations: &[SignedHeader],
         conflict: Option<Vec<u8>>,
     ) -> Result<()> {
-        let number = self
-            .sequence
-            .height
-            .checked_add(1)
-            .ok_or(ErrorCode::CapacityReached)?;
-        let next = catalog_head(self.genesis.hash(), number, &head, observed);
-        let mut batch = CommitBatch::new(Some(self.sequence), next);
-        batch.put_record(
-            Table::Manifests,
-            number.to_be_bytes(),
-            encode(&(head, observed)),
-        );
-        for certificate in accepted {
-            let h = certificate.header;
-            batch
-                .put_record(Table::Blocks, h.height.to_be_bytes(), encode(certificate))
-                .put_record(
-                    Table::BlockIndex,
-                    h.hash().as_slice(),
-                    h.height.to_be_bytes(),
-                );
+        let mut payload = observed.to_be_bytes().to_vec();
+        payload.extend_from_slice(&(accepted.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&(observations.len() as u16).to_be_bytes());
+        // The head is stored once: as the last accepted header, if any.
+        match accepted.last() {
+            Some(last) if last.header != head => return Err(ErrorCode::InvalidRequest.into()),
+            Some(_) => {}
+            None => payload.extend_from_slice(&encode(&head)),
         }
-        for certificate in observations {
-            batch.put_record(
-                Table::Inclusions,
-                certificate.header.height.to_be_bytes(),
-                encode(certificate),
-            );
+        for certificate in accepted.iter().chain(observations) {
+            payload.extend_from_slice(&encode(certificate));
         }
-        if let Some(conflict) = conflict {
-            batch.put_record(Table::Meta, CONFLICT_KEY, conflict);
-        }
-        match self.store.commit(&batch) {
-            CommitOutcome::Committed => {
-                self.sequence = next;
+        let kind = match &conflict {
+            Some(evidence) => {
+                payload.extend_from_slice(evidence);
+                CATALOG_CONFLICT
+            }
+            None => CATALOG,
+        };
+        match self.log.append(kind, &payload, true) {
+            Ok(_) => {
                 self.head = head;
                 self.observed = observed;
                 Ok(())
             }
-            CommitOutcome::NotCommitted(_) => {
+            Err(error) => {
                 self.health = Health::StorageFenced;
-                Err(ErrorCode::StorageUnavailable.into())
-            }
-            CommitOutcome::Indeterminate(_) => {
-                self.health = Health::StorageFenced;
-                Err(ErrorCode::CommitUncertain.into())
+                Err(error)
             }
         }
+    }
+
+    /// Ends this handle with a checkpoint: the next open reads nothing again.
+    pub fn close(self) -> Result<()> {
+        self.log.close()
+    }
+
+    /// A checkpoint, as at [`Self::close`], for a process that exits
+    /// without dropping this handle.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if self.log.fenced() {
+            return Ok(());
+        }
+        self.log.checkpoint()
+    }
+
+    pub fn stats(&self) -> Arc<LogStats> {
+        self.log.stats()
     }
 
     /// Verifies the unchanged native Eq format against an accepted certificate.
@@ -478,16 +535,6 @@ pub fn verify_range_at(
         }
     }
     Ok(verified)
-}
-
-fn catalog_head(genesis: B256, sequence: u64, header: &crate::Header, observed: u64) -> Head {
-    let mut bytes = genesis.to_vec();
-    bytes.extend_from_slice(&sequence.to_be_bytes());
-    bytes.extend_from_slice(&encode(&(*header, observed)));
-    Head {
-        height: sequence,
-        hash: digest("arkiv/signed-light-catalog/v1", &bytes).0,
-    }
 }
 
 fn authenticate(genesis: &SignedGenesis, certificate: &SignedHeader) -> Result<()> {

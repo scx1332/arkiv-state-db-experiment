@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.3.0-alpha.1 — 2026-12-08
+
+Write amplification. The state database stores its objects in the order
+they are written and collects them by per-commit dead lists, and the block
+bodies and light-node headers are append-only logs. On golem-db's load
+benchmark the state file takes 263 page writes per fill commit instead of
+1,796 and the engine runs 2.3 to 2.9 times as many operations per second;
+a node at the head writes about 4.5 kB per empty block for its history
+instead of 74 kB (producer) to 478 kB (full node with a 504 MiB history).
+
 **Upgrade note: not a drop-in upgrade. Every node starts again from
 genesis.** Two stores changed format, and nothing converts the old ones:
 

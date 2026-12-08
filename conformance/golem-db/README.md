@@ -89,20 +89,25 @@ crate's README.
 
 ### golem-db's load benchmark
 
-golem-db pull request 182 (a draft) adds `crates/bench`, a load benchmark
-on the public `Api`. It opens MDBX itself and reads MDBX's counters and
-table sizes, so it needs [`load-bench.patch`](load-bench.patch) to run on
-another engine; no scenario or query is changed.
+golem-db has a load benchmark on the public `Api` (`crates/bench/load`,
+merged from its pull request 182). It opens MDBX itself and reads MDBX's
+counters and table sizes, so it needs [`load-bench.patch`](load-bench.patch)
+to run on another engine; no scenario or query is changed. `ci.sh` pins the
+golem-db commit the benchmark is taken from (`BENCH_REV`); `setup-bench`
+takes another one as its argument.
 
 ```sh
-conformance/golem-db/ci.sh setup-bench 514ccc95c816fcd17935b7c39da87ad44d835e17
+conformance/golem-db/ci.sh setup-bench
 conformance/golem-db/ci.sh bench-smoke
 BENCH_MEMORY_MAX=8G conformance/golem-db/ci.sh bench arkiv arkiv /data/out /data/db
 ```
 
 `bench-smoke` runs the smoke scenario on golem-db and on the arkiv engine
 and fails if a query matched or returned a different number of records. It
-is not in CI while the benchmark is a draft. Results and what was decided
+is not in CI. The repository's `crates/bench/suites.toml` and `Justfile`
+give the same benchmark to golem-db's benchmark runner
+([under the benchmark runner](../../docs/golem-db-load-benchmark.md#under-the-benchmark-runner)).
+Results and what was decided
 from them: [golem-db load benchmark](../../docs/golem-db-load-benchmark.md).
 
 ### The object cache under a memory cap
@@ -117,8 +122,8 @@ and prints the size it chose:
 | Command | `ARKIV_OBJECT_CACHE_MIB` |
 | --- | --- |
 | `kit`, `in-repo`, `bench-smoke` | 64: small states |
-| `bench` with `BENCH_MEMORY_MAX` | 1/32 of the limit, at least 8 and at most 2048 (`8G`: 256) |
-| `bench` without it | not set: the default, 2048 |
+| `bench` with `BENCH_MEMORY_MAX`, or started inside a cgroup with a memory limit | 1/32 of the limit, at least 8 and at most 2048 (`8G`: 256) |
+| `bench` without either | not set: the default, 2048 |
 
 `BENCH_MEMORY_MAX` is read as systemd takes it, in bytes or with `K`, `M`,
 `G` or `T`; another form (a percentage, `infinity`) stops `bench` with a

@@ -22,6 +22,25 @@ measured_by = ["crates/bench", "conformance/golem-db", "Justfile"]
 hide = 'query .* (first|p99) at commit \d+'
 higher_is_better = 'throughput'
 
+# Ours, not golem-db's: the standard scenario cut to 10,000 commits (8,000
+# fill blocks, 2,000 of updates and deletes; the kit's scenarios-scaled),
+# which takes minutes where load-standard takes more than an hour.
+[load-10k]
+scenarios = ["arkiv-10k"]
+time_limit_minutes = 30
+memory_max = "8G"
+measured_by = ["crates/bench", "conformance/golem-db", "Justfile"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+headline = [
+    ["Throughput", 'throughput'],
+    ["Block time, median", 'block p50 at commit \d+'],
+    ["Block time, p99", 'block p99 at commit \d+'],
+    ["Seal time, median", 'seal p50 at commit \d+'],
+    ["Database file", 'file size'],
+    ["Write amplification", 'written per payload byte'],
+]
+
 [load-standard]
 scenarios = ["arkiv"]
 time_limit_minutes = 90

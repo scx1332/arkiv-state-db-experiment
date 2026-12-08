@@ -31,7 +31,7 @@ The two "bytes written" columns therefore come from different sources and
 compare only roughly.
 
 ```sh
-conformance/golem-db/ci.sh setup-bench 514ccc95c816fcd17935b7c39da87ad44d835e17
+conformance/golem-db/ci.sh setup-bench                      # golem-db at the kit's BENCH_REV
 conformance/golem-db/ci.sh bench-smoke                      # both engines; match counts must agree
 BENCH_MEMORY_MAX=8G conformance/golem-db/ci.sh bench arkiv golemdb /data/out-golemdb /data/db
 BENCH_MEMORY_MAX=8G conformance/golem-db/ci.sh bench arkiv arkiv   /data/out-arkiv   /data/db

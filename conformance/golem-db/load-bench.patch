@@ -1,8 +1,8 @@
-diff --git a/crates/bench/src/main.rs b/crates/bench/src/main.rs
-index c284fe4..5312a0a 100644
---- a/crates/bench/src/main.rs
-+++ b/crates/bench/src/main.rs
-@@ -81,19 +81,29 @@ fn run(scenario: &Scenario) -> Result<()> {
+diff --git a/crates/bench/load/src/main.rs b/crates/bench/load/src/main.rs
+index f44915f..3ca27e6 100644
+--- a/crates/bench/load/src/main.rs
++++ b/crates/bench/load/src/main.rs
+@@ -75,20 +75,31 @@ fn run(scenario: &Scenario) -> Result<()> {
          max_map_size: (scenario.database.max_map_size_gib << 30) as usize,
          ..Default::default()
      };
@@ -28,18 +28,21 @@ index c284fe4..5312a0a 100644
      summary::write(scenario, &outcome, started)
  }
  
+-const DB_FILES: [&str; 2] = ["mdbx.dat", "mdbx.lck"];
++// MDBX's files, and the arkiv engine's behind `golemdb_api`.
++const DB_FILES: [&str; 3] = ["mdbx.dat", "mdbx.lck", "arkiv.redb"];
++
 +/// Whether golem-db's own engine, on MDBX, is the one being measured.
 +pub(crate) fn golem_backend() -> bool {
 +    std::env::var("GOLEMDB_BACKEND").is_ok_and(|backend| backend == "golemdb")
 +}
-+
- pub(crate) fn dir_size(dir: &Path) -> u64 {
-     std::fs::read_dir(dir)
-         .into_iter()
-diff --git a/crates/bench/src/tables.rs b/crates/bench/src/tables.rs
+ 
+ fn clear_db_dir(dir: &Path) -> Result<()> {
+     let entries = match std::fs::read_dir(dir) {
+diff --git a/crates/bench/load/src/tables.rs b/crates/bench/load/src/tables.rs
 index 6c6b43a..a4506d7 100644
---- a/crates/bench/src/tables.rs
-+++ b/crates/bench/src/tables.rs
+--- a/crates/bench/load/src/tables.rs
++++ b/crates/bench/load/src/tables.rs
 @@ -62,6 +62,9 @@ pub fn print(dir: &Path) -> Result<()> {
  
  /// Runs `print` in a child process and returns its CSV lines.
@@ -76,10 +79,10 @@ index 6c6b43a..a4506d7 100644
 +        })
 +        .collect())
 +}
-diff --git a/crates/bench/src/workloads.rs b/crates/bench/src/workloads.rs
+diff --git a/crates/bench/load/src/workloads.rs b/crates/bench/load/src/workloads.rs
 index f2db18f..11d7d89 100644
---- a/crates/bench/src/workloads.rs
-+++ b/crates/bench/src/workloads.rs
+--- a/crates/bench/load/src/workloads.rs
++++ b/crates/bench/load/src/workloads.rs
 @@ -137,7 +137,7 @@ impl Pool {
      }
  }

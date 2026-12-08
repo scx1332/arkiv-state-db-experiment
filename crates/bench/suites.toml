@@ -1,0 +1,54 @@
+# Benchmark suites for a benchmark runner (golem-db-bench-runner), in the
+# layout golem-db uses for its own: the runner reads this file from the
+# commit it measures, builds with `just <build>` and runs every scenario
+# with `just <run> <scenario> <out> <db_dir>`; a scenario leaves its numbers
+# in `<out>/summary.json`. See docs/golem-db-load-benchmark.md, "Under the
+# benchmark runner".
+#
+# The suites and their names, scenarios, limits and reading rules are
+# golem-db's (crates/bench/suites.toml at the commit the kit pins as
+# BENCH_REV), so that a run here compares with golem-db's run of the same
+# suite. What runs is golem-db's load generator on the arkiv engine through
+# golem-api (conformance/golem-db/ci.sh bench).
+#
+# `measured_by`: results compare only between commits where these are the
+# same. The kit holds the pinned golem-db commit, the patch and the cache
+# rule; the engine under test is everything else.
+
+[load-smoke]
+scenarios = ["smoke"]
+time_limit_minutes = 5
+measured_by = ["crates/bench", "conformance/golem-db", "Justfile"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+
+[load-standard]
+scenarios = ["arkiv"]
+time_limit_minutes = 90
+memory_max = "8G"
+measured_by = ["crates/bench", "conformance/golem-db", "Justfile"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+headline = [
+    ["Throughput", 'throughput'],
+    ["Block time, median", 'block p50 at commit \d+'],
+    ["Block time, p99", 'block p99 at commit \d+'],
+    ["Seal time, median", 'seal p50 at commit \d+'],
+    ["Database file", 'file size'],
+    ["Write amplification", 'written per payload byte'],
+]
+
+[load-large]
+scenarios = ["arkiv-large"]
+time_limit_minutes = 900
+measured_by = ["crates/bench", "conformance/golem-db", "Justfile"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+headline = [
+    ["Throughput", 'throughput'],
+    ["Block time, median", 'block p50 at commit \d+'],
+    ["Block time, p99", 'block p99 at commit \d+'],
+    ["Seal time, median", 'seal p50 at commit \d+'],
+    ["Database file", 'file size'],
+    ["Write amplification", 'written per payload byte'],
+]

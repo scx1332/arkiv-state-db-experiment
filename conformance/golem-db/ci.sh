@@ -21,27 +21,35 @@
 #       golem-db's crates/conformance: on golem-db's own engine through
 #       golem-api (nothing may fail), then on the arkiv engine, checked
 #       against expected-failures/in-repo.txt.
-#   ci.sh setup-bench <golem-db-ref>
-#       Check out golem-db at <golem-db-ref>, one that has crates/bench (the
-#       load benchmarks of golem-db pull request 182), into work/bench, apply
-#       load-bench.patch and point the crate at golem-api.
+#   ci.sh setup-bench [<golem-db-ref>]
+#       Check out golem-db at <golem-db-ref> (BENCH_REV below when not
+#       given), one that has the load benchmark under crates/bench/load, into
+#       work/bench, apply load-bench.patch and point the crate at golem-api.
+#   ci.sh bench-build
+#       Build that benchmark.
 #   ci.sh bench-smoke
 #       Build that benchmark and run its smoke scenario on golem-db and on the
 #       arkiv engine. The two runs must agree on how many records every query
 #       matched and returned.
 #   ci.sh bench <scenario> <backend> <out-dir> <db-dir>
-#       One scenario (a name under crates/bench/scenarios, or a path) on one
+#       One scenario (a path, a name under golem-db's
+#       crates/bench/load/scenarios or under scenarios-scaled here) on one
 #       backend. BENCH_MEMORY_MAX (for example 8G) runs it in a memory
-#       cgroup, as crates/bench/suites.toml asks for the standard run.
+#       cgroup, as crates/bench/suites.toml asks for the standard run; a
+#       caller that already runs it in a capped cgroup (a benchmark runner)
+#       leaves it unset.
+#
+# CONFORMANCE_WORK moves the checkouts and build output from work/ here to
+# another directory.
 #
 # The arkiv engine's object cache (ARKIV_OBJECT_CACHE_MIB, golem-api) is
 # 2 GiB by default, and a full one takes two to three times that in memory.
 # Unless the caller sets ARKIV_OBJECT_CACHE_MIB, the kit uses the sizes for
 # memory-restricted setups (docs/signed-proposer-v1.md, "Memory-restricted
 # setups"): 64 MiB for kit, in-repo and bench-smoke, whose states are
-# small, and for bench under BENCH_MEMORY_MAX 1/32 of that limit (at least
-# 8 MiB, at most the default). bench without BENCH_MEMORY_MAX keeps the
-# default.
+# small, and for bench under BENCH_MEMORY_MAX, or inside a cgroup with a
+# memory limit, 1/32 of that limit (at least 8 MiB, at most the default).
+# bench without either keeps the default.
 #
 # CONFORMANCE_COUNTS=any skips the comparison of how many tests ran and were
 # ignored (for runs that follow upstream branches, where tests are added).
@@ -56,8 +64,12 @@ KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$KIT/../.." && pwd)"
 API="$REPO/golem-api"
 # Checkouts and build output, ignored by git.
-WORK="$KIT/work"
+WORK="${CONFORMANCE_WORK:-$KIT/work}"
 GOLEM_DB_URL=https://github.com/Arkiv-Network/golemdb.git
+# The golem-db commit whose crates/bench (load generator, scenarios) the
+# benchmark commands use unless setup-bench is given another: `main` of
+# 2026-12-08, where the load benchmark sits under crates/bench/load.
+BENCH_REV=a6534f74010243c39d7d851aa63d7d649f6e7e98
 export CARGO_TARGET_DIR="$WORK/target"
 
 # Tests run and ignored at the pinned revisions (.github/workflows/golem-conformance.yml).
@@ -221,15 +233,38 @@ bench_binary() {
     cargo build --release -p golemdb-bench
 }
 
+# The memory limit of the cgroup this runs in, in bytes: the lowest
+# memory.max from its own cgroup up to the root. Nothing when there is none
+# (a benchmark runner caps the unit it starts a scenario in).
+cgroup_memory_max() {
+    local group limit lowest=""
+    group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)"
+    while [ "$group" != /sys/fs/cgroup ] && [ -n "$group" ]; do
+        limit="$(cat "$group/memory.max" 2>/dev/null || true)"
+        if [[ "$limit" =~ ^[0-9]+$ ]] && { [ -z "$lowest" ] || [ "$limit" -lt "$lowest" ]; }; then
+            lowest="$limit"
+        fi
+        group="$(dirname "$group")"
+    done
+    echo "$lowest"
+}
+
 bench() { # <scenario> <backend> <out-dir> <db-dir>
     bench_binary
+    # A path, a scenario of golem-db's benchmark, or one of the kit's own.
     local scenario="$1"
-    [ -f "$scenario" ] || scenario="crates/bench/scenarios/$1.toml"
+    [ -f "$scenario" ] || scenario="crates/bench/load/scenarios/$1.toml"
+    [ -f "$scenario" ] || scenario="$KIT/scenarios-scaled/$1.toml"
     [ -f "$scenario" ] || die "no such scenario: $1"
     local run=(env GOLEMDB_BACKEND="$2" "$CARGO_TARGET_DIR/release/golemdb-bench" "$scenario" --out "$3" --db-dir "$4")
     if [ -n "${BENCH_MEMORY_MAX:-}" ]; then
         capped_cache "$BENCH_MEMORY_MAX"
         run=(systemd-run --user --scope --quiet -p "MemoryMax=$BENCH_MEMORY_MAX" -p MemorySwapMax=0 "${run[@]}")
+    else
+        # Already inside a capped cgroup: the same rule, from its limit.
+        local limit
+        limit="$(cgroup_memory_max)"
+        [ -z "$limit" ] || capped_cache "$limit"
     fi
     "${run[@]}"
 }
@@ -242,7 +277,7 @@ bench_smoke() {
     for backend in golemdb arkiv; do
         echo "::group::load benchmark smoke on $backend"
         GOLEMDB_BACKEND="$backend" "$CARGO_TARGET_DIR/release/golemdb-bench" \
-            crates/bench/scenarios/smoke.toml --out "$dir/$backend" --db-dir "$dir/db-$backend"
+            crates/bench/load/scenarios/smoke.toml --out "$dir/$backend" --db-dir "$dir/db-$backend"
         echo "::endgroup::"
     done
     # commit, records, query, matches, returned: the same on both engines.
@@ -254,7 +289,7 @@ bench_smoke() {
 }
 
 usage() {
-    echo "usage: $0 setup <golem-db-ref> | track <golem-db-ref> | kit | in-repo | setup-bench <golem-db-ref> | bench-smoke | bench <scenario> <backend> <out-dir> <db-dir>" >&2
+    echo "usage: $0 setup <golem-db-ref> | track <golem-db-ref> | kit | in-repo | setup-bench [<golem-db-ref>] | bench-build | bench-smoke | bench <scenario> <backend> <out-dir> <db-dir>" >&2
     exit 2
 }
 
@@ -270,9 +305,11 @@ case "${1:-}" in
     kit) kit ;;
     in-repo) in_repo ;;
     setup-bench)
+        [ $# -ge 2 ] || set -- "$1" "$BENCH_REV"
         [ $# = 2 ] || usage
         setup_bench "$2"
         ;;
+    bench-build) bench_binary ;;
     bench-smoke) bench_smoke ;;
     bench)
         [ $# = 5 ] || usage

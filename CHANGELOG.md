@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Docs: the first write figures of store format 3 at Kenobi's size
+  ([state write volume](docs/state-write-volume.md#at-kenobis-size-first-trace):
+  2.1 KiB of tree pages per object written, redb's saved allocator state
+  now 86% of what the state file writes) and the open items
+  ([follow-ups](docs/write-amplification-followups.md)).
+
 ## 0.3.0-alpha.1 — 2026-12-08
 
 Write amplification. The state database stores its objects in the order

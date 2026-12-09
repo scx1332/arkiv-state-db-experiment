@@ -707,10 +707,50 @@ objects); its fills write 0.4% to 3% fewer pages than the prototype's
 does not grow with the table (1.0 to 1.3 page writes), as the prototype
 showed.
 
-The main chain's size (16.8 million records, 82 GiB) was not measured with
-format 3: `scripts/write-order/main-chain-prefill.sh` builds its prefill
-and runs a producer under the imitated traffic of 2026-11-30 (ready to run;
-several hours and about 160 GB of disk).
+The main chain's size (16.8 million records, 82 GiB) was not measured
+under imitated traffic with format 3:
+`scripts/write-order/main-chain-prefill.sh` builds its prefill and runs a
+producer under the imitated traffic of 2026-11-30 (ready to run; several
+hours and about 160 GB of disk).
+
+### At Kenobi's size, first trace
+
+Kenobi was rebuilt on 0.3.0-alpha.1 on 2026-12-08 and the follower on the
+measuring machine runs a copy of its files since 2026-12-09 (a full node,
+`--state-retention 1800`, a durable state commit every 64 blocks; state
+file 76.7 GB, 71.4 GiB, 24.8 million objects, against 89.6 GB in the old
+format on the same follower). A system-call trace of the follower at the
+head for 211 s (`scripts/state-write-trace.py`, pages counted once between
+two syncs) holds one whole durable commit of 64 blocks, in which the chain
+wrote about 680 tree objects (10.6 per block, 5.9 KiB of objects per
+block):
+
+| Per durable commit of 64 blocks | Layout 3, store format 2 (2026-11-30) | Store format 3 |
+| --- | ---: | ---: |
+| Tree pages | not comparable (other traffic) | 1.37 MiB (333 pages of 4 KiB and a few larger) |
+| Tree pages per object written | 10 to 11 KiB when written, as much again when collected | 2.1 KiB, deletes not included |
+| Regions of 4 GiB the tree pages fell in | nearly all | 3 of 18 |
+| redb's saved allocator state | 10.25 MiB | 8.75 MiB (18 regions) |
+| History per block | 0.14 MiB | 0.010 MiB |
+
+- **Deletes are not in this figure.** The follower keeps 1,800 blocks and
+  had started from the copy minutes before, so its collector deleted
+  nothing during the trace. A second trace with deletes follows
+  ([follow-ups](write-amplification-followups.md#1-redbs-saved-allocator-state)).
+- **The saved allocator state is now 86% of what the state file writes**
+  (8.75 of 10.1 MiB per durable commit). It is one 512 KiB page per 4 GiB
+  region of the file, rewritten whole by every durable commit whatever
+  changed.
+- **The tree pages of the commit fell in 3 of the 18 regions**: 317 of 333
+  in the region at the end of the file, where a commit's objects are
+  appended. In the old format nearly every region changed within 64 blocks,
+  which is why saving only the changed regions did not help beside
+  `--state-durable-every 64`
+  ([option 3](#3-redb-saves-only-the-regions-that-changed-prototype-not-adopted)).
+  It should help now.
+- The start of both nodes logged `StorageUnavailable` every 50 ms for the
+  three minutes the peer was down (2,200 lines on the follower): the peer's
+  answer, not a local failure.
 
 ## What was added
 
@@ -749,16 +789,21 @@ Tests:
   node's headers are append-only logs now: one record and one sync per
   block, a cost that does not depend on the size of the store
   ([below](#history-and-headers-as-logs)).
-- **The pages written per record**, about 2.5 MiB at Kenobi's size in
-  either layout: some five pages for each tree object written
-  ([above](#what-a-block-writes-to-the-state-file)). Two things would
-  lower it, and neither is built. Fewer objects per update: storing two or
-  three levels of branches as one object, a change to the store alone that
-  keeps the tree, the state root and the proofs
-  ([proposal](proposals/2026-11-29-state-layout-3.md#what-is-left)); at
-  this size most of a path is branches, so it should remove a large part
-  of the objects (not measured). Fewer pages per object: objects stored in the order they
-  are written instead of by hash.
+- **The pages written per record** (solved in part since 0.3.0-alpha.1).
+  They were about 2.5 MiB at Kenobi's size in layouts 2 and 3, some five
+  pages for each tree object written
+  ([above](#what-a-block-writes-to-the-state-file)). Store format 3 keeps
+  objects in the order they are written
+  ([measured](#store-format-3-measured)): about one page per object in the
+  load benchmark and half a page per object written on the follower of
+  Kenobi, before deletes
+  ([first trace](#at-kenobis-size-first-trace)). Storing several branch
+  levels as one object was measured and dropped
+  ([proposal](proposals/2026-12-08-state-store-write-order.md#a-several-tree-levels-per-stored-object)).
+- **redb's saved allocator state**, 8.75 MiB per durable commit at
+  Kenobi's size, is now the largest part of what the state file writes.
+  This and the other open items are in the
+  [follow-ups](write-amplification-followups.md).
 - A producer was tested as local processes and in unit tests, not on a
   chain of Kenobi's size. Kenobi itself was not touched; it is a test
   chain, and its run on 0.1.0-alpha.11 is that test.

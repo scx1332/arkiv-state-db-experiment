@@ -735,8 +735,7 @@ block):
 
 - **Deletes are not in this figure.** The follower keeps 1,800 blocks and
   had started from the copy minutes before, so its collector deleted
-  nothing during the trace. A second trace with deletes follows
-  ([follow-ups](write-amplification-followups.md#1-redbs-saved-allocator-state)).
+  nothing during the trace. The second trace below has them.
 - **The saved allocator state is now 86% of what the state file writes**
   (8.75 of 10.1 MiB per durable commit). It is one 512 KiB page per 4 GiB
   region of the file, rewritten whole by every durable commit whatever
@@ -751,6 +750,31 @@ block):
 - The start of both nodes logged `StorageUnavailable` every 50 ms for the
   three minutes the peer was down (2,200 lines on the follower): the peer's
   answer, not a local failure.
+
+**With deletes** (the same follower an hour later, its collector deleting
+again; 300 s, 150 blocks, in which 1,137 objects were written, 1,130 died
+and 1,617 were deleted). Three durable commits ended in the trace:
+
+| Durable commit ending at block | Tree pages | In regions (of 18) | Saved allocator state |
+| ---: | ---: | ---: | ---: |
+| 18,868 | 1.54 MiB (394 pages) | 3 | 8.75 MiB |
+| 18,932 | 1.43 MiB (366 pages) | 2 | 8.75 MiB |
+| 18,996 | 2.55 MiB (648 pages) | 3 | 8.75 MiB |
+
+- **5.0 KiB of tree pages per object written, deletes included** (5.5 MiB
+  for 1,137 objects written and 1,617 deleted; 2.0 KiB per object written
+  or deleted). The old format wrote 20 to 22 KiB per object, half when it
+  was written and half when it was collected: about four times more. The
+  proposal had estimated three to four times at this size.
+- Per block: 0.037 MiB of tree pages, 0.175 MiB of saved allocator state
+  (83% of the state file's writes), 0.008 MiB of history.
+- **The pages written stay in two or three regions with deletes too**: a
+  leaf that loses an object is written again at a new place, near the end
+  of the file or in the first region. What the trace cannot show is where
+  the replaced pages were freed: a freed page changes the allocator state
+  of the region it was in, and the leaves of old objects are spread over
+  the file. How many regions' state a durable commit changes therefore
+  needs redb's own count, not this trace.
 
 ## What was added
 

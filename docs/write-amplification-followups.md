@@ -20,16 +20,22 @@ plan.
   durable commit every 64 blocks it is 0.14 MiB per block. It grows with
   the file, not with the traffic.
 - **What changed with store format 3.** A commit's objects are appended at
-  the end of the tables, so the tree pages of one durable commit fell in 3
-  of the 18 regions (317 of 333 pages in the last one). In the old format
-  nearly every region changed within 64 blocks, so saving only the changed
-  regions gained nothing beside `--state-durable-every 64`. Now it should
-  cut the 8.75 MiB to the few regions that changed plus the region that
-  holds the table's own pages: an estimate of 2 MiB or less per durable
-  commit, not measured.
-- **Deletes are not in that count.** The trace was taken before the
-  follower's collector deleted again. Deletes of old objects land in old
-  regions and may raise the number of regions a commit changes: see item 2.
+  the end of the tables, so the tree pages a durable commit writes fall in
+  2 or 3 of the 18 regions, with deletes running too
+  ([traces](state-write-volume.md#at-kenobis-size-first-trace)). In the old
+  format nearly every region changed within 64 blocks, so saving only the
+  changed regions gained nothing beside `--state-durable-every 64`. Now it
+  may cut the 8.75 MiB to a few regions.
+- **What is not known: where pages are freed.** A delete of an old object
+  rewrites its leaf at a new place and frees the old page, which changes
+  the allocator state of the region the old page was in. Old leaves are
+  spread over the file, so a durable commit may change more regions than
+  it writes pages in. A system-call trace does not show frees. The first
+  step is to count the regions whose state changes per durable commit on
+  the follower, with redb's own counter (the 60-line measurement patch of
+  2026-11-27, see [reproducing](state-write-volume.md#reproducing)). If it
+  is most regions, option 1 below gains little and option 2 is the one to
+  build.
 - **Options**, cheapest first:
   1. Save only the regions that changed. A prototype exists as a patch to
      redb 4.3.0
@@ -59,18 +65,21 @@ plan.
   traffic most deaths are of old objects, so deletes would be the larger
   part of the tree pages there (0.65 to 0.8 MiB per record, against 2.5 in
   the old format).
-- **Measured so far**: the write side only, 2.1 KiB of tree pages per
-  object written (about half a page), on the follower before its collector
-  deleted again.
-- **To do**: the same trace with deletes running (script on the measuring
-  machine, `~/scx1332/store-work/kenobi-trace/after-deletes.sh`), then add
-  the figure to
-  [state write volume](state-write-volume.md#at-kenobis-size-first-trace).
-- **What it decides**: if deletes dominate, deferred deletion (a dead
-  object is deleted only once enough of its leaf is dead; simulated at 40%
-  fewer leaf pages for 0.7% of the table held dead) or the segment store.
-  Both are described in the
-  [proposal](proposals/2026-12-08-state-store-write-order.md#what-to-build-and-in-which-order).
+- **Measured** on the follower of Kenobi, 2026-12-09
+  ([traces](state-write-volume.md#at-kenobis-size-first-trace)): 2.1 KiB of
+  tree pages per object written before deletes ran, 5.0 KiB with deletes
+  (150 blocks, 1,137 objects written, 1,617 deleted). So deletes are the
+  larger part, as estimated, and the whole is about a quarter of the old
+  format's 20 to 22 KiB per object.
+- **What it means**: the tree pages are 0.037 MiB per block, a fifth of
+  the saved allocator state (item 1). Deferred deletion (a dead object is
+  deleted only once enough of its leaf is dead; simulated at 40% fewer
+  leaf pages for 0.7% of the table held dead) or the segment store
+  ([proposal](proposals/2026-12-08-state-store-write-order.md#what-to-build-and-in-which-order))
+  would lower them further, but at Kenobi's traffic they are no longer
+  the first thing to fix.
+- Not measured: a window longer than five minutes, and a producer (the
+  figures are a full node's; both execute the same blocks).
 
 ## 3. The main chain's prefill under imitated traffic
 
